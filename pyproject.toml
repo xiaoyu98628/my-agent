@@ -1,5 +1,5 @@
 [project]
-name = "langchain"
+name = "my-agent"
 version = "0.1.0"
 requires-python = ">=3.15"
 dependencies = []
