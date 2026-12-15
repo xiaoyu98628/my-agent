@@ -25,6 +25,3 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 module-name = "app"
 module-root = ""
-
-[tool.setuptools.package-data]
-"app.config" = ["deploy/config.toml"]
