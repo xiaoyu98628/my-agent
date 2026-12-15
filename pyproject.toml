@@ -3,14 +3,17 @@ name = "my-agent"
 version = "0.1.0"
 requires-python = ">=3.15"
 dependencies = [
-    # 数据库迁移
+    # 应用配置管理
+    "pydantic-settings>=2.16.4",
+
+    # 数据库表结构迁移
     "alembic>=1.20.1",
 
-    # ORM 与 数据库驱动
+    # ORM 与异步数据库驱动
     "aiosqlite>=0.22.1",
     "asyncpg>=0.32.0",
     "sqlalchemy>=2.1.10",
 
-    # 文件锁库
+    # 进程间文件锁
     "filelock>=4.6.1",
 ]
