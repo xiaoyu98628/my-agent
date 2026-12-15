@@ -18,19 +18,9 @@ class Settings(BaseSettings):
         cli_parse_args=False,
     )
 
-    config_file: Path = Field(
-        default=Path("config.yaml"),
-        exclude=True,
-        repr=False,
-    )
-
-    app: AppSettings = Field(
-        default_factory=AppSettings
-    )
-
-    database: DatabaseSettings = Field(
-        default_factory=DatabaseSettings
-    )
+    config_file: Path = Field(exclude=True, repr=False)
+    app: AppSettings = Field(default_factory=AppSettings)
+    database: DatabaseSettings = Field(default_factory=DatabaseSettings)
 
 
     @classmethod
@@ -44,18 +34,11 @@ class Settings(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         """显式参数优先于环境变量，环境变量优先于 TOML。"""
         file_path = init_settings().get("config_file")
-
         if file_path is None:
-            file_path = env_settings().get(
-                "config_file",
-                "config.toml",
-            )
+            raise ValueError("请通过 load_settings() 加载配置")
 
         return (
             init_settings,
             env_settings,
-            TomlConfigSettingsSource(
-                settings_cls,
-                toml_file=file_path,
-            ),
+            TomlConfigSettingsSource(settings_cls, toml_file=file_path),
         )

@@ -17,3 +17,14 @@ dependencies = [
     # 进程间文件锁
     "filelock>=4.6.1",
 ]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app", "app.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"app.config" = ["deploy/config.toml"]

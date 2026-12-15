@@ -1,0 +1,9 @@
+[app]
+name = "my-agent"
+
+[database]
+driver = "sqlite"
+
+[database.sqlite]
+path = "my-agent.sqlite3"
+timeout_seconds = 30
