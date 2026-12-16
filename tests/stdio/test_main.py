@@ -49,6 +49,32 @@ def test_failure(tmp_path: Path, bad_config: bool) -> None:
     assert result.stderr
 
 
+def test_config_error_keeps_input_private(tmp_path: Path) -> None:
+    marker = b"private-config-marker"
+    (tmp_path / "config.toml").write_bytes(b'[app]\nname = "local"\n' + marker + b' = "invalid"\n')
+
+    result = subprocess.run(_command(tmp_path), cwd=_ROOT, input=_INFO, capture_output=True, timeout=10)
+
+    assert result.returncode == 1
+    assert result.stdout == b""
+    assert result.stderr
+    assert marker not in result.stderr
+
+
+def test_parse_error_keeps_request_private(tmp_path: Path) -> None:
+    marker = b"private-request-marker"
+    data = b'{"params":"' + marker + b'"\n' + _INFO
+
+    result = subprocess.run(_command(tmp_path), cwd=_ROOT, input=data, capture_output=True, timeout=10)
+
+    assert result.returncode == 0
+    assert marker not in result.stderr
+    assert marker not in result.stdout
+    error, reply = result.stdout.splitlines()
+    assert json.loads(error)["error"]["code"] == -32700
+    assert json.loads(reply)["id"] == 1
+
+
 @pytest.mark.skipif(os.name != "posix", reason="验证 POSIX 管道断开时的退出行为")
 def test_broken_pipe(tmp_path: Path) -> None:
     read_fd, write_fd = os.pipe()

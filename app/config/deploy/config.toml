@@ -1,6 +1,9 @@
 [app]
 name = "my-agent"
 
+[logging]
+level = "INFO"
+
 [database]
 driver = "sqlite"
 
