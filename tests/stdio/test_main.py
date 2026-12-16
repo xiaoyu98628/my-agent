@@ -35,18 +35,44 @@ def test_start_and_exit(tmp_path: Path) -> None:
     assert json.loads(result.stdout)["result"] == {"name": "local"}
 
 
-@pytest.mark.parametrize("bad_config", [True, False])
-def test_failure(tmp_path: Path, bad_config: bool) -> None:
-    if bad_config:
-        (tmp_path / "config.toml").write_bytes(b"[invalid")
+def test_debug_logs_are_separate_from_responses(tmp_path: Path) -> None:
+    (tmp_path / "config.toml").write_text('[logging]\nlevel = "DEBUG"', encoding="utf-8")
+    result = subprocess.run(_command(tmp_path), cwd=_ROOT, input=_INFO, capture_output=True, timeout=10)
 
-    data = _INFO if bad_config else b"x" * (1024 * 1024 + 1)
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {"jsonrpc": "2.0", "id": 1, "result": {"name": "my-agent"}}
+    logs = [json.loads(line) for line in result.stderr.splitlines()]
+    assert [item["event"] for item in logs] == ["stdio.started", "stdio.eof"]
+    assert all(item["level"] == "DEBUG" and item["logger"] == "app.stdio" for item in logs)
+
+
+@pytest.mark.parametrize(
+    ("content", "error_type"),
+    [
+        (b"[invalid", "TOMLDecodeError"),
+        (b'[logging]\nlevel = "TRACE"', "ValidationError"),
+    ],
+)
+def test_config_error_before_startup(tmp_path: Path, content: bytes, error_type: str) -> None:
+    (tmp_path / "config.toml").write_bytes(content)
+    result = subprocess.run(_command(tmp_path), cwd=_ROOT, input=_INFO, capture_output=True, timeout=10)
+
+    assert result.returncode == 1
+    assert result.stdout == b""
+    record = json.loads(result.stderr)
+    assert record["level"] == "ERROR"
+    assert record["event"] == "config.load_failed"
+    assert record["error_type"] == error_type
+
+
+def test_oversized_line_logs_failure(tmp_path: Path) -> None:
+    data = b"x" * (1024 * 1024 + 1)
 
     result = subprocess.run(_command(tmp_path), cwd=_ROOT, input=data, capture_output=True, timeout=10)
 
     assert result.returncode == 1
     assert result.stdout == b""
-    assert result.stderr
+    assert json.loads(result.stderr)["event"] == "stdio.line_too_large"
 
 
 def test_config_error_keeps_input_private(tmp_path: Path) -> None:
@@ -61,7 +87,10 @@ def test_config_error_keeps_input_private(tmp_path: Path) -> None:
     assert marker not in result.stderr
 
 
-def test_parse_error_keeps_request_private(tmp_path: Path) -> None:
+@pytest.mark.parametrize("debug", [False, True], ids=["default", "debug"])
+def test_parse_error_keeps_request_private(tmp_path: Path, debug: bool) -> None:
+    if debug:
+        (tmp_path / "config.toml").write_text('[logging]\nlevel = "DEBUG"', encoding="utf-8")
     marker = b"private-request-marker"
     data = b'{"params":"' + marker + b'"\n' + _INFO
 
@@ -87,3 +116,4 @@ def test_broken_pipe(tmp_path: Path) -> None:
 
     assert result.returncode == 1
     assert b"Exception ignored" not in result.stderr
+    assert json.loads(result.stderr)["event"] == "stdio.output_closed"

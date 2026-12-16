@@ -13,6 +13,9 @@ def data_dir() -> Path:
         with metadata.open("rb") as file:
             project = tomllib.load(file).get("project", {})
 
+        if not isinstance(project, dict):
+            raise ValueError("pyproject.toml 中的 project 必须是表")
+
         if project.get("name") == "my-agent":
             return root / ".my-agent"
 

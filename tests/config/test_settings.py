@@ -16,6 +16,8 @@ def test_defaults_match_template(tmp_path: Path) -> None:
     defaults = load_settings(empty)
 
     assert defaults.app == generated.app
+    assert defaults.logging == generated.logging
+    assert defaults.logging.level == "INFO"
     assert defaults.database == generated.database
     assert defaults.database.selected == defaults.database.sqlite
 
@@ -25,6 +27,8 @@ def test_defaults_match_template(tmp_path: Path) -> None:
     [
         '[app]\nname = ""',
         '[app]\ndata_dir = "other"',
+        '[logging]\nlevel = "TRACE"',
+        '[logging]\nstream = "stdout"',
         '[database]\ndriver = "mysql"',
         '[database]\ndriver = "postgresql"',
         "[database.sqlite]\ntimeout_seconds = 0",
@@ -37,6 +41,15 @@ def test_invalid_settings(tmp_path: Path, content: str) -> None:
 
     with pytest.raises(ValidationError):
         load_settings(path)
+
+
+@pytest.mark.parametrize("level", ["DEBUG", "INFO", "WARNING", "ERROR"])
+def test_logging_level(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(f'[logging]\nlevel = "{level}"', encoding="utf-8")
+    monkeypatch.setenv("LOGGING", '{"level":"TRACE"}')
+
+    assert load_settings(path).logging.level == level
 
 
 def test_cannot_redirect_config(tmp_path: Path) -> None:
