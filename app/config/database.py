@@ -1,3 +1,5 @@
+"""定义数据库连接配置和后端选择规则。"""
+
 from pathlib import Path
 from typing import Literal, Self
 
@@ -9,7 +11,7 @@ from app.config.base import ConfigModel
 class SQLiteSettings(ConfigModel):
     """保存 SQLite 文件位置和锁等待时间。"""
 
-    path: Path = Path("db.sqlite3")
+    path: Path = Path("my-agent.sqlite3")
     timeout_seconds: float = Field(default=30, gt=0)
 
 

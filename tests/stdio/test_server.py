@@ -1,0 +1,76 @@
+"""验证 stdio 的消息处理、错误恢复和大小边界。"""
+
+import json
+from io import BytesIO
+
+import pytest
+
+from app.stdio.server import MessageTooLargeError, serve
+
+_INFO = b'{"jsonrpc":"2.0","id":1,"method":"system.info"}\n'
+_LIMIT = 1024 * 1024
+
+
+def _exchange(data: bytes) -> bytes:
+    reader = BytesIO(data)
+    writer = BytesIO()
+    serve(reader, writer, app_name="测试助手")
+    assert not reader.closed and not writer.closed
+    return writer.getvalue()
+
+
+@pytest.mark.parametrize("request_id", ["a", 0, None])
+def test_system_info(request_id: str | int | None) -> None:
+    message = {"jsonrpc": "2.0", "id": request_id, "method": "system.info", "params": {}}
+    output = _exchange((json.dumps(message) + "\n").encode())
+
+    assert output.endswith(b"\n")
+    assert json.loads(output) == {"jsonrpc": "2.0", "id": request_id, "result": {"name": "测试助手"}}
+
+
+def test_no_response() -> None:
+    assert _exchange(b"") == b""
+    assert _exchange(b'\n  \n{"jsonrpc":"2.0","method":"system.info"}\n') == b""
+
+
+@pytest.mark.parametrize(
+    ("line", "code", "expected_id"),
+    [
+        (b"\xff", -32700, None),
+        (b"bad-json", -32700, None),
+        (b"NaN", -32700, None),
+        (b"[]", -32600, None),
+        (b'{"jsonrpc":"2.0","id":true,"method":"system.info"}', -32600, None),
+        (b'{"jsonrpc":"2.0","id":2,"method":"unknown"}', -32601, 2),
+        (b'{"jsonrpc":"2.0","id":3,"method":"system.info","params":{"x":1}}', -32602, 3),
+    ],
+)
+def test_recovery(line: bytes, code: int, expected_id: int | None) -> None:
+    first, second = _exchange(line + b"\n" + _INFO).splitlines()
+    error = json.loads(first)
+
+    assert error["jsonrpc"] == "2.0"
+    assert error["id"] == expected_id
+    assert error["error"]["code"] == code
+    assert json.loads(second)["result"]["name"] == "测试助手"
+
+
+def test_line_limit() -> None:
+    line = _INFO.rjust(_LIMIT, b" ")
+    assert json.loads(_exchange(line))["id"] == 1
+
+    with pytest.raises(MessageTooLargeError):
+        _exchange(b" " + line)
+
+
+def test_flush_each_response() -> None:
+    class Output(BytesIO):
+        flush_count = 0
+
+        def flush(self) -> None:
+            super().flush()
+            self.flush_count += 1
+
+    writer = Output()
+    serve(BytesIO(_INFO * 2), writer, app_name="test")
+    assert writer.flush_count == 2
