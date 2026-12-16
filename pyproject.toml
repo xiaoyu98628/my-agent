@@ -1,9 +1,14 @@
+[build-system]
+requires = ["uv_build>=0.12.8,<0.13"]
+build-backend = "uv_build"
+
 [project]
 name = "my-agent"
 version = "0.1.0"
 requires-python = ">=3.15"
 dependencies = [
     # 应用配置管理
+    "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
 
     # 数据库表结构迁移
@@ -18,10 +23,86 @@ dependencies = [
     "filelock>=4.6.1",
 ]
 
-[build-system]
-requires = ["uv_build>=0.12.8,<0.13"]
-build-backend = "uv_build"
+[dependency-groups]
+
+# 自动化测试
+test = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+]
+
+# 本地开发与代码质量检查
+dev = [
+    { include-group = "test" },
+    "ruff>=0.16.2",
+    "ty>=0.0.70",
+]
 
 [tool.uv.build-backend]
 module-name = "app"
 module-root = ""
+
+[tool.pytest]
+testpaths = ["tests"]
+addopts = [
+    "-ra",
+    "--strict-config",
+    "--strict-markers",
+]
+
+# 异步测试
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    # Python 基础编码规范
+    "E",
+    "F",
+    "W",
+
+    # 导入排序
+    "I",
+
+    # 命名规范
+    "N",
+
+    # Python 现代语法
+    "UP",
+
+    # 常见错误与潜在缺陷
+    "B",
+
+    # 异步编程检查
+    "ASYNC",
+
+    # 模块、类、方法和函数文档字符串
+    "D100",
+    "D101",
+    "D102",
+    "D103",
+
+    # 函数复杂度与分支数量
+    "C901",
+    "PLR0912",
+    "PLR0915",
+
+    # 相对导入检查
+    "TID252",
+]
+
+
+# 禁止项目内部使用相对导入
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+# 测试模块保留模块级文档字符串要求
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+    "D101",
+    "D102",
+    "D103",
+]
