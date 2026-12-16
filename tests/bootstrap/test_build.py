@@ -1,10 +1,13 @@
-"""验证启动层选用的配置文件以及重复启动行为。"""
+"""验证启动配置的加载、失败阶段和异常链。"""
 
 from pathlib import Path
+from tomllib import TOMLDecodeError
 
 import pytest
+from pydantic import ValidationError
 
 from app.bootstrap import build
+from app.runtime import paths
 
 
 def test_startup_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -21,3 +24,47 @@ def test_startup_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
     assert second.app.name == "second"
     assert first.app.name == "my-agent"
+
+
+def test_malformed_project_stops_before_loading_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "pyproject.toml").write_text('project = "broken"', encoding="utf-8")
+    monkeypatch.setattr(paths, "__file__", str(tmp_path / "app" / "runtime" / "paths.py"))
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+    with pytest.raises(build.StartupError) as failure:
+        build.load_startup_settings()
+
+    assert failure.value.stage == "data_dir"
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert not (home / ".my-agent").exists()
+    assert not (tmp_path / ".my-agent").exists()
+
+
+@pytest.mark.parametrize(
+    ("config", "cause"),
+    [(b"[invalid", TOMLDecodeError), (b'[logging]\nlevel = "TRACE"', ValidationError)],
+)
+def test_config_failure_preserves_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: bytes, cause: type[Exception]
+) -> None:
+    monkeypatch.setattr(build, "data_dir", lambda: tmp_path)
+    path = tmp_path / "config.toml"
+    path.write_bytes(config)
+
+    with pytest.raises(build.StartupError) as failure:
+        build.load_startup_settings()
+
+    assert failure.value.stage == "config"
+    assert isinstance(failure.value.__cause__, cause)
+    assert path.read_bytes() == config
+
+
+def test_unexpected_failure_is_not_a_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail() -> Path:
+        raise TypeError("unexpected failure")
+
+    monkeypatch.setattr(build, "data_dir", fail)
+    with pytest.raises(TypeError, match="unexpected failure"):
+        build.load_startup_settings()

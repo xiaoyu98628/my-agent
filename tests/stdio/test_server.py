@@ -1,10 +1,13 @@
 """验证 stdio 的消息处理、错误恢复和大小边界。"""
 
 import json
+from asyncio import CancelledError
 from io import BytesIO
+from unittest.mock import patch
 
 import pytest
 
+from app.stdio import server
 from app.stdio.server import MessageTooLargeError, serve
 
 _INFO = b'{"jsonrpc":"2.0","id":1,"method":"system.info"}\n'
@@ -31,6 +34,17 @@ def test_system_info(request_id: str | int | None) -> None:
 def test_no_response() -> None:
     assert _exchange(b"") == b""
     assert _exchange(b'\n  \n{"jsonrpc":"2.0","method":"system.info"}\n') == b""
+    assert _exchange(b'{"jsonrpc":"2.0","method":"unknown"}\n') == b""
+    assert _exchange(b'{"jsonrpc":"2.0","method":"system.info","params":{"x":1}}\n') == b""
+
+
+@pytest.mark.parametrize("failure", [MemoryError, CancelledError, KeyboardInterrupt])
+def test_dispatch_does_not_swallow_fatal_errors_or_cancellation(failure: type[BaseException]) -> None:
+    writer = BytesIO()
+    with patch.object(server, "_dispatch", side_effect=failure), pytest.raises(failure):
+        serve(BytesIO(_INFO), writer, app_name="test")
+
+    assert writer.getvalue() == b""
 
 
 @pytest.mark.parametrize(
