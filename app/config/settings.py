@@ -1,7 +1,9 @@
+"""聚合应用配置，仅从指定的 TOML 文件加载业务字段。"""
+
 from pathlib import Path
 
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict, PydanticBaseSettingsSource, TomlConfigSettingsSource
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict, TomlConfigSettingsSource
 
 from app.config.app import AppSettings
 from app.config.base import BASE_MODEL_CONFIG
@@ -9,19 +11,13 @@ from app.config.database import DatabaseSettings
 
 
 class Settings(BaseSettings):
-    """通过 load_settings() 创建完整启动配置。"""
+    """保存启动时加载的配置快照。"""
 
-    model_config = SettingsConfigDict(
-        **BASE_MODEL_CONFIG,
-        env_prefix="AGENT_",
-        env_nested_delimiter="__",
-        cli_parse_args=False,
-    )
+    model_config = SettingsConfigDict(**BASE_MODEL_CONFIG)
 
     config_file: Path = Field(exclude=True, repr=False)
     app: AppSettings = Field(default_factory=AppSettings)
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)
-
 
     @classmethod
     def settings_customise_sources(
@@ -32,13 +28,18 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        """显式参数优先于环境变量，环境变量优先于 TOML。"""
-        file_path = init_settings().get("config_file")
-        if file_path is None:
-            raise ValueError("请通过 load_settings() 加载配置")
+        """配置文件位置由启动层提供，禁用环境变量等其他来源。"""
+        path = init_settings().get("config_file")
 
-        return (
-            init_settings,
-            env_settings,
-            TomlConfigSettingsSource(settings_cls, toml_file=file_path),
+        if path is None:
+            raise ValueError("缺少配置文件路径")
+
+        source = TomlConfigSettingsSource(
+            settings_cls,
+            toml_file=path,
         )
+
+        if "config_file" in source():
+            raise ValueError("TOML 中不能指定 config_file")
+
+        return init_settings, source

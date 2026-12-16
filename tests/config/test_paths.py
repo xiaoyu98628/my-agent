@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from app.config.paths import resolve_data_file, resolve_paths
+from app.runtime.paths import resolve_data_file, resolve_paths
 
 
 def test_source_paths_ignore_working_directory(

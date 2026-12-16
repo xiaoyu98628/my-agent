@@ -23,6 +23,9 @@ dependencies = [
     "filelock>=4.6.1",
 ]
 
+[project.scripts]
+my-agent = "app.stdio.main:main"
+
 [dependency-groups]
 
 # 自动化测试
