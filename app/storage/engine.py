@@ -11,6 +11,7 @@ from sqlalchemy.pool import ConnectionPoolEntry
 
 from app.config.database import DatabaseSettings, SQLiteSettings
 from app.storage.connection import build_database_url
+from app.storage.errors import DatabaseConnectionError
 
 
 def _configure_sqlite(connection: DBAPIConnection, _entry: ConnectionPoolEntry) -> None:
@@ -21,7 +22,7 @@ def _configure_sqlite(connection: DBAPIConnection, _entry: ConnectionPoolEntry) 
         cursor.execute("PRAGMA foreign_keys")
         row = cursor.fetchone()
         if row is None or row[0] != 1:
-            raise RuntimeError("SQLite 外键约束未启用")
+            raise DatabaseConnectionError("SQLite 外键约束未启用")
     finally:
         cursor.close()
 

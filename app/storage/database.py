@@ -2,16 +2,25 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.exc import DBAPIError, DisconnectionError, IntegrityError, NoSuchModuleError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.config.database import DatabaseSettings
 from app.storage.engine import create_database_engine
+from app.storage.errors import (
+    DatabaseClosedError,
+    DatabaseConnectionError,
+    DatabaseConstraintError,
+    DatabaseOperationError,
+    DatabaseSetupError,
+)
 from app.storage.session import create_session_factory
 
 _logger = logging.getLogger(__name__)
@@ -25,26 +34,39 @@ class Database:
     _closed: bool = field(default=False, init=False)
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[AsyncSession]:
+    async def transaction(self) -> AsyncGenerator[AsyncSession]:
         """每次进入都创建独立 Session，正常完成时提交，异常退出时回滚。"""
         if self._closed:
-            raise RuntimeError("数据库资源已关闭")
+            raise DatabaseClosedError("数据库资源已关闭")
 
-        async with self._sessions.begin() as session:
-            yield session
+        try:
+            async with self._sessions.begin() as session:
+                yield session
+        except IntegrityError as exc:
+            raise DatabaseConstraintError("数据库完整性约束冲突") from exc
+        except (DBAPIError, DisconnectionError, PoolTimeoutError) as exc:
+            raise DatabaseOperationError("数据库操作失败") from exc
+
+
+async def _check_connection(engine: AsyncEngine) -> None:
+    try:
+        async with engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+    except (OSError, DBAPIError, DisconnectionError, PoolTimeoutError) as exc:
+        raise DatabaseConnectionError("数据库连接检查失败") from exc
 
 
 @asynccontextmanager
-async def open_database(settings: DatabaseSettings, *, data_dir: Path) -> AsyncIterator[Database]:
+async def open_database(settings: DatabaseSettings, *, data_dir: Path) -> AsyncGenerator[Database]:
     """检查连接后提供数据库资源，退出前调用方应先结束所有使用它的任务。"""
-    engine = await asyncio.to_thread(create_database_engine, settings, data_dir=data_dir)
+    try:
+        engine = await asyncio.to_thread(create_database_engine, settings, data_dir=data_dir)
+    except (OSError, ValueError, ModuleNotFoundError, NoSuchModuleError) as exc:
+        raise DatabaseSetupError("数据库初始化失败") from exc
 
     try:
         sessions = create_session_factory(engine)
-
-        async with engine.connect() as connection:
-            await connection.execute(text("SELECT 1"))
-
+        await _check_connection(engine)
         database = Database(sessions)
 
         try:
