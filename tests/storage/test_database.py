@@ -3,14 +3,24 @@
 import asyncio
 from contextlib import AsyncExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from app.config.database import DatabaseSettings
+from app.config.database import DatabaseSettings, PostgreSQLSettings
 from app.storage.database import open_database
+from app.storage.errors import (
+    DatabaseClosedError,
+    DatabaseConnectionError,
+    DatabaseConstraintError,
+    DatabaseOperationError,
+    DatabaseSetupError,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -44,9 +54,37 @@ async def test_database_lifetime(tmp_path: Path, disposed: list[AsyncEngine]) ->
             assert await second.scalar(text("SELECT id FROM notes")) == 1
 
     assert len(disposed) == 1
-    with pytest.raises(RuntimeError, match="数据库资源已关闭"):
+    with pytest.raises(DatabaseClosedError, match="数据库资源已关闭"):
         async with database.transaction():
             pytest.fail("资源关闭后不应重新打开连接池")
+
+
+async def test_invalid_data_dir_fails_before_engine_creation(disposed: list[AsyncEngine]) -> None:
+    with pytest.raises(DatabaseSetupError) as failure:
+        async with open_database(DatabaseSettings(), data_dir=Path("relative")):
+            pytest.fail("路径无效时不应交出数据库资源")
+
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert not disposed
+
+
+async def test_postgresql_connect_timeout_during_startup(tmp_path: Path, disposed: list[AsyncEngine]) -> None:
+    settings = DatabaseSettings(
+        driver="postgresql",
+        postgresql=PostgreSQLSettings(host="db.example.test", database="agent_test", username="demo"),
+    )
+    original = TimeoutError("private-connection-marker")
+    with (
+        patch("asyncpg.connect", new_callable=AsyncMock, side_effect=original) as connect,
+        pytest.raises(DatabaseConnectionError) as failure,
+    ):
+        async with open_database(settings, data_dir=tmp_path):
+            pytest.fail("连接超时时不应交出数据库资源")
+
+    connect.assert_awaited_once()
+    assert failure.value.__cause__ is original
+    assert "private-connection-marker" not in str(failure.value)
+    assert len(disposed) == 1
 
 
 @pytest.mark.parametrize("stage", ["factory", "probe"])
@@ -82,6 +120,68 @@ async def test_business_error_rolls_back_without_closing_database(tmp_path: Path
             assert await session.scalar(text("SELECT count(*) FROM notes")) == 0
 
     assert len(disposed) == 1
+
+
+async def test_duplicate_value_rolls_back_entire_transaction(tmp_path: Path) -> None:
+    marker = "private-note-marker"
+    insert = text("INSERT INTO notes (title) VALUES (:title)")
+    async with asyncio.timeout(5), open_database(DatabaseSettings(), data_dir=tmp_path) as database:
+        async with database.transaction() as session:
+            await session.execute(text("CREATE TABLE notes (title TEXT UNIQUE)"))
+            await session.execute(insert, {"title": marker})
+
+        with pytest.raises(DatabaseConstraintError) as failure:
+            async with database.transaction() as session:
+                await session.execute(insert, {"title": "draft"})
+                await session.execute(insert, {"title": marker})
+
+        assert isinstance(failure.value.__cause__, IntegrityError)
+        assert marker not in str(failure.value)
+        async with database.transaction() as session:
+            assert list(await session.scalars(text("SELECT title FROM notes"))) == [marker]
+
+
+async def test_deferred_foreign_key_violation_on_commit(tmp_path: Path) -> None:
+    async with asyncio.timeout(5), open_database(DatabaseSettings(), data_dir=tmp_path) as database:
+        async with database.transaction() as session:
+            await session.execute(text("CREATE TABLE parent (id INTEGER PRIMARY KEY)"))
+            await session.execute(
+                text("CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")
+            )
+
+        # INSERT 成功后才会在提交时检查外键，异常转换必须覆盖事务退出阶段。
+        inserted = False
+        with pytest.raises(DatabaseConstraintError) as failure:
+            async with database.transaction() as session:
+                await session.execute(text("INSERT INTO child VALUES (1)"))
+                inserted = True
+
+        assert inserted
+        assert isinstance(failure.value.__cause__, IntegrityError)
+        async with database.transaction() as session:
+            assert await session.scalar(text("SELECT count(*) FROM child")) == 0
+
+
+async def test_invalid_sql_is_not_a_constraint_error(tmp_path: Path) -> None:
+    async with open_database(DatabaseSettings(), data_dir=tmp_path) as database:
+        with pytest.raises(DatabaseOperationError) as failure:
+            async with database.transaction() as session:
+                await session.execute(text("SELECT * FROM missing_table"))
+
+        assert not isinstance(failure.value, DatabaseConstraintError)
+        assert isinstance(failure.value.__cause__, OperationalError)
+        assert "missing_table" not in str(failure.value)
+
+
+async def test_pool_timeout_is_a_database_operation_error(tmp_path: Path) -> None:
+    original = PoolTimeoutError("private-pool-marker")
+    async with open_database(DatabaseSettings(), data_dir=tmp_path) as database:
+        with patch.object(Engine, "connect", side_effect=original), pytest.raises(DatabaseOperationError) as failure:
+            async with database.transaction() as session:
+                await session.execute(text("SELECT 1"))
+
+        assert failure.value.__cause__ is original
+        assert "private-pool-marker" not in str(failure.value)
 
 
 async def test_cancellation_disposes_engine(tmp_path: Path, disposed: list[AsyncEngine]) -> None:
