@@ -1,0 +1,105 @@
+"""验证 ORM 通用字段的组合、显式赋值和软删除时间的存取。"""
+
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid7
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select, update
+from sqlalchemy.orm import DeclarativeBase, Mapped
+
+from app.config.database import DatabaseSettings
+from app.storage.database import Database, open_database
+from app.storage.orm.mixins import CreatedAtMixin, DeletedAtMixin, TimestampMixin, UUIDPrimaryKeyMixin
+
+
+class _Base(DeclarativeBase):
+    pass
+
+
+class _Event(UUIDPrimaryKeyMixin, CreatedAtMixin, _Base):
+    __tablename__ = "test_events"
+
+
+class _Note(UUIDPrimaryKeyMixin, TimestampMixin, _Base):
+    __tablename__ = "test_notes"
+
+    title: Mapped[str]
+
+
+class _Folder(UUIDPrimaryKeyMixin, TimestampMixin, DeletedAtMixin, _Base):
+    __tablename__ = "test_folders"
+
+
+@pytest_asyncio.fixture
+async def database(tmp_path: Path) -> AsyncIterator[Database]:
+    async with open_database(DatabaseSettings(), data_dir=tmp_path) as resource:
+        async with resource.transaction() as session:
+            connection = await session.connection()
+            await connection.run_sync(_Base.metadata.create_all)
+        yield resource
+
+
+def test_mixins_only_add_selected_columns() -> None:
+    events = _Base.metadata.tables["test_events"]
+    notes = _Base.metadata.tables["test_notes"]
+    assert list(events.columns.keys()) == ["id", "created_at"]
+    assert list(notes.columns.keys()) == ["id", "title", "created_at", "updated_at"]
+    assert events.c.created_at is not notes.c.created_at
+    assert not events.c.created_at.nullable
+    assert not notes.c.updated_at.nullable
+    assert list(notes.primary_key.columns.keys()) == ["id"]
+
+
+@pytest.mark.asyncio
+async def test_explicit_id_and_timestamps_survive_update(database: Database) -> None:
+    created = datetime(2026, 1, 1, tzinfo=UTC)
+    modified = created + timedelta(minutes=1)
+    note_id = uuid7()
+    async with database.transaction() as session:
+        session.add(_Note(id=note_id, title="初稿", created_at=created, updated_at=created))
+
+    async with database.transaction() as session:
+        note = await session.get(_Note, note_id)
+        assert note is not None
+        assert note.created_at == note.updated_at == created
+        note.title = "定稿"
+        note.updated_at = modified
+
+    async with database.transaction() as session:
+        saved = (await session.scalars(select(_Note))).one()
+        assert (saved.id, saved.title, saved.created_at, saved.updated_at) == (note_id, "定稿", created, modified)
+
+
+@pytest.mark.asyncio
+async def test_soft_delete_and_restore(database: Database) -> None:
+    created = datetime(2026, 1, 1, tzinfo=UTC)
+    deleted = created + timedelta(hours=1)
+    restored = deleted + timedelta(hours=1)
+    folder_id = uuid7()
+    active = select(_Folder.id).where(_Folder.deleted_at.is_(None))
+    async with database.transaction() as session:
+        session.add(_Folder(id=folder_id, created_at=created, updated_at=created))
+
+    async with database.transaction() as session:
+        assert (await session.scalars(active)).one() == folder_id
+        folder = await session.get(_Folder, folder_id)
+        assert folder is not None
+        folder.deleted_at = deleted
+        folder.updated_at = deleted
+
+    async with database.transaction() as session:
+        assert not (await session.scalars(active)).all()
+        stored = (await session.scalars(select(_Folder.deleted_at))).one()
+        assert stored is not None and stored.tzinfo is UTC and stored == deleted
+        await session.execute(
+            update(_Folder).where(_Folder.id == folder_id).values(deleted_at=None, updated_at=restored)
+        )
+
+    async with database.transaction() as session:
+        assert (await session.scalars(active)).one() == folder_id
+        saved = await session.get(_Folder, folder_id)
+        assert saved is not None
+        assert (saved.created_at, saved.updated_at, saved.deleted_at) == (created, restored, None)
