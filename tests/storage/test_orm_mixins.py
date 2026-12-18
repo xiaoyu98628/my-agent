@@ -33,6 +33,10 @@ class _Folder(UUIDPrimaryKeyMixin, TimestampMixin, DeletedAtMixin, _Base):
     __tablename__ = "test_folders"
 
 
+class _Link(UUIDPrimaryKeyMixin, DeletedAtMixin, _Base):
+    __tablename__ = "test_links"
+
+
 @pytest_asyncio.fixture
 async def database(tmp_path: Path) -> AsyncIterator[Database]:
     async with open_database(DatabaseSettings(), data_dir=tmp_path) as resource:
@@ -51,6 +55,13 @@ def test_mixins_only_add_selected_columns() -> None:
     assert not events.c.created_at.nullable
     assert not notes.c.updated_at.nullable
     assert list(notes.primary_key.columns.keys()) == ["id"]
+
+
+def test_deleted_at_does_not_require_timestamps() -> None:
+    # 仅组合 TimestampMixin 和 DeletedAtMixin 无法发现后者意外继承了创建时间。
+    links = _Base.metadata.tables["test_links"]
+    assert set(links.columns.keys()) == {"id", "deleted_at"}
+    assert links.c.deleted_at.nullable
 
 
 @pytest.mark.asyncio
