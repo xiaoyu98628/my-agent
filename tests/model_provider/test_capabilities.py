@@ -14,6 +14,7 @@ def test_unknown_false_and_empty_efforts_are_distinct() -> None:
     )
     assert partial.streaming is False
     assert partial.tool_calling is None
+    assert partial.supports_stop is None
     assert partial.reasoning is not None
     assert partial.reasoning.efforts == ()
     assert partial.reasoning.supports_budget is None
@@ -37,11 +38,15 @@ def test_capabilities_round_trip_preserves_order_and_zero_bounds() -> None:
         "structured_output": False,
         "native_web_search": False,
         "prompt_caching": True,
+        "supports_stop": False,
         "reasoning": {"supported": True, "efforts": ["low", "custom-high"], "supports_budget": False},
         "sampling": {
             "temperature": {"supported": True, "min": 0.0, "max": 0.0},
             "top_p": {"supported": True, "min": 0.0, "max": 1.0},
             "top_k": {"supported": True, "min": 0},
+            "frequency_penalty": {"supported": True, "min": -1.5, "max": 0.0},
+            "presence_penalty": {"supported": False},
+            "seed": {"supported": True, "min": -1, "max": 0},
         },
     }
     capabilities = ModelCapabilities.model_validate(data)
@@ -92,6 +97,7 @@ def test_requires_explicit_integer_version_one(data: dict[str, object]) -> None:
         {"output_modalities": "text"},
         {"output_modalities": ["audio", "audio"]},
         {"streaming": "false"},
+        {"supports_stop": 1},
         {"native_web_search": 1},
         {"tool_calling": 0},
         {"parallel_tool_calling": True},
@@ -130,6 +136,10 @@ def test_rejects_invalid_capabilities_and_unrelated_fields(invalid: dict[str, ob
         ("top_k", {"supported": True, "min": -1}),
         ("top_k", {"supported": True, "max": 1.5}),
         ("top_k", {"supported": True, "min": True}),
+        ("frequency_penalty", {"supported": True, "min": float("-inf")}),
+        ("presence_penalty", {"supported": True, "max": "0.5"}),
+        ("seed", {"supported": True, "min": False}),
+        ("seed", {"supported": True, "max": 1.5}),
     ],
 )
 def test_invalid_sampling_limits(parameter: str, limits: dict[str, object]) -> None:

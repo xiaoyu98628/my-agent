@@ -5,7 +5,7 @@ from typing import Annotated, Literal, Self
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 type Modality = Literal["text", "image", "audio", "video", "file"]
-type _Effort = Annotated[str, Field(pattern=r"^\S+$")]
+type _Effort = Annotated[str, Field(pattern=r"^[^\s\x00-\x1f\x7f-\x9f]+$")]
 type _Probability = Annotated[float, Field(ge=0, le=1)]
 type _TopK = Annotated[int, Field(ge=0)]
 
@@ -73,6 +73,9 @@ class SamplingCapabilities(_Capability):
     temperature: ParameterLimits[float] | None = None
     top_p: ParameterLimits[_Probability] | None = None
     top_k: ParameterLimits[_TopK] | None = None
+    frequency_penalty: ParameterLimits[float] | None = None
+    presence_penalty: ParameterLimits[float] | None = None
+    seed: ParameterLimits[int] | None = None
 
 
 class ModelCapabilities(_Capability):
@@ -87,6 +90,7 @@ class ModelCapabilities(_Capability):
     structured_output: bool | None = None
     native_web_search: bool | None = None
     prompt_caching: bool | None = None
+    supports_stop: bool | None = None
     reasoning: ReasoningCapabilities | None = None
     sampling: SamplingCapabilities | None = None
 

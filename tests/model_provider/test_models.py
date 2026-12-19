@@ -9,6 +9,8 @@ from sqlalchemy import delete, select, update
 
 from app.credentials.persistence.models import Credential
 from app.model_provider.capabilities import ModelCapabilities
+from app.model_provider.compatibility import ParameterIssue, check_model_parameters
+from app.model_provider.parameters import ModelParameters
 from app.model_provider.persistence.models import Model, Provider
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError
@@ -280,6 +282,76 @@ async def test_validated_capabilities_survive_json_storage(database: Database, p
     assert data["native_web_search"] is False
     assert "streaming" not in data
     assert ModelCapabilities.model_validate(data) == caps
+
+
+async def test_validated_parameters_survive_json_storage_and_override(database: Database, provider_id: UUID) -> None:
+    defaults = ModelParameters.model_validate(
+        {
+            "version": 1,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "stop": ["\n\n", " END"],
+            "seed": 0,
+            "reasoning": {"effort": "medium"},
+        }
+    )
+    model = _model(provider_id)
+    model.default_parameters = defaults.model_dump(mode="json", exclude_none=True)
+    async with database.transaction() as session:
+        session.add(model)
+
+    async with database.transaction() as session:
+        stored = await session.get(Model, model.id)
+        assert stored is not None
+        loaded = ModelParameters.model_validate(stored.default_parameters)
+        assert loaded == defaults
+        patch = ModelParameters.model_validate(
+            {"version": 1, "temperature": 0.0, "top_p": None, "stop": [], "reasoning": {"budget_tokens": 512}}
+        )
+        updated = loaded.with_overrides(patch)
+        stored.default_parameters = updated.model_dump(mode="json", exclude_none=True)
+
+    async with database.transaction() as session:
+        data = (await session.scalars(select(Model.default_parameters).where(Model.id == model.id))).one()
+    assert data == {"version": 1, "temperature": 0.0, "seed": 0, "stop": [], "reasoning": {"budget_tokens": 512}}
+    assert ModelParameters.model_validate(data) == updated
+
+
+async def test_check_parameters_after_loading_and_overriding_defaults(database: Database, provider_id: UUID) -> None:
+    model = _model(provider_id)
+    model.max_output_tokens = 1024
+    model.capabilities = {
+        "version": 1,
+        "supports_stop": False,
+        "sampling": {
+            "frequency_penalty": {"supported": True, "min": -0.5},
+            "presence_penalty": {"supported": False},
+            "seed": {"supported": True, "max": 0},
+        },
+    }
+    model.default_parameters = {"version": 1, "max_tokens": 512, "seed": 0, "frequency_penalty": -0.5}
+    async with database.transaction() as session:
+        session.add(model)
+
+    async with database.transaction() as session:
+        stored = await session.get(Model, model.id)
+        assert stored is not None
+        caps = ModelCapabilities.model_validate(stored.capabilities)
+        defaults = ModelParameters.model_validate(stored.default_parameters)
+        maximum = stored.max_output_tokens
+
+    assert check_model_parameters(defaults, capabilities=caps, max_output_tokens=maximum) == ()
+    agent = defaults.with_overrides(ModelParameters(version=1, max_tokens=1025, presence_penalty=0.0, stop=("END",)))
+    assert check_model_parameters(agent, capabilities=caps, max_output_tokens=maximum) == (
+        ParameterIssue("presence_penalty", "unsupported"),
+        ParameterIssue("max_tokens", "above_max", 1024),
+        ParameterIssue("stop", "unsupported"),
+    )
+    # 本次请求清除上层不兼容的配置，只报告最终生效参数中的问题。
+    request = agent.with_overrides(ModelParameters(version=1, max_tokens=1024, presence_penalty=None, stop=(), seed=1))
+    assert check_model_parameters(request, capabilities=caps, max_output_tokens=maximum) == (
+        ParameterIssue("seed", "above_max", 0),
+    )
 
 
 async def test_model_settings_round_trip_and_replacement(database: Database, provider_id: UUID) -> None:

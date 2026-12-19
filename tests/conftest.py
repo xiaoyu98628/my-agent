@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import MetaData
 from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 from sqlalchemy.schema import CreateTable
 
@@ -12,22 +13,22 @@ from app.config.database import DatabaseSettings
 from app.config.settings import Settings
 from app.storage.database import Database, open_database
 from app.storage.engine import create_database_engine
-from app.storage.orm.base import Base
+from app.storage.model_registry import load_model_metadata
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--orm-postgresql-config",
         type=Path,
-        help="使用指定的 PostgreSQL 测试配置运行凭据和模型供应商测试，默认使用临时 SQLite。",
+        help="使用指定的 PostgreSQL 测试配置运行应用 ORM 集成测试，默认使用临时 SQLite。",
     )
 
 
-async def _create_temporary_tables(connection: AsyncConnection) -> None:
+async def _create_temporary_tables(connection: AsyncConnection, metadata: MetaData) -> None:
     # 限定名称解析范围，即使漏建一张表也不能回落到已有的业务表。
     await connection.exec_driver_sql("SET LOCAL search_path = pg_temp, pg_catalog")
     await connection.exec_driver_sql("SET LOCAL statement_timeout = '10s'")
-    for table in Base.metadata.sorted_tables:
+    for table in metadata.sorted_tables:
         ddl = str(CreateTable(table).compile(dialect=connection.dialect)).strip()
         if table.schema is not None or not ddl.startswith("CREATE TABLE "):
             raise ValueError("仅支持在临时命名空间创建无显式 schema 的表")
@@ -48,11 +49,12 @@ def _orm_settings(pytestconfig: pytest.Config) -> DatabaseSettings:
 
 @pytest_asyncio.fixture
 async def database(tmp_path: Path, _orm_settings: DatabaseSettings) -> AsyncIterator[Database]:
+    metadata = load_model_metadata()
     if _orm_settings.driver == "sqlite":
         async with open_database(_orm_settings, data_dir=tmp_path) as resource:
             async with resource.transaction() as session:
                 connection = await session.connection()
-                await connection.run_sync(Base.metadata.create_all)
+                await connection.run_sync(metadata.create_all)
             yield resource
         return
 
@@ -62,7 +64,7 @@ async def database(tmp_path: Path, _orm_settings: DatabaseSettings) -> AsyncIter
             # 每个用例独占连接。业务提交和回滚只影响保存点，外层事务始终回滚。
             transaction = await connection.begin()
             try:
-                await _create_temporary_tables(connection)
+                await _create_temporary_tables(connection, metadata)
                 sessions = async_sessionmaker(
                     connection,
                     join_transaction_mode="create_savepoint",

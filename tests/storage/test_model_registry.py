@@ -1,0 +1,135 @@
+"""验证应用模型的独立加载、注册清单和 SQLite、PostgreSQL 中实际创建的表结构。"""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from alembic.autogenerate import compare_metadata
+from alembic.migration import MigrationContext
+from sqlalchemy import Column, Integer, MetaData, Table, inspect
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+import app.storage.model_registry as registry
+from app.credentials.persistence.models import Credential
+from app.model_provider.persistence.models import Model, Provider
+from app.storage.database import Database
+from app.storage.orm.base import Base
+
+_TABLES = ("credentials", "model_providers", "models")
+
+
+def test_registry_loads_all_tables_in_a_fresh_interpreter(tmp_path: Path) -> None:
+    # pytest 收集测试时已经导入业务模型，需要新进程来检验注册入口的独立性。
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from app.storage.orm.base import Base
+assert not Base.metadata.tables
+from app.storage.model_registry import load_model_metadata
+metadata = load_model_metadata()
+assert metadata is Base.metadata
+assert load_model_metadata() is metadata
+assert [table.key for table in metadata.sorted_tables] == sys.argv[2:]
+"""
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(root), *_TABLES],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_registry_returns_the_original_mapped_tables() -> None:
+    metadata = registry.load_model_metadata()
+    assert metadata is Base.registry.metadata is Base.metadata
+    for model, name in zip((Credential, Provider, Model), _TABLES, strict=True):
+        assert inspect(model).local_table is metadata.tables[name]
+    assert {mapper.class_ for mapper in Base.registry.mappers} == {Credential, Provider, Model}
+
+
+@pytest.mark.parametrize(
+    ("models", "message"),
+    [
+        ((), "不能为空"),
+        ((Provider, Model), "credentials"),
+        ((Credential, Provider), "models"),
+        ((Base,), "Base.registry"),
+    ],
+)
+def test_rejects_incomplete_or_unmapped_models(
+    monkeypatch: pytest.MonkeyPatch, models: tuple[type[Base], ...], message: str
+) -> None:
+    monkeypatch.setattr(registry, "_ORM_MODELS", models)
+    with pytest.raises(RuntimeError, match=message):
+        registry.load_model_metadata()
+
+
+def test_rejects_another_mapper_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    class OtherBase(DeclarativeBase):
+        pass
+
+    class Other(OtherBase):
+        __tablename__ = "other"
+        id: Mapped[int] = mapped_column(primary_key=True)
+
+    monkeypatch.setattr(registry, "_ORM_MODELS", (Other,))
+    with pytest.raises(RuntimeError, match="Other .*Base.registry"):
+        registry.load_model_metadata()
+
+
+def test_rejects_same_table_name_in_another_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 使用隔离的基类，避免异常路径测试污染应用元数据和后续数据库用例。
+    class TestBase(DeclarativeBase):
+        pass
+
+    class WrongTable(TestBase):
+        __tablename__ = "sample"
+        metadata = MetaData()
+        id: Mapped[int] = mapped_column(primary_key=True)
+
+    Table("sample", TestBase.metadata, Column("id", Integer, primary_key=True))
+    monkeypatch.setattr(registry, "Base", TestBase)
+    monkeypatch.setattr(registry, "_ORM_MODELS", (WrongTable,))
+    with pytest.raises(RuntimeError, match="WrongTable .*Base.metadata"):
+        registry.load_model_metadata()
+
+
+def _check_schema(connection: Connection) -> None:
+    schema = inspect(connection)
+    metadata = registry.load_model_metadata()
+    if connection.dialect.name == "postgresql":
+        # PostgreSQL 的普通表枚举不含临时表，只检查当前连接可见的临时对象。
+        assert set(schema.get_temp_table_names()) == set(_TABLES)
+    else:
+        assert connection.dialect.name == "sqlite"
+        assert set(schema.get_table_names()) == set(_TABLES)
+        assert compare_metadata(MigrationContext.configure(connection), metadata) == []
+
+    for name in _TABLES:
+        assert {column["name"] for column in schema.get_columns(name)} == set(metadata.tables[name].columns.keys())
+        primary_key = schema.get_pk_constraint(name)
+        assert primary_key["constrained_columns"] == ["id"]
+        assert primary_key["name"] == f"pk_{name}"
+
+    assert schema.get_foreign_keys("credentials") == []
+    for name, column, parent in (
+        ("model_providers", "credential_id", "credentials"),
+        ("models", "provider_id", "model_providers"),
+    ):
+        (foreign_key,) = schema.get_foreign_keys(name)
+        assert foreign_key["constrained_columns"] == [column]
+        assert foreign_key["referred_table"] == parent
+        assert foreign_key["referred_columns"] == ["id"]
+        assert foreign_key["name"] == f"fk_{name}_{column}_{parent}_id"
+
+
+@pytest.mark.asyncio
+async def test_database_contains_registered_tables_and_foreign_keys(database: Database) -> None:
+    async with database.transaction() as session:
+        connection = await session.connection()
+        await connection.run_sync(_check_schema)
