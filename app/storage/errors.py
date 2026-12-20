@@ -6,11 +6,15 @@ class DatabaseError(RuntimeError):
 
 
 class DatabaseSetupError(DatabaseError):
-    """无法准备数据库路径、驱动或引擎。"""
+    """无法准备数据库路径、驱动、引擎或迁移脚本。"""
 
 
 class DatabaseConnectionError(DatabaseError):
     """数据库连接或启动检查失败。"""
+
+
+class DatabaseSchemaError(DatabaseError):
+    """数据库记录的迁移版本不符合当前应用要求。"""
 
 
 class DatabaseClosedError(DatabaseError):
