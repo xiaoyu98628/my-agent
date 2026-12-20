@@ -1,11 +1,36 @@
+# 应用配置
 [app]
 name = "my-agent"
 
 [logging]
+# 可选值 DEBUG、INFO、WARNING、ERROR
 level = "INFO"
 
+# 数据库配置
 [database]
+# 可选值 sqlite、postgresql
 driver = "sqlite"
 
+# SQLite 配置
 [database.sqlite]
+# 相对于配置文件所在目录
+path = "my-agent.sqlite3"
+# 数据库锁等待时间，单位为秒
 timeout_seconds = 30
+
+# PostgreSQL 配置
+# 使用 PostgreSQL 时，将 database.driver 修改为 "postgresql"，
+# 并取消下面配置项的注释，填写实际连接信息。
+
+# [database.postgresql]
+# host = "127.0.0.1"
+# port = 5432
+# database = "my_agent"
+# username = "my_agent"
+
+# 如数据库要求密码，请在本地配置文件中单独填写 password。
+
+# connect_timeout_seconds = 10
+# pool_size = 5
+# max_overflow = 10
+# pool_pre_ping = true

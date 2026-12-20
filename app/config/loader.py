@@ -1,10 +1,25 @@
-"""初始化应用首次启动所需的配置文件。"""
+"""提供相互独立的 TOML 读取和首次启动初始化操作。"""
 
+import tomllib
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from filelock import FileLock
+
+
+def read_config_file(path: Path) -> dict[str, object]:
+    """只读配置，文件缺失时使用模型默认值，其他读取错误交给调用方。"""
+    if not path.is_absolute():
+        raise ValueError("配置文件必须使用绝对路径")
+
+    try:
+        with path.open("rb") as file:
+            return tomllib.load(file)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise
+        return {}
 
 
 def ensure_config_file(path: Path) -> None:

@@ -1,4 +1,4 @@
-"""使用临时 SQLite 文件验证引擎行为，离线检查 PostgreSQL 连接参数。"""
+"""验证 SQLite 引擎、PostgreSQL 连接参数及显式启用的 PostgreSQL 测试连接。"""
 
 import asyncio
 from collections.abc import AsyncIterator
@@ -11,9 +11,40 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.config.database import DatabaseSettings, PostgreSQLSettings, SQLiteSettings
+from app.config.settings import Settings
 from app.storage.engine import create_database_engine
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture
+def configured_database(tmp_path: Path, _postgresql_settings: DatabaseSettings | None) -> DatabaseSettings:
+    if _postgresql_settings is not None:
+        return _postgresql_settings
+    path = tmp_path / "config.toml"
+    path.write_text('[database.sqlite]\npath = "nested/agent.db"\ntimeout_seconds = 2.5\n', encoding="utf-8")
+    settings = Settings(config_file=path).database
+    assert settings.url.database == str(tmp_path.resolve() / "nested/agent.db")
+    return settings
+
+
+async def test_engine_connects_to_database_selected_by_toml(
+    configured_database: DatabaseSettings,
+) -> None:
+    resource = await asyncio.to_thread(create_database_engine, configured_database)
+    try:
+        async with resource.connect() as connection:
+            assert connection.dialect.name == configured_database.driver
+            if configured_database.driver == "sqlite":
+                files = await connection.exec_driver_sql("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                assert files.scalar_one() == resource.url.database
+                assert (await connection.exec_driver_sql("PRAGMA busy_timeout")).scalar_one() == 2500
+            else:
+                assert configured_database.postgresql is not None
+                current = await connection.exec_driver_sql("SELECT current_database()")
+                assert current.scalar_one() == configured_database.postgresql.database
+    finally:
+        await resource.dispose()
 
 
 @pytest_asyncio.fixture

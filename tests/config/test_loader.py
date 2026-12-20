@@ -7,8 +7,18 @@ from tomllib import TOMLDecodeError
 
 import pytest
 
-from app.config.loader import ensure_config_file
+from app.config.loader import ensure_config_file, read_config_file
 from app.config.settings import Settings
+
+
+def test_read_config_file_does_not_create_or_enrich_toml(tmp_path: Path) -> None:
+    path = tmp_path / "state" / "config.toml"
+    assert read_config_file(path) == {}
+    assert not path.parent.exists()
+
+    path.parent.mkdir()
+    path.write_text('[database.sqlite]\npath = "local.db"\n', encoding="utf-8")
+    assert read_config_file(path) == {"database": {"sqlite": {"path": "local.db"}}}
 
 
 def test_first_run(tmp_path: Path) -> None:

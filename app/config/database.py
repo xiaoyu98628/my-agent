@@ -7,6 +7,7 @@ from pydantic import Field, SecretStr, model_validator
 from sqlalchemy import URL
 
 from app.config.base import ConfigModel
+from app.runtime import paths
 
 
 class SQLiteSettings(ConfigModel):
@@ -54,8 +55,11 @@ def _sqlite_path(directory: Path, path: Path) -> Path:
 class DatabaseSettings(ConfigModel):
     """保存后端选择和两种数据库的独立配置。"""
 
-    data_dir: Path = Field(exclude=True, repr=False)
+    # 单独构造时使用应用数据目录，读取 TOML 时由 Settings 传入配置文件所在目录。
+    data_dir: Path = Field(default_factory=paths.data_dir, exclude=True, repr=False)
+
     driver: Literal["sqlite", "postgresql"] = "sqlite"
+
     sqlite: SQLiteSettings = Field(default_factory=SQLiteSettings)
     postgresql: PostgreSQLSettings | None = None
 
@@ -80,6 +84,7 @@ class DatabaseSettings(ConfigModel):
     def url(self) -> URL:
         """生成当前后端的连接地址，不创建目录、引擎或连接。"""
         selected = self.selected
+
         if isinstance(selected, SQLiteSettings):
             path = _sqlite_path(self.data_dir, selected.path)
             return URL.create("sqlite+aiosqlite", database=str(path))
