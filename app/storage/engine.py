@@ -10,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import ConnectionPoolEntry
 
 from app.config.database import DatabaseSettings, SQLiteSettings
-from app.storage.connection import build_database_url
 from app.storage.errors import DatabaseConnectionError
 
 
@@ -31,9 +30,9 @@ def _begin_sqlite(connection: Connection) -> None:
     connection.exec_driver_sql("BEGIN")
 
 
-def create_database_engine(database: DatabaseSettings, *, data_dir: Path) -> AsyncEngine:
+def create_database_engine(database: DatabaseSettings) -> AsyncEngine:
     """准备 SQLite 父目录并创建引擎，首次获取连接时才访问数据库。"""
-    url = build_database_url(database, data_dir=data_dir)
+    url = database.url
     selected = database.selected
 
     if isinstance(selected, SQLiteSettings):

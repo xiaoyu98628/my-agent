@@ -1,24 +1,26 @@
-"""聚合应用配置，仅从指定的 TOML 文件加载业务字段。"""
+"""一次读取整份 TOML，由嵌套模型校验各配置段。"""
 
+import tomllib
 from pathlib import Path
 
 from pydantic import Field
-from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict, TomlConfigSettingsSource
+from pydantic_settings import BaseSettings, InitSettingsSource, PydanticBaseSettingsSource, SettingsConfigDict
 
 from app.config.app import AppSettings
 from app.config.base import BASE_MODEL_CONFIG
 from app.config.database import DatabaseSettings
 from app.config.logging import LoggingSettings
+from app.runtime.paths import default_config_file
 
 
 class Settings(BaseSettings):
-    """保存启动时加载的配置快照。"""
+    """保存本次启动的配置快照，读取配置不创建文件。"""
 
-    model_config = SettingsConfigDict(**BASE_MODEL_CONFIG)
+    model_config = SettingsConfigDict(**BASE_MODEL_CONFIG, case_sensitive=True)
 
     config_file: Path = Field(exclude=True, repr=False)
     app: AppSettings = Field(default_factory=AppSettings)
-    database: DatabaseSettings = Field(default_factory=DatabaseSettings)
+    database: DatabaseSettings
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
 
     @classmethod
@@ -30,18 +32,28 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        """配置文件位置由启动层提供，禁用环境变量等其他来源。"""
-        path = init_settings().get("config_file")
+        """构造参数优先于 TOML，配置文件所在目录决定 SQLite 路径基准。"""
+        args = init_settings()
+        path = Path(args["config_file"]) if "config_file" in args else default_config_file()
+        if not path.is_absolute():
+            raise ValueError("配置文件必须使用绝对路径")
 
-        if path is None:
-            raise ValueError("缺少配置文件路径")
+        try:
+            with path.open("rb") as file:
+                values = tomllib.load(file)
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise
+            values = {}
 
-        source = TomlConfigSettingsSource(
-            settings_cls,
-            toml_file=path,
-        )
-
-        if "config_file" in source():
+        if "config_file" in values:
             raise ValueError("TOML 中不能指定 config_file")
 
-        return init_settings, source
+        # 只为 SQLite 补充路径基准，其余嵌套字段交给 Pydantic。
+        database = values.setdefault("database", {})
+        if isinstance(database, dict):
+            if "data_dir" in database:
+                raise ValueError("TOML 中不能指定 database.data_dir")
+            database["data_dir"] = path.parent
+
+        return init_settings, InitSettingsSource(settings_cls, {"config_file": path, **values})

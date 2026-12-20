@@ -5,7 +5,6 @@ import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, DisconnectionError, IntegrityError, NoSuchModuleError
@@ -57,10 +56,15 @@ async def _check_connection(engine: AsyncEngine) -> None:
 
 
 @asynccontextmanager
-async def open_database(settings: DatabaseSettings, *, data_dir: Path) -> AsyncGenerator[Database]:
+async def open_database(
+    settings: DatabaseSettings,
+) -> AsyncGenerator[Database]:
     """检查连接后提供数据库资源，退出前调用方应先结束所有使用它的任务。"""
     try:
-        engine = await asyncio.to_thread(create_database_engine, settings, data_dir=data_dir)
+        engine = await asyncio.to_thread(
+            create_database_engine,
+            settings,
+        )
     except (OSError, ValueError, ModuleNotFoundError, NoSuchModuleError) as exc:
         raise DatabaseSetupError("数据库初始化失败") from exc
 

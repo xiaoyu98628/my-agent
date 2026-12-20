@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import Field, SecretStr, model_validator
+from sqlalchemy import URL
 
 from app.config.base import ConfigModel
 
@@ -30,25 +31,38 @@ class PostgreSQLSettings(ConfigModel):
     max_overflow: int = Field(default=10, ge=0)
     pool_pre_ping: bool = True
 
+
+def _sqlite_path(directory: Path, path: Path) -> Path:
+    if not directory.is_absolute():
+        raise ValueError("应用数据目录必须是绝对路径")
+
+    if path.anchor or ".." in path.parts:
+        raise ValueError("SQLite 路径必须相对于应用数据目录")
+
+    if not path.name.strip() or path.name == ":memory:" or "\x00" in str(path):
+        raise ValueError("SQLite 路径必须指定有效的文件名")
+
+    root = directory.resolve()
+    target = (root / path).resolve()
+
+    if not target.is_relative_to(root) or target == root or target.is_dir():
+        raise ValueError("SQLite 文件必须位于应用数据目录内")
+
+    return target
+
+
 class DatabaseSettings(ConfigModel):
     """保存后端选择和两种数据库的独立配置。"""
 
+    data_dir: Path = Field(exclude=True, repr=False)
     driver: Literal["sqlite", "postgresql"] = "sqlite"
-
-    sqlite: SQLiteSettings = Field(
-        default_factory=SQLiteSettings
-    )
-
+    sqlite: SQLiteSettings = Field(default_factory=SQLiteSettings)
     postgresql: PostgreSQLSettings | None = None
 
     @model_validator(mode="after")
     def validate_selected_driver(self) -> Self:
-        """选择 PostgreSQL 时要求提供对应配置。"""
-        if self.driver == "postgresql" and self.postgresql is None:
-            raise ValueError(
-                "使用 PostgreSQL 时必须配置 database.postgresql"
-            )
-
+        """选择 PostgreSQL 时，在创建配置对象时就检查必填的配置段。"""
+        _ = self.selected
         return self
 
     @property
@@ -58,6 +72,23 @@ class DatabaseSettings(ConfigModel):
             return self.sqlite
 
         if self.postgresql is None:
-            raise ValueError("PostgreSQL 配置缺失")
+            raise ValueError("使用 PostgreSQL 时必须配置 database.postgresql")
 
         return self.postgresql
+
+    @property
+    def url(self) -> URL:
+        """生成当前后端的连接地址，不创建目录、引擎或连接。"""
+        selected = self.selected
+        if isinstance(selected, SQLiteSettings):
+            path = _sqlite_path(self.data_dir, selected.path)
+            return URL.create("sqlite+aiosqlite", database=str(path))
+
+        return URL.create(
+            "postgresql+asyncpg",
+            host=selected.host,
+            port=selected.port,
+            database=selected.database,
+            username=selected.username,
+            password=selected.password.get_secret_value() if selected.password is not None else None,
+        )

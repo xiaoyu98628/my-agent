@@ -1,19 +1,25 @@
 """验证模型默认值、配置校验和数据库选择。"""
 
+import tomllib
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
 
-from app.config.loader import load_settings
+from app.config.loader import ensure_config_file
+from app.config.settings import Settings
+from app.runtime import paths
 
 
 def test_defaults_match_template(tmp_path: Path) -> None:
-    generated = load_settings(tmp_path / "generated.toml")
+    template = tmp_path / "generated.toml"
+    ensure_config_file(template)
+    generated = Settings(config_file=template)
     empty = tmp_path / "empty.toml"
     empty.write_bytes(b"")
 
-    defaults = load_settings(empty)
+    defaults = Settings(config_file=empty)
 
     assert defaults.app == generated.app
     assert defaults.logging == generated.logging
@@ -29,6 +35,9 @@ def test_defaults_match_template(tmp_path: Path) -> None:
         '[app]\ndata_dir = "other"',
         '[logging]\nlevel = "TRACE"',
         '[logging]\nstream = "stdout"',
+        '[databse]\ndriver = "postgresql"',
+        'database = "sqlite"',
+        '[database]\ndirver = "postgresql"',
         '[database]\ndriver = "mysql"',
         '[database]\ndriver = "postgresql"',
         "[database.sqlite]\ntimeout_seconds = 0",
@@ -40,7 +49,7 @@ def test_invalid_settings(tmp_path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
     with pytest.raises(ValidationError):
-        load_settings(path)
+        Settings(config_file=path)
 
 
 @pytest.mark.parametrize("level", ["DEBUG", "INFO", "WARNING", "ERROR"])
@@ -49,7 +58,7 @@ def test_logging_level(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: s
     path.write_text(f'[logging]\nlevel = "{level}"', encoding="utf-8")
     monkeypatch.setenv("LOGGING", '{"level":"TRACE"}')
 
-    assert load_settings(path).logging.level == level
+    assert Settings(config_file=path).logging.level == level
 
 
 def test_cannot_redirect_config(tmp_path: Path) -> None:
@@ -57,7 +66,7 @@ def test_cannot_redirect_config(tmp_path: Path) -> None:
     path.write_text('config_file = "other.toml"', encoding="utf-8")
 
     with pytest.raises(ValueError, match="TOML 中不能指定 config_file"):
-        load_settings(path)
+        Settings(config_file=path)
 
 
 def test_postgresql_selection(tmp_path: Path) -> None:
@@ -67,8 +76,74 @@ def test_postgresql_selection(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    database = load_settings(path).database
+    database = Settings(config_file=path).database
 
     assert database.postgresql is not None
     assert database.selected == database.postgresql
     assert database.postgresql.database == "test_db"
+    assert database.url.drivername == "postgresql+asyncpg"
+    assert database.url.database == "test_db"
+
+
+def test_missing_file_is_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = tmp_path / "state"
+    monkeypatch.setattr(paths, "data_dir", lambda: directory)
+
+    settings = Settings()
+
+    assert settings.config_file == directory / "config.toml"
+    assert settings.database.data_dir == directory
+    assert settings.database.url.database == str(directory.resolve() / "my-agent.sqlite3")
+    assert not directory.exists()
+
+
+def test_one_document_and_explicit_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[app]\nname = "from-file"\n[logging]\nlevel = "DEBUG"\n'
+        '[database.sqlite]\npath = "db/local.db"\ntimeout_seconds = 12\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DATABASE", '{"driver":"postgresql"}')
+    monkeypatch.setenv("CONFIG_FILE", str(tmp_path / "unrelated.toml"))
+    with patch.object(paths, "data_dir", side_effect=AssertionError), patch("tomllib.load", wraps=tomllib.load) as load:
+        settings = Settings(config_file=path, database={"sqlite": {"timeout_seconds": 9}})
+        load.assert_called_once()
+
+    assert settings.app.name == "from-file"
+    assert settings.logging.level == "DEBUG"
+    assert settings.database.sqlite.timeout_seconds == 9
+    assert settings.database.url.database == str(tmp_path.resolve() / "db" / "local.db")
+    assert not (tmp_path / "db").exists()
+    assert "data_dir" not in settings.model_dump()["database"]
+    assert "url" not in settings.model_dump()["database"]
+
+
+def test_toml_cannot_set_database_directory(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('[database]\ndata_dir = "other"', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"database\.data_dir"):
+        Settings(config_file=path)
+
+
+def test_relative_config_path_rejected() -> None:
+    with pytest.raises(ValueError, match="绝对路径"):
+        Settings(config_file=Path("config.toml"))
+
+
+def test_unreadable_config_does_not_fall_back_to_sqlite(tmp_path: Path) -> None:
+    with patch.object(Path, "open", side_effect=PermissionError), pytest.raises(PermissionError):
+        Settings(config_file=tmp_path / "config.toml")
+
+
+def test_dangling_link_does_not_fall_back_to_sqlite(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    try:
+        path.symlink_to(tmp_path / "missing.toml")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"当前环境无法创建文件符号链接：{exc}")
+
+    ensure_config_file(path)
+    with pytest.raises(FileNotFoundError):
+        Settings(config_file=path)
+    assert path.is_symlink()

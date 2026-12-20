@@ -41,7 +41,7 @@ def disposed(monkeypatch: pytest.MonkeyPatch) -> list[AsyncEngine]:
 
 async def test_database_lifetime(tmp_path: Path, disposed: list[AsyncEngine]) -> None:
     async with asyncio.timeout(5), AsyncExitStack() as stack:
-        database = await stack.enter_async_context(open_database(DatabaseSettings(), data_dir=tmp_path))
+        database = await stack.enter_async_context(open_database(DatabaseSettings(data_dir=tmp_path)))
         # 首次业务事务之前就应完成连接检查，并归还 SQLite 唯一的连接。
         assert (tmp_path / "my-agent.sqlite3").is_file()
         assert not disposed
@@ -61,7 +61,7 @@ async def test_database_lifetime(tmp_path: Path, disposed: list[AsyncEngine]) ->
 
 async def test_invalid_data_dir_fails_before_engine_creation(disposed: list[AsyncEngine]) -> None:
     with pytest.raises(DatabaseSetupError) as failure:
-        async with open_database(DatabaseSettings(), data_dir=Path("relative")):
+        async with open_database(DatabaseSettings(data_dir=Path("relative"))):
             pytest.fail("路径无效时不应交出数据库资源")
 
     assert isinstance(failure.value.__cause__, ValueError)
@@ -70,6 +70,7 @@ async def test_invalid_data_dir_fails_before_engine_creation(disposed: list[Asyn
 
 async def test_postgresql_connect_timeout_during_startup(tmp_path: Path, disposed: list[AsyncEngine]) -> None:
     settings = DatabaseSettings(
+        data_dir=tmp_path,
         driver="postgresql",
         postgresql=PostgreSQLSettings(host="db.example.test", database="agent_test", username="demo"),
     )
@@ -78,7 +79,7 @@ async def test_postgresql_connect_timeout_during_startup(tmp_path: Path, dispose
         patch("asyncpg.connect", new_callable=AsyncMock, side_effect=original) as connect,
         pytest.raises(DatabaseConnectionError) as failure,
     ):
-        async with open_database(settings, data_dir=tmp_path):
+        async with open_database(settings):
             pytest.fail("连接超时时不应交出数据库资源")
 
     connect.assert_awaited_once()
@@ -96,7 +97,7 @@ async def test_setup_failure_disposes_engine(tmp_path: Path, disposed: list[Asyn
         else patch.object(AsyncConnection, "execute", side_effect=original)
     )
     with fault, pytest.raises(LookupError) as failure:
-        async with open_database(DatabaseSettings(), data_dir=tmp_path):
+        async with open_database(DatabaseSettings(data_dir=tmp_path)):
             pytest.fail("启动检查失败时不应交出数据库资源")
 
     assert failure.value is original
@@ -105,7 +106,7 @@ async def test_setup_failure_disposes_engine(tmp_path: Path, disposed: list[Asyn
 
 async def test_business_error_rolls_back_without_closing_database(tmp_path: Path, disposed: list[AsyncEngine]) -> None:
     original = TimeoutError("业务操作超时")
-    async with asyncio.timeout(5), open_database(DatabaseSettings(), data_dir=tmp_path) as database:
+    async with asyncio.timeout(5), open_database(DatabaseSettings(data_dir=tmp_path)) as database:
         async with database.transaction() as session:
             await session.execute(text("CREATE TABLE notes (id INTEGER PRIMARY KEY)"))
 
@@ -125,7 +126,7 @@ async def test_business_error_rolls_back_without_closing_database(tmp_path: Path
 async def test_duplicate_value_rolls_back_entire_transaction(tmp_path: Path) -> None:
     marker = "private-note-marker"
     insert = text("INSERT INTO notes (title) VALUES (:title)")
-    async with asyncio.timeout(5), open_database(DatabaseSettings(), data_dir=tmp_path) as database:
+    async with asyncio.timeout(5), open_database(DatabaseSettings(data_dir=tmp_path)) as database:
         async with database.transaction() as session:
             await session.execute(text("CREATE TABLE notes (title TEXT UNIQUE)"))
             await session.execute(insert, {"title": marker})
@@ -142,7 +143,7 @@ async def test_duplicate_value_rolls_back_entire_transaction(tmp_path: Path) -> 
 
 
 async def test_deferred_foreign_key_violation_on_commit(tmp_path: Path) -> None:
-    async with asyncio.timeout(5), open_database(DatabaseSettings(), data_dir=tmp_path) as database:
+    async with asyncio.timeout(5), open_database(DatabaseSettings(data_dir=tmp_path)) as database:
         async with database.transaction() as session:
             await session.execute(text("CREATE TABLE parent (id INTEGER PRIMARY KEY)"))
             await session.execute(
@@ -163,7 +164,7 @@ async def test_deferred_foreign_key_violation_on_commit(tmp_path: Path) -> None:
 
 
 async def test_invalid_sql_is_not_a_constraint_error(tmp_path: Path) -> None:
-    async with open_database(DatabaseSettings(), data_dir=tmp_path) as database:
+    async with open_database(DatabaseSettings(data_dir=tmp_path)) as database:
         with pytest.raises(DatabaseOperationError) as failure:
             async with database.transaction() as session:
                 await session.execute(text("SELECT * FROM missing_table"))
@@ -175,7 +176,7 @@ async def test_invalid_sql_is_not_a_constraint_error(tmp_path: Path) -> None:
 
 async def test_pool_timeout_is_a_database_operation_error(tmp_path: Path) -> None:
     original = PoolTimeoutError("private-pool-marker")
-    async with open_database(DatabaseSettings(), data_dir=tmp_path) as database:
+    async with open_database(DatabaseSettings(data_dir=tmp_path)) as database:
         with patch.object(Engine, "connect", side_effect=original), pytest.raises(DatabaseOperationError) as failure:
             async with database.transaction() as session:
                 await session.execute(text("SELECT 1"))
@@ -188,7 +189,7 @@ async def test_cancellation_disposes_engine(tmp_path: Path, disposed: list[Async
     ready = asyncio.Event()
 
     async def run() -> None:
-        async with open_database(DatabaseSettings(), data_dir=tmp_path) as database:
+        async with open_database(DatabaseSettings(data_dir=tmp_path)) as database:
             async with database.transaction() as session:
                 await session.execute(text("SELECT 1"))
                 ready.set()
@@ -218,7 +219,7 @@ async def test_disposal_failure_keeps_primary_error(
     monkeypatch.setattr(AsyncEngine, "dispose", fail_after_dispose)
     expected = original if body_failed else cleanup
     with pytest.raises(type(expected)) as failure:
-        async with open_database(DatabaseSettings(), data_dir=tmp_path):
+        async with open_database(DatabaseSettings(data_dir=tmp_path)):
             if body_failed:
                 raise original
 

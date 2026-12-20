@@ -31,7 +31,7 @@ class _Note(_Base):
 
 @pytest_asyncio.fixture
 async def sessions(tmp_path: Path) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    engine = create_database_engine(DatabaseSettings(), data_dir=tmp_path)
+    engine = create_database_engine(DatabaseSettings(data_dir=tmp_path))
     try:
         async with engine.begin() as connection:
             await connection.run_sync(_Base.metadata.create_all)

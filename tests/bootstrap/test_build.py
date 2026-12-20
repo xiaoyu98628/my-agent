@@ -12,12 +12,14 @@ from app.runtime import paths
 
 def test_startup_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     directory = tmp_path / "state"
-    monkeypatch.setattr(build, "data_dir", lambda: directory)
     path = directory / "config.toml"
+    monkeypatch.setattr(build, "default_config_file", lambda: path)
 
     first = build.load_startup_settings()
     assert first.config_file == path
     assert path.is_file()
+    assert first.database.url.database == str(directory.resolve() / "my-agent.sqlite3")
+    assert not (directory / "my-agent.sqlite3").exists()
 
     path.write_text('[app]\nname = "second"', encoding="utf-8")
     second = build.load_startup_settings()
@@ -44,13 +46,17 @@ def test_malformed_project_stops_before_loading_config(tmp_path: Path, monkeypat
 
 @pytest.mark.parametrize(
     ("config", "cause"),
-    [(b"[invalid", TOMLDecodeError), (b'[logging]\nlevel = "TRACE"', ValidationError)],
+    [
+        (b"[invalid", TOMLDecodeError),
+        (b'[logging]\nlevel = "TRACE"', ValidationError),
+        (b'[database.sqlite]\npath = "../outside.db"', ValueError),
+    ],
 )
 def test_config_failure_preserves_cause(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: bytes, cause: type[Exception]
 ) -> None:
-    monkeypatch.setattr(build, "data_dir", lambda: tmp_path)
     path = tmp_path / "config.toml"
+    monkeypatch.setattr(build, "default_config_file", lambda: path)
     path.write_bytes(config)
 
     with pytest.raises(build.StartupError) as failure:
@@ -65,6 +71,6 @@ def test_unexpected_failure_is_not_a_config_error(monkeypatch: pytest.MonkeyPatc
     def fail() -> Path:
         raise TypeError("unexpected failure")
 
-    monkeypatch.setattr(build, "data_dir", fail)
+    monkeypatch.setattr(build, "default_config_file", fail)
     with pytest.raises(TypeError, match="unexpected failure"):
         build.load_startup_settings()

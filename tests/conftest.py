@@ -37,10 +37,10 @@ async def _create_temporary_tables(connection: AsyncConnection, metadata: MetaDa
 
 
 @pytest.fixture(scope="session")
-def _orm_settings(pytestconfig: pytest.Config) -> DatabaseSettings:
+def _postgresql_settings(pytestconfig: pytest.Config) -> DatabaseSettings | None:
     config_path: Path | None = pytestconfig.getoption("--orm-postgresql-config")
     if config_path is None:
-        return DatabaseSettings()
+        return None
     settings = Settings(config_file=config_path.resolve(strict=True)).database
     if settings.driver != "postgresql":
         pytest.fail("指定的 ORM 集成测试配置必须选用 PostgreSQL")
@@ -48,17 +48,17 @@ def _orm_settings(pytestconfig: pytest.Config) -> DatabaseSettings:
 
 
 @pytest_asyncio.fixture
-async def database(tmp_path: Path, _orm_settings: DatabaseSettings) -> AsyncIterator[Database]:
+async def database(tmp_path: Path, _postgresql_settings: DatabaseSettings | None) -> AsyncIterator[Database]:
     metadata = load_model_metadata()
-    if _orm_settings.driver == "sqlite":
-        async with open_database(_orm_settings, data_dir=tmp_path) as resource:
+    if _postgresql_settings is None:
+        async with open_database(DatabaseSettings(data_dir=tmp_path)) as resource:
             async with resource.transaction() as session:
                 connection = await session.connection()
                 await connection.run_sync(metadata.create_all)
             yield resource
         return
 
-    engine = create_database_engine(_orm_settings, data_dir=tmp_path)
+    engine = create_database_engine(_postgresql_settings)
     try:
         async with engine.connect() as connection:
             # 每个用例独占连接。业务提交和回滚只影响保存点，外层事务始终回滚。

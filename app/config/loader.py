@@ -1,4 +1,4 @@
-"""负责初始化和读取指定位置的应用配置文件。"""
+"""初始化应用首次启动所需的配置文件。"""
 
 from importlib.resources import files
 from pathlib import Path
@@ -6,10 +6,9 @@ from tempfile import TemporaryDirectory
 
 from filelock import FileLock
 
-from app.config.settings import Settings
 
-
-def _ensure_config(path: Path) -> None:
+def ensure_config_file(path: Path) -> None:
+    """并发首次启动时只发布一份完整模板，保留已有文件。"""
     if path.exists() or path.is_symlink():
         return
 
@@ -30,13 +29,3 @@ def _ensure_config(path: Path) -> None:
                 path.hardlink_to(temporary)
             except FileExistsError:
                 return
-
-
-def load_settings(path: Path) -> Settings:
-    """首次启动时初始化配置文件，已有文件只读。"""
-    _ensure_config(path)
-
-    if not path.is_file():
-        raise ValueError(f"配置文件不可用：{path}")
-
-    return Settings(config_file=path)

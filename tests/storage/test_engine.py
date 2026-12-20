@@ -19,7 +19,7 @@ pytestmark = pytest.mark.asyncio
 @pytest_asyncio.fixture
 async def engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
     settings = SQLiteSettings(path=Path("nested/agent.sqlite3"), timeout_seconds=1.25)
-    resource = create_database_engine(DatabaseSettings(sqlite=settings), data_dir=tmp_path)
+    resource = create_database_engine(DatabaseSettings(data_dir=tmp_path, sqlite=settings))
     try:
         yield resource
     finally:
@@ -104,14 +104,15 @@ async def test_postgresql_pool_and_driver_options(tmp_path: Path) -> None:
         max_overflow=1,
         pool_pre_ping=False,
     )
-    settings = DatabaseSettings(driver="postgresql", postgresql=selected)
     directory = tmp_path / "unused"
+    settings = DatabaseSettings(data_dir=directory, driver="postgresql", postgresql=selected)
 
     with patch("app.storage.engine.create_async_engine", wraps=create_async_engine) as factory:
-        resource = create_database_engine(settings, data_dir=directory)
+        resource = create_database_engine(settings)
 
     try:
         options = factory.call_args.kwargs
+        assert resource.url == settings.url
         assert options["pool_size"] == 3
         assert options["max_overflow"] == 1
         assert options["pool_pre_ping"] is False

@@ -24,4 +24,5 @@ def test_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_name:
 
     expected = root if project_name == "my-agent" else home
     assert paths.data_dir() == expected / ".my-agent"
+    assert paths.default_config_file() == expected / ".my-agent" / "config.toml"
     assert not (expected / ".my-agent").exists()

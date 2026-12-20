@@ -2,9 +2,9 @@
 
 from typing import Literal
 
-from app.config.loader import load_settings
+from app.config.loader import ensure_config_file
 from app.config.settings import Settings
-from app.runtime.paths import data_dir
+from app.runtime.paths import default_config_file
 
 
 class StartupError(Exception):
@@ -18,11 +18,16 @@ class StartupError(Exception):
 def load_startup_settings() -> Settings:
     """确定数据目录并加载配置，将已知失败转换为启动异常。"""
     try:
-        directory = data_dir()
+        path = default_config_file()
     except (OSError, ValueError, RuntimeError) as exc:
         raise StartupError("data_dir") from exc
 
     try:
-        return load_settings(directory / "config.toml")
+        ensure_config_file(path)
+        settings = Settings(config_file=path)
+
+        # 启动时发现 SQLite 路径错误，解析 URL 不会打开数据库。
+        _ = settings.database.url
+        return settings
     except (OSError, ValueError) as exc:
         raise StartupError("config") from exc

@@ -8,21 +8,13 @@ from alembic import context
 from alembic.autogenerate.api import AutogenContext
 from sqlalchemy.engine import Connection
 
+from app.config.database import DatabaseSettings
 from app.config.settings import Settings
-from app.runtime.paths import data_dir
-from app.storage.connection import build_database_url
 from app.storage.engine import create_database_engine
 from app.storage.model_registry import load_model_metadata
 from app.storage.orm.types import UTCDateTime
 
-# this is the Alembic Config object, which provides
-# access to the values within the .ini file in use.
 config = context.config
-
-# Interpret the config file for Python logging.
-# This line sets up loggers basically.
-# if config.config_file_name is not None:
-#     fileConfig(config.config_file_name)
 
 # 命令行使用 alembic.ini 的日志配置，应用内调用沿用已有日志。
 if config.cmd_opts is not None and config.config_file_name is not None:
@@ -34,18 +26,13 @@ if config.cmd_opts is not None and config.config_file_name is not None:
 # target_metadata = mymodel.Base.metadata
 target_metadata = load_model_metadata()
 
-def load_migration_settings() -> Settings:
-    """使用应用配置，缺失时停止迁移，避免意外初始化默认数据库。"""
-    path = data_dir() / "config.toml"
-    if not path.is_file():
-        raise FileNotFoundError(f"迁移配置文件不可用：{path}")
-    return Settings(config_file=path)
 
 def render_item(kind: str, obj: object, _context: AutogenContext) -> str | Literal[False]:
     """让历史迁移只依赖 UTCDateTime 对应的数据库类型。"""
     if kind == "type" and isinstance(obj, UTCDateTime):
         return "sa.DateTime(timezone=True)"
     return False
+
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:
@@ -54,23 +41,11 @@ def render_item(kind: str, obj: object, _context: AutogenContext) -> str | Liter
 
 
 def run_migrations_offline() -> None:
-    """Run migrations in 'offline' mode.
-
-    This configures the context with just a URL
-    and not an Engine, though an Engine is acceptable
-    here as well.  By skipping the Engine creation
-    we don't even need a DBAPI to be available.
-
-    Calls to context.execute() here emit the given string to the
-    script output.
-
-    """
-    """按当前数据库方言生成 SQL，不创建引擎或连接。"""
-    settings = load_migration_settings()
-    url = build_database_url(settings.database, data_dir=settings.config_file.parent)
+    """只使用当前方言生成 SQL，不创建引擎。"""
+    database = Settings().database
 
     context.configure(
-        url=url,
+        url=database.url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -96,18 +71,9 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
-async def run_async_migrations(settings: Settings) -> None:
-    """In this scenario we need to create an Engine
-    and associate a connection with the context.
-
-    """
-
+async def run_async_migrations(database: DatabaseSettings) -> None:
     """创建本次命令专用的引擎，迁移结束后释放。"""
-    engine = await asyncio.to_thread(
-        create_database_engine,
-        settings.database,
-        data_dir=settings.config_file.parent,
-    )
+    engine = await asyncio.to_thread(create_database_engine, database)
 
     try:
         async with engine.connect() as connection:
@@ -123,9 +89,7 @@ async def run_async_migrations(settings: Settings) -> None:
 
 
 def run_migrations_online() -> None:
-    """Run migrations in 'online' mode."""
-
-    """优先复用调用方的连接，独立命令才启动事件循环。"""
+    """应用内优先复用调用方的连接，独立命令自行读取配置。"""
     if "connection" in config.attributes:
         connection = config.attributes["connection"]
         if not isinstance(connection, Connection):
@@ -133,7 +97,7 @@ def run_migrations_online() -> None:
         do_run_migrations(connection)
         return
 
-    asyncio.run(run_async_migrations(load_migration_settings()))
+    asyncio.run(run_async_migrations(Settings().database))
 
 
 if context.get_x_argument(as_dictionary=False):

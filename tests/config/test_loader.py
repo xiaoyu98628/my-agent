@@ -7,12 +7,14 @@ from tomllib import TOMLDecodeError
 
 import pytest
 
-from app.config.loader import load_settings
+from app.config.loader import ensure_config_file
+from app.config.settings import Settings
 
 
 def test_first_run(tmp_path: Path) -> None:
     path = tmp_path / "data" / "config.toml"
-    settings = load_settings(path)
+    ensure_config_file(path)
+    settings = Settings(config_file=path)
 
     template = files("app.config").joinpath("deploy", "config.toml")
     assert path.read_bytes() == template.read_bytes()
@@ -29,7 +31,8 @@ def test_existing_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("APP", '{"name":"env"}')
     monkeypatch.setenv("DATABASE", '{"driver":"postgresql"}')
 
-    settings = load_settings(path)
+    ensure_config_file(path)
+    settings = Settings(config_file=path)
 
     assert settings.app.name == "local"
     assert settings.database.driver == "sqlite"
@@ -40,22 +43,28 @@ def test_invalid_toml_is_preserved(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_bytes(b"[app")
 
+    ensure_config_file(path)
     with pytest.raises(TOMLDecodeError):
-        load_settings(path)
+        Settings(config_file=path)
 
     assert path.read_bytes() == b"[app"
 
 
 def test_directory_is_not_a_file(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="配置文件不可用"):
-        load_settings(tmp_path)
+    with pytest.raises(IsADirectoryError):
+        Settings(config_file=tmp_path)
 
 
 def test_concurrent_initialization(tmp_path: Path) -> None:
     path = tmp_path / "data" / "config.toml"
 
+    def initialize() -> Settings:
+        ensure_config_file(path)
+        return Settings(config_file=path)
+
     with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(load_settings, [path] * 4))
+        futures = [pool.submit(initialize) for _ in range(4)]
+        results = [future.result() for future in futures]
 
     assert all(item == results[0] for item in results)
     assert path.read_bytes() == files("app.config").joinpath("deploy", "config.toml").read_bytes()

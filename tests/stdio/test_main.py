@@ -17,7 +17,7 @@ from pathlib import Path
 from app.bootstrap import build
 
 directory = Path(sys.argv[1])
-build.data_dir = lambda: directory
+build.default_config_file = lambda: directory / "config.toml"
 """
 
 
@@ -75,7 +75,7 @@ def test_startup_error_is_logged_once(tmp_path: Path, failure: str, event: str) 
 def fail():
     raise {failure}("private-startup-marker")
 
-build.data_dir = fail
+build.default_config_file = fail
 """
     result = subprocess.run(_command(tmp_path, setup=setup), cwd=_ROOT, input=_INFO, capture_output=True, timeout=10)
 

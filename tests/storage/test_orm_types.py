@@ -41,7 +41,7 @@ class _UnknownOffset(tzinfo):
 
 @pytest_asyncio.fixture
 async def database(tmp_path: Path) -> AsyncIterator[Database]:
-    async with open_database(DatabaseSettings(), data_dir=tmp_path) as resource:
+    async with open_database(DatabaseSettings(data_dir=tmp_path)) as resource:
         async with resource.transaction() as session:
             connection = await session.connection()
             await connection.run_sync(_Base.metadata.create_all)
