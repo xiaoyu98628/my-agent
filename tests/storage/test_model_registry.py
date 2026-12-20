@@ -52,6 +52,15 @@ def test_registry_returns_the_original_mapped_tables() -> None:
     assert {mapper.class_ for mapper in Base.registry.mappers} == {Credential, Provider, Model}
 
 
+@pytest.mark.parametrize("table_name", _TABLES)
+def test_registered_table_and_all_columns_have_comments(table_name: str) -> None:
+    # 独立检查 ORM 声明，避免迁移和 ORM 同时遗漏同一条备注却仍然比较相等。
+    table = registry.load_model_metadata().tables[table_name]
+    assert table.comment and table.comment.strip(), f"{table_name} 缺少表备注"
+    for column in table.columns:
+        assert column.comment and column.comment.strip(), f"{table_name}.{column.name} 缺少字段备注"
+
+
 @pytest.mark.parametrize(
     ("models", "message"),
     [
@@ -115,6 +124,13 @@ def _check_schema(connection: Connection) -> None:
         primary_key = schema.get_pk_constraint(name)
         assert primary_key["constrained_columns"] == ["id"]
         assert primary_key["name"] == f"pk_{name}"
+
+    # 这三个字段只在 mapped_column 中声明备注，类型与可空性由 Mapped[int | None] 推导。
+    for table, names in (("credentials", ("format_version",)), ("models", ("context_window", "max_output_tokens"))):
+        columns = {column["name"]: column for column in schema.get_columns(table)}
+        for name in names:
+            assert isinstance(columns[name]["type"], Integer)
+            assert columns[name]["nullable"]
 
     assert schema.get_foreign_keys("credentials") == []
     for name, column, parent in (

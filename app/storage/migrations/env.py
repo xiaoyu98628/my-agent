@@ -11,6 +11,7 @@ from sqlalchemy.engine import Connection
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
 from app.storage.engine import create_database_engine
+from app.storage.migrations.revisions import split_by_table
 from app.storage.model_registry import load_model_metadata
 from app.storage.orm.types import UTCDateTime
 
@@ -20,10 +21,6 @@ config = context.config
 if config.cmd_opts is not None and config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-# add your model's MetaData object here
-# for 'autogenerate' support
-# from myapp import mymodel
-# target_metadata = mymodel.Base.metadata
 target_metadata = load_model_metadata()
 
 
@@ -31,13 +28,8 @@ def render_item(kind: str, obj: object, _context: AutogenContext) -> str | Liter
     """让历史迁移只依赖 UTCDateTime 对应的数据库类型。"""
     if kind == "type" and isinstance(obj, UTCDateTime):
         return "sa.DateTime(timezone=True)"
+
     return False
-
-
-# other values from the config, defined by the needs of env.py,
-# can be acquired:
-# my_important_option = config.get_main_option("my_important_option")
-# ... etc.
 
 
 def run_migrations_offline() -> None:
@@ -57,7 +49,7 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    """在当前连接上执行迁移，SQLite 连接由项目引擎显式开启事务。"""
+    """在当前连接上执行迁移，并为自动生成命令注册按表拆分规则。"""
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
@@ -65,6 +57,7 @@ def do_run_migrations(connection: Connection) -> None:
         render_as_batch=connection.dialect.name == "sqlite",
         transactional_ddl=True,
         render_item=render_item,
+        process_revision_directives=split_by_table if getattr(config.cmd_opts, "autogenerate", False) else None,
     )
 
     with context.begin_transaction():
@@ -92,8 +85,10 @@ def run_migrations_online() -> None:
     """应用内优先复用调用方的连接，独立命令自行读取配置。"""
     if "connection" in config.attributes:
         connection = config.attributes["connection"]
+
         if not isinstance(connection, Connection):
             raise TypeError("请通过 AsyncConnection.run_sync 传入同步 Connection")
+
         do_run_migrations(connection)
         return
 

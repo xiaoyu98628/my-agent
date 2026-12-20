@@ -35,15 +35,20 @@ class Credential(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "AND key_id IS NOT NULL AND format_version IS NOT NULL AND sealed_secret IS NOT NULL)",
             name="source_fields",
         ),
+        {"comment": "系统凭据的来源与存储信息"},
     )
 
-    kind: Mapped[str] = mapped_column(Text())
-    source: Mapped[Literal["env", "encrypted"]] = mapped_column(Text())
-    env_name: Mapped[str | None] = mapped_column(Text())
-    key_id: Mapped[str | None] = mapped_column(Text())
-    format_version: Mapped[int | None]
+    kind: Mapped[str] = mapped_column(Text(), comment="凭据类型，如 api_key")
+    source: Mapped[Literal["env", "encrypted"]] = mapped_column(
+        Text(),
+        comment="凭据来源，env 表示引用环境变量，encrypted 表示存储密文",
+    )
+    env_name: Mapped[str | None] = mapped_column(Text(), comment="存放凭据的环境变量名（仅 env）")
+    key_id: Mapped[str | None] = mapped_column(Text(), comment="加密凭据所用的密钥标识（仅 encrypted）")
+    format_version: Mapped[int | None] = mapped_column(comment="凭据密文的存储格式版本（仅 encrypted）")
     sealed_secret: Mapped[bytes | None] = mapped_column(
         LargeBinary(),
         deferred=True,
         deferred_raiseload=True,
+        comment="凭据密文（仅 encrypted）",
     )

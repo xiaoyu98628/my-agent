@@ -27,18 +27,28 @@ class Provider(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "NOT enabled OR auth_type = 'none' OR credential_id IS NOT NULL",
             name="enabled_auth_has_credential",
         ),
+        {"comment": "模型供应商的 API 连接与认证配置"},
     )
 
-    name: Mapped[str] = mapped_column(Text())
-    protocol: Mapped[str] = mapped_column(Text())
-    base_url: Mapped[str] = mapped_column(Text())
-    auth_type: Mapped[Literal["none", "bearer", "x_api_key"]] = mapped_column(Text(), default="none")
+    name: Mapped[str] = mapped_column(Text(), comment="供应商连接的显示名称")
+    protocol: Mapped[str] = mapped_column(
+        Text(),
+        comment="调用供应商 API 使用的协议标识，如 chat_completions",
+    )
+    base_url: Mapped[str] = mapped_column(Text(), comment="供应商 API 的基础 URL")
+    auth_type: Mapped[Literal["none", "bearer", "x_api_key"]] = mapped_column(
+        Text(),
+        default="none",
+        comment="认证方式，none 表示匿名，bearer 表示 Bearer 令牌，x_api_key 表示 X-API-Key 请求头",
+    )
     credential_id: Mapped[UUID | None] = mapped_column(
         ForeignKey(Credential.id, ondelete="RESTRICT"),
+        comment="认证凭据 ID，匿名连接须为空，需认证的连接启用时必填",
     )
     enabled: Mapped[bool] = mapped_column(
         Boolean(create_constraint=True, name="enabled_boolean"),
         default=False,
+        comment="是否启用该供应商连接",
     )
 
 
@@ -62,19 +72,31 @@ class Model(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "max_output_tokens > 0 AND max_output_tokens = CAST(max_output_tokens AS INTEGER)",
             name="max_output_tokens_valid",
         ),
+        {"comment": "供应商连接下的模型规格、能力与默认调用参数"},
     )
 
     provider_id: Mapped[UUID] = mapped_column(
         ForeignKey("model_providers.id", ondelete="RESTRICT"),
+        comment="模型所属的供应商连接 ID",
     )
-    remote_model_id: Mapped[str] = mapped_column(Text())
-    display_name: Mapped[str] = mapped_column(Text())
+    remote_model_id: Mapped[str] = mapped_column(
+        Text(),
+        comment="调用供应商 API 使用的模型标识，在同一连接下唯一",
+    )
+    display_name: Mapped[str] = mapped_column(Text(), comment="模型在本地显示的名称")
     enabled: Mapped[bool] = mapped_column(
         Boolean(create_constraint=True, name="enabled_boolean"),
+        comment="是否启用该模型",
     )
-    context_window: Mapped[int | None]
-    max_output_tokens: Mapped[int | None]
+    context_window: Mapped[int | None] = mapped_column(comment="模型上下文窗口大小，单位为 Token，NULL 表示未知")
+    max_output_tokens: Mapped[int | None] = mapped_column(comment="模型单次输出的 Token 数上限，NULL 表示未知")
 
     # 缺失时保存 SQL NULL，更新时整体替换经过校验的对象。
-    capabilities: Mapped[dict[str, object] | None] = mapped_column(JSON(none_as_null=True))
-    default_parameters: Mapped[dict[str, object] | None] = mapped_column(JSON(none_as_null=True))
+    capabilities: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True),
+        comment="模型已知能力（含版本号的 JSON 对象），NULL 表示能力未知",
+    )
+    default_parameters: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True),
+        comment="模型默认调用参数（含版本号的 JSON 对象），NULL 表示未配置",
+    )

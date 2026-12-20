@@ -1,0 +1,195 @@
+"""运行项目保存的迁移，验证初始版本的数据约束、回退行为和最新版本与 ORM 的一致性。"""
+
+from pathlib import Path
+
+import pytest
+import pytest_asyncio
+from alembic import command
+from alembic.config import Config
+from alembic.script import Script, ScriptDirectory
+from sqlalchemy import CheckConstraint, UniqueConstraint, inspect
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from app.runtime import paths
+from app.storage import migrations
+from app.storage.model_registry import load_model_metadata
+
+# 初始版本重新生成时编号会变化，逐步建表的顺序由外键依赖决定。
+_INITIAL_TABLES = ("credentials", "model_providers", "models")
+
+
+@pytest.fixture
+def project_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
+    # 只读取项目的配置和版本文件，所有数据库路径均指向本次测试目录。
+    monkeypatch.setattr(paths, "data_dir", lambda: tmp_path / "state")
+    ini = Path(migrations.__file__).resolve().parents[1] / "alembic.ini"
+    return Config(str(ini))
+
+
+def _history(directory: ScriptDirectory) -> list[Script]:
+    versions = list(directory.walk_revisions())
+    versions.reverse()
+    return versions
+
+
+def test_project_history_is_linear_and_starts_with_initial_revisions(project_config: Config) -> None:
+    directory = ScriptDirectory.from_config(project_config)
+    versions = _history(directory)
+    assert len(versions) >= len(_INITIAL_TABLES)
+    assert directory.get_bases() == [versions[0].revision]
+    assert directory.get_heads() == [versions[-1].revision]
+    assert all(script.dependencies is None for script in versions)
+    for parent, child in zip(versions[:-1], versions[1:], strict=True):
+        assert child.down_revision == parent.revision
+
+
+def test_sqlite_project_head_matches_orm_after_replay(project_config: Config) -> None:
+    command.upgrade(project_config, "head")
+    command.current(project_config, check_heads=True)
+    command.check(project_config)
+    command.downgrade(project_config, "base")
+    command.upgrade(project_config, "head")
+    command.check(project_config)
+    assert not paths.default_config_file().exists()
+
+
+def _verify_schema(connection: Connection) -> None:
+    inspector = inspect(connection)
+    for table in load_model_metadata().sorted_tables:
+        columns = inspector.get_columns(table.name)
+        assert [c["name"] for c in columns] == list(table.columns.keys())
+        assert {c["name"] for c in columns if c["nullable"]} == {c.name for c in table.columns if c.nullable}
+        assert inspector.get_pk_constraint(table.name)["constrained_columns"] == ["id"]
+        expected_unique = {tuple(c.columns.keys()) for c in table.constraints if isinstance(c, UniqueConstraint)}
+        assert {tuple(c["column_names"]) for c in inspector.get_unique_constraints(table.name)} == expected_unique
+        expected_checks = {c.name for c in table.constraints if isinstance(c, CheckConstraint)}
+        if connection.dialect.supports_native_boolean:
+            expected_checks.discard(f"ck_{table.name}_enabled_boolean")
+        assert {c["name"] for c in inspector.get_check_constraints(table.name)} == expected_checks
+        if connection.dialect.supports_comments:
+            assert inspector.get_table_comment(table.name)["text"] == table.comment
+            for column in columns:
+                assert column.get("comment") == table.c[column["name"]].comment
+
+    for child, column, parent in (
+        ("model_providers", "credential_id", "credentials"),
+        ("models", "provider_id", "model_providers"),
+    ):
+        (key,) = inspector.get_foreign_keys(child)
+        assert key["constrained_columns"] == [column]
+        assert key["referred_table"] == parent
+        assert key["referred_columns"] == ["id"]
+        assert key.get("options", {}).get("ondelete") == "RESTRICT"
+
+
+def _assert_step(connection: Connection, count: int, revision: str | None) -> None:
+    expected = set(_INITIAL_TABLES[:count])
+    inspector = inspect(connection)
+    if connection.dialect.name == "postgresql":
+        assert set(inspector.get_temp_table_names()) == expected | {"alembic_version", "migration_guard"}
+    else:
+        assert set(inspector.get_table_names()) == expected | {"alembic_version"}
+    current = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one_or_none()
+    assert current == revision
+
+
+def _run_history(connection: Connection, config: Config) -> None:
+    config.attributes["connection"] = connection
+    initial = _history(ScriptDirectory.from_config(config))[: len(_INITIAL_TABLES)]
+    assert len(initial) == len(_INITIAL_TABLES)
+    for count, script in enumerate(initial, start=1):
+        command.upgrade(config, script.revision)
+        _assert_step(connection, count, script.revision)
+    for count in reversed(range(len(initial))):
+        command.downgrade(config, "-1")
+        _assert_step(connection, count, initial[count - 1].revision if count else None)
+    command.upgrade(config, "head")
+    command.current(config, check_heads=True)
+    _verify_schema(connection)
+
+
+@pytest.mark.asyncio
+async def test_project_revisions_upgrade_and_downgrade_one_table_at_a_time(
+    project_config: Config, migration_connection: AsyncConnection
+) -> None:
+    await migration_connection.run_sync(_run_history, project_config)
+
+
+def _populate_initial_tables(connection: Connection, config: Config) -> None:
+    # 使用初始版本的列名直接写入，避免未来 ORM 的默认值或校验掩盖历史迁移问题。
+    config.attributes["connection"] = connection
+    command.upgrade(config, "+1")
+    connection.exec_driver_sql(
+        """INSERT INTO credentials (id, kind, source, env_name, created_at, updated_at)
+           VALUES ('00000000000000000000000000000001', 'api_key', 'env', 'DEMO_TOKEN',
+                   CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""
+    )
+    command.upgrade(config, "+1")
+    connection.exec_driver_sql(
+        """INSERT INTO model_providers
+               (id, name, protocol, base_url, auth_type, credential_id, enabled, created_at, updated_at)
+           SELECT '00000000000000000000000000000002', '测试连接', 'chat_completions',
+                  'https://gateway.example.test/v1', 'bearer', id, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+           FROM credentials"""
+    )
+    command.upgrade(config, "+1")
+    connection.exec_driver_sql(
+        """INSERT INTO models (id, provider_id, remote_model_id, display_name, enabled, created_at, updated_at)
+           SELECT '00000000000000000000000000000003', id, 'demo-chat', '测试模型', TRUE,
+                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM model_providers"""
+    )
+    assert connection.exec_driver_sql(
+        """SELECT c.env_name, p.name, m.remote_model_id FROM models m
+           JOIN model_providers p ON m.provider_id = p.id
+           JOIN credentials c ON p.credential_id = c.id"""
+    ).one() == ("DEMO_TOKEN", "测试连接", "demo-chat")
+
+
+@pytest_asyncio.fixture
+async def populated_connection(project_config: Config, migration_connection: AsyncConnection) -> AsyncConnection:
+    await migration_connection.run_sync(_populate_initial_tables, project_config)
+    return migration_connection
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statement", "constraint"),
+    [
+        ("UPDATE credentials SET key_id = 'unexpected'", "ck_credentials_source_fields"),
+        ("UPDATE credentials SET source = 'encrypted', env_name = NULL", "ck_credentials_source_fields"),
+        ("UPDATE model_providers SET credential_id = NULL", "ck_model_providers_enabled_auth_has_credential"),
+        ("UPDATE model_providers SET auth_type = 'none'", "ck_model_providers_anonymous_without_credential"),
+        ("UPDATE models SET max_output_tokens = 0", "ck_models_max_output_tokens_valid"),
+    ],
+)
+async def test_initial_check_constraints_reject_invalid_data(
+    populated_connection: AsyncConnection, statement: str, constraint: str
+) -> None:
+    with pytest.raises(IntegrityError, match=constraint):
+        await populated_connection.exec_driver_sql(statement)
+
+
+@pytest.mark.asyncio
+async def test_downgrade_preserves_rows_in_remaining_tables(
+    project_config: Config, populated_connection: AsyncConnection
+) -> None:
+    def downgrade(connection: Connection) -> None:
+        project_config.attributes["connection"] = connection
+        command.downgrade(project_config, "-1")
+
+    # PostgreSQL 发生约束错误后需要回滚到保存点，才能在外层事务中继续回退版本。
+    for statement in ("DELETE FROM credentials", "DELETE FROM model_providers"):
+        with pytest.raises(IntegrityError):
+            async with populated_connection.begin_nested():
+                await populated_connection.exec_driver_sql(statement)
+
+    await populated_connection.run_sync(downgrade)
+    result = await populated_connection.exec_driver_sql(
+        "SELECT p.name, c.env_name FROM model_providers p JOIN credentials c ON p.credential_id = c.id"
+    )
+    assert result.one() == ("测试连接", "DEMO_TOKEN")
+    await populated_connection.run_sync(downgrade)
+    result = await populated_connection.exec_driver_sql("SELECT env_name FROM credentials")
+    assert result.scalar_one() == "DEMO_TOKEN"
