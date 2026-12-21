@@ -15,3 +15,15 @@ class CredentialConflictError(CredentialError):
 
 class CredentialInUseError(CredentialError):
     """凭据仍被其他配置引用，无法删除。"""
+
+
+class CredentialKeyringError(CredentialError):
+    """无法访问系统密钥库或维护本地密钥索引。"""
+
+
+class CredentialKeyNotFoundError(CredentialError):
+    """指定的主密钥不存在，无法继续使用该密钥。"""
+
+
+class CredentialKeyInvalidError(CredentialError):
+    """密钥标识、密钥内容或写入校验结果无效。"""
