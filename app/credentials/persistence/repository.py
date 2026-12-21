@@ -88,11 +88,16 @@ class CredentialRepository:
 
         return CredentialInfo(*row) if row is not None else None
 
-    async def get_for_use(
+    async def get_for_use(self, credential_id: UUID) -> StoredCredential | None:
+        """仅获取凭据存储内容，解析服务应使用带版本的查询。"""
+        snapshot = await self.get_for_use_with_version(credential_id)
+        return snapshot[0] if snapshot is not None else None
+
+    async def get_for_use_with_version(
         self,
         credential_id: UUID,
-    ) -> StoredCredential | None:
-        """显式读取凭据来源和存储内容，不读取环境变量，也不执行解密。"""
+    ) -> tuple[StoredCredential, datetime] | None:
+        """在同一条 SQL 中读取凭据内容和该版本的更新时间。"""
         stmt = select(
             Credential.kind,
             Credential.source,
@@ -100,36 +105,27 @@ class CredentialRepository:
             Credential.key_id,
             Credential.format_version,
             Credential.sealed_secret,
+            Credential.updated_at,
         ).where(Credential.id == credential_id)
 
         row = (await self._session.execute(stmt)).one_or_none()
-
         if row is None:
             return None
 
-        kind, source, env, key, version, sealed = row
+        kind, source, env, key, version, sealed, updated_at = row
 
         try:
             match source, env, key, version, sealed:
                 case "env", str(name), None, None, None:
-                    return StoredCredential(
-                        credential_id,
-                        kind,
-                        EnvReference(name),
-                    )
-
+                    value = EnvReference(name)
                 case "encrypted", None, str(key_id), int(number), bytes(data):
-                    return StoredCredential(
-                        credential_id,
-                        kind,
-                        EncryptedSecret(key_id, number, data),
-                    )
-
+                    value = EncryptedSecret(key_id, number, data)
                 case _:
                     raise DatabaseOperationError("凭据来源与存储字段不一致")
-
         except ValueError as exc:
             raise DatabaseOperationError("凭据存储数据无效") from exc
+
+        return StoredCredential(credential_id, kind, value), updated_at
 
     async def replace_source(
         self,

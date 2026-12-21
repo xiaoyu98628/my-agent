@@ -1,4 +1,4 @@
-"""启动时初始化或升级 SQLite 或 PostgreSQL 应用数据库。"""
+"""统一在线迁移的数据库锁，并在应用启动时检查和升级数据库。"""
 
 from threading import Lock
 
@@ -7,6 +7,7 @@ from alembic.config import Config
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError, DisconnectionError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.storage.database import Database
 from app.storage.engine import SQLITE_BEGIN_IMMEDIATE
@@ -21,6 +22,39 @@ from app.storage.schema import (
 
 # Alembic 的环境代理由进程共享，避免不同库的升级命令在同一进程内交错。
 _ALEMBIC_GUARD = Lock()
+
+
+def _prepare_postgresql(connection: Connection) -> None:
+    # 等待锁的语句结束后，下一条查询必须能看见持锁者刚提交的版本。
+    connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    connection.exec_driver_sql("SET LOCAL lock_timeout = '30s'")
+    connection.exec_driver_sql("SELECT pg_catalog.pg_advisory_xact_lock(1297695051, 1)")
+
+    # 迁移使用未限定表名，拒绝可能跨 schema 解析的配置。
+    valid = connection.exec_driver_sql(
+        """
+        SELECT pg_catalog.cardinality(pg_catalog.current_schemas(false)) = 1
+           AND pg_catalog.current_schema() !~ '^pg_'
+           AND pg_catalog.current_schema() <> 'information_schema'
+           AND pg_catalog.pg_my_temp_schema() = 0
+        """
+    ).scalar_one()
+
+    if not valid:
+        raise DatabaseSchemaError("PostgreSQL 迁移需要唯一、明确的应用专用 schema")
+
+
+async def acquire_migration_connection(session: AsyncSession) -> AsyncConnection:
+    """在新事务首次取连接时获得迁移锁，由调用方提交或回滚事务。"""
+    # engine.py 的 SQLite begin 事件必须在第一条 SQL 之前读到此选项。
+    connection = await session.connection(execution_options={SQLITE_BEGIN_IMMEDIATE: True})
+
+    if connection.dialect.name == "postgresql":
+        await connection.run_sync(_prepare_postgresql)
+    elif connection.dialect.name != "sqlite":
+        raise DatabaseMigrationError("当前数据库不支持迁移")
+
+    return connection
 
 
 def _upgrade(connection: Connection, target: str) -> None:
@@ -41,41 +75,14 @@ def _upgrade(connection: Connection, target: str) -> None:
         _ALEMBIC_GUARD.release()
 
 
-def _prepare_postgresql(connection: Connection) -> None:
-    # 持锁者提交后，下一条查询必须能看见新的迁移版本。
-    connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-    connection.exec_driver_sql("SET LOCAL lock_timeout = '30s'")
-    connection.exec_driver_sql("SELECT pg_catalog.pg_advisory_xact_lock(1297695051, 1)")
-
-    # 当前 ORM 与 Alembic 都使用未限定表名，拒绝可能跨 schema 解析的配置。
-    valid = connection.exec_driver_sql(
-        """
-        SELECT pg_catalog.cardinality(pg_catalog.current_schemas(false)) = 1
-           AND pg_catalog.current_schema() !~ '^pg_'
-           AND pg_catalog.current_schema() <> 'information_schema'
-           AND pg_catalog.pg_my_temp_schema() = 0
-        """
-    ).scalar_one()
-
-    if not valid:
-        raise DatabaseSchemaError("PostgreSQL 自动迁移需要唯一、明确的应用专用 schema")
-
-
 def _ensure_schema(connection: Connection, history: MigrationHistory) -> None:
-    dialect = connection.dialect.name
-
-    if dialect == "postgresql":
-        _prepare_postgresql(connection)
-    elif dialect != "sqlite":
-        raise DatabaseMigrationError("当前数据库不支持自动迁移")
-
     version = read_schema_version(connection, history)
 
     if version.current == history.head:
         return
 
     if version.current is None:
-        is_empty = is_empty_sqlite_database if dialect == "sqlite" else is_empty_postgresql_schema
+        is_empty = is_empty_sqlite_database if connection.dialect.name == "sqlite" else is_empty_postgresql_schema
 
         if not is_empty(connection):
             raise DatabaseSchemaError("目标库或 schema 已有结构对象但没有迁移版本记录，拒绝自动初始化")
@@ -85,10 +92,9 @@ def _ensure_schema(connection: Connection, history: MigrationHistory) -> None:
 
 
 async def ensure_database_schema(database: Database) -> None:
-    """在业务服务启动前准备数据库，失败时向调用方传播异常。"""
+    """在业务服务启动前准备数据库，失败时回滚本次迁移。"""
     history = await load_migration_history()
 
     async with database.transaction() as session:
-        # 首次取得连接时指定事务模式，确保先获得 SQLite 写锁，再读取版本。
-        connection = await session.connection(execution_options={SQLITE_BEGIN_IMMEDIATE: True})
+        connection = await acquire_migration_connection(session)
         await connection.run_sync(_ensure_schema, history)

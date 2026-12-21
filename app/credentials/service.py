@@ -100,22 +100,32 @@ class CredentialService:
             raise
 
     async def resolve(self, credential_id: UUID, *, expected_kind: str) -> SecretStr:
-        """供受信任的业务组件按用途获取凭据，结果不得直接返回给客户端。"""
+        """供受信任的业务组件解析凭据，复查时版本已变化则拒绝返回。"""
         async with self._database.transaction() as session:
-            record = await CredentialRepository(session).get_for_use(credential_id)
+            snapshot = await CredentialRepository(session).get_for_use_with_version(credential_id)
 
-        if record is None:
+        if snapshot is None:
             raise CredentialNotFoundError("凭据不存在")
+
+        record, updated_at = snapshot
         if record.kind != expected_kind:
             raise CredentialKindMismatchError("凭据类型与使用要求不匹配")
 
+        # 读取环境变量或等待系统密钥库授权时，不占用数据库连接。
         if isinstance(record.value, EnvReference):
-            text = self._environment.get(record.value.env_name)
-            if not text:
-                raise CredentialEnvUnavailableError("凭据对应的环境变量未设置或为空")
-            return SecretStr(text)
+            secret = self._resolve_environment(record.value)
+        else:
+            secret = await self._cipher.decrypt(record)
 
-        return await self._cipher.decrypt(record)
+        # 只复查元信息。发生冲突时不自动改用新的凭据。
+        await self._snapshot(record.id, updated_at)
+        return secret
+
+    def _resolve_environment(self, reference: EnvReference) -> SecretStr:
+        text = self._environment.get(reference.env_name)
+        if not text:
+            raise CredentialEnvUnavailableError("凭据对应的环境变量未设置或为空")
+        return SecretStr(text)
 
     async def _prepare(self, credential_id: UUID, kind: str, source: CredentialInput) -> CredentialValue:
         if isinstance(source, EnvReference):

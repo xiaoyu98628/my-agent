@@ -1,6 +1,7 @@
 """按本地数据目录管理当前主密钥，按密文记录的标识读取已有主密钥。"""
 
 import asyncio
+import os
 import re
 import sys
 from collections.abc import Callable
@@ -78,6 +79,37 @@ def _service(key_id: str) -> str:
     return f"my-agent.credentials.v1.{key_id}"
 
 
+def _read_id(path: Path) -> str | None:
+    if path.is_symlink():
+        raise CredentialKeyInvalidError("主密钥索引不能是符号链接")
+
+    try:
+        with path.open("rb") as stream:
+            # 多读一个字节，拒绝截断、尾随换行或额外内容。
+            raw = stream.read(65)
+    except FileNotFoundError:
+        return None
+
+    if not raw.isascii():
+        raise CredentialKeyInvalidError("主密钥索引无效")
+
+    key_id = raw.decode("ascii")
+    if not _HEX.fullmatch(key_id):
+        raise CredentialKeyInvalidError("主密钥索引无效")
+    return key_id
+
+
+def _publish_id(path: Path, key_id: str) -> None:
+    # 两种索引都只写公开标识。先写完整文件，再以硬链接发布，拒绝覆盖已有路径。
+    with TemporaryDirectory(dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        with temporary.open("xb") as stream:
+            stream.write(key_id.encode("ascii"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        path.hardlink_to(temporary)
+
+
 class SystemKeyStore:
     """在当前系统用户的密钥库中保存主密钥，不缓存密钥明文。"""
 
@@ -85,10 +117,11 @@ class SystemKeyStore:
         if not data_dir.is_absolute():
             raise ValueError("应用数据目录必须是绝对路径")
         self._index = data_dir / "credential-key-id"
+        self._pending = data_dir / "credential-key-id.pending"
         self._backend_factory = backend_factory
 
     async def for_encryption(self) -> MasterKey:
-        """获取当前主密钥，只有本地索引不存在时才初始化。"""
+        """获取当前主密钥，必要时恢复或开始初始化。"""
         return await asyncio.to_thread(self._current)
 
     async def for_decryption(self, key_id: str) -> MasterKey:
@@ -110,41 +143,51 @@ class SystemKeyStore:
         return key
 
     def _current(self) -> MasterKey:
-        path = self._index
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            # 在线程内持有跨进程锁，协程取消也不会让进行中的写入提前解锁。
-            with FileLock(f"{path}.lock", timeout=10):
-                if path.is_symlink():
-                    raise CredentialKeyInvalidError("主密钥索引不能是符号链接")
-                try:
-                    with path.open("rb") as stream:
-                        # 多读一个字节，拒绝带有额外内容的索引。
-                        raw = stream.read(65)
-                except FileNotFoundError:
-                    return self._create()
-
-                if not raw.isascii():
-                    raise CredentialKeyInvalidError("主密钥索引无效")
-                return self._existing(raw.decode("ascii"))
+            self._index.parent.mkdir(parents=True, exist_ok=True)
+            # 协程取消时，工作线程仍持锁直到本次文件和密钥库操作结束。
+            with FileLock(f"{self._index}.lock", timeout=10):
+                return self._current_locked()
         except OSError as exc:
             raise CredentialKeyringError("无法访问或锁定主密钥索引") from exc
 
-    def _create(self) -> MasterKey:
+    def _current_locked(self) -> MasterKey:
+        current = _read_id(self._index)
+        pending = _read_id(self._pending)
+
+        if current is not None:
+            if pending is not None and pending != current:
+                raise CredentialKeyInvalidError("主密钥索引与待完成记录冲突")
+
+            # 正式索引可能已经用于加密，主密钥缺失时必须报错。
+            key = self._existing(current)
+            if pending is not None:
+                self._pending.unlink(missing_ok=True)
+            return key
+
+        key = self._resume_or_create(pending)
+        _publish_id(self._index, key.key_id)
+        self._pending.unlink(missing_ok=True)
+        return key
+
+    def _resume_or_create(self, pending: str | None) -> MasterKey:
+        if pending is not None:
+            try:
+                return self._existing(pending)
+            except CredentialKeyNotFoundError:
+                # 只有尚未发布且密钥库确实没有此条目时，才允许重新开始。
+                self._pending.unlink()
+
         backend = _call(self._backend_factory)
         key = MasterKey(token_bytes(_KEY_BYTES))
         service = _service(key.key_id)
         if _call(lambda: backend.get_password(service, _ACCOUNT)) is not None:
             raise CredentialKeyInvalidError("主密钥标识已被占用")
 
+        # 写入可能实际成功后才报错，必须先留下可用于重试的标识。
+        _publish_id(self._pending, key.key_id)
         _call(lambda: backend.set_password(service, _ACCOUNT, key.material.hex()))
         stored = _call(lambda: backend.get_password(service, _ACCOUNT))
         if not isinstance(stored, str) or not stored.isascii() or not compare_digest(stored, key.material.hex()):
             raise CredentialKeyInvalidError("主密钥写入校验失败")
-
-        # 与配置初始化相同，回读成功后才发布索引，避免覆盖并发创建的文件。
-        with TemporaryDirectory(dir=self._index.parent) as directory:
-            temporary = Path(directory) / self._index.name
-            temporary.write_bytes(key.key_id.encode("ascii"))
-            self._index.hardlink_to(temporary)
         return key

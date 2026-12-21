@@ -4,16 +4,18 @@ import asyncio
 from logging.config import fileConfig
 from typing import Literal
 
-from alembic import context
+from alembic import command, context
 from alembic.autogenerate.api import AutogenContext
 from sqlalchemy.engine import Connection
 
 from app.config.database import DatabaseSettings, PostgreSQLSettings
 from app.config.settings import Settings
 from app.storage.engine import create_database_engine
+from app.storage.migration import acquire_migration_connection
 from app.storage.migrations.revisions import split_by_table
 from app.storage.model_registry import load_model_metadata
 from app.storage.orm.types import UTCDateTime
+from app.storage.session import create_session_factory
 
 config = context.config
 
@@ -81,12 +83,28 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
+def _requires_migration_lock() -> bool:
+    # current 只查询版本，edit current 可能等待编辑器退出。
+    # 其余在线命令默认加锁，包括可能在空库建版本表的 check 和自动生成。
+    match getattr(config.cmd_opts, "cmd", None):
+        case (command.current | command.edit, *_):
+            return False
+        case _:
+            return True
+
+
 async def run_async_migrations(database: DatabaseSettings) -> None:
     """创建本次命令专用的引擎，迁移结束后释放。"""
     engine = await asyncio.to_thread(create_database_engine, database)
 
     try:
-        async with engine.connect() as connection:
+        sessions = create_session_factory(engine)
+        async with sessions.begin() as session:
+            if _requires_migration_lock():
+                connection = await acquire_migration_connection(session)
+            else:
+                connection = await session.connection()
+
             await connection.run_sync(do_run_migrations)
     except BaseException as exc:
         try:
@@ -99,7 +117,7 @@ async def run_async_migrations(database: DatabaseSettings) -> None:
 
 
 def run_migrations_online() -> None:
-    """应用内优先复用调用方的连接，独立命令自行读取配置。"""
+    """注入连接的调用方负责事务和锁，独立命令自行读取配置。"""
     if "connection" in config.attributes:
         connection = config.attributes["connection"]
 

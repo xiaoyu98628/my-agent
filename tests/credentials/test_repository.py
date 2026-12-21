@@ -50,7 +50,12 @@ async def test_read_contract(database: Database, value: CredentialValue) -> None
         missing = uuid7()
         assert await repo.get_info(missing) is None
         assert await repo.get_for_use(missing) is None
+        assert await repo.get_for_use_with_version(missing) is None
         assert await repo.get_for_use(info.id) == StoredCredential(info.id, "api_key", value)
+        assert await repo.get_for_use_with_version(info.id) == (
+            StoredCredential(info.id, info.kind, value),
+            info.updated_at,
+        )
 
 
 async def test_info_excludes_ciphertext_even_after_explicit_load(database: Database) -> None:
@@ -138,6 +143,10 @@ async def test_whole_second_and_next_microsecond_are_distinct(database: Database
         after = await repo.get_info(snapshot.id)
         assert after is not None and after.updated_at == changed
         assert await repo.get_for_use(snapshot.id) == StoredCredential(snapshot.id, snapshot.kind, _SECRET)
+        assert await repo.get_for_use_with_version(snapshot.id) == (
+            StoredCredential(snapshot.id, snapshot.kind, _SECRET),
+            changed,
+        )
 
 
 async def _create_with_database_timestamp(database: Database) -> CredentialInfo:
