@@ -1,6 +1,7 @@
-"""在业务服务启动前核对数据库记录的 Alembic 迁移版本。"""
+"""只读加载迁移历史、识别数据库版本，并校验启动所需的版本。"""
 
 import asyncio
+from dataclasses import dataclass
 from pathlib import Path
 
 from alembic.runtime.migration import MigrationContext
@@ -11,43 +12,95 @@ from app.storage.database import Database
 from app.storage.errors import DatabaseSchemaError, DatabaseSetupError
 
 
-def _load_expected_head() -> str:
-    """从随应用发布的迁移脚本中读取唯一的目标版本。"""
+@dataclass(frozen=True, slots=True)
+class MigrationHistory:
+    """随应用发布的唯一目标版本及其所有前序版本。"""
+
+    head: str
+    ancestors: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaVersion:
+    """当前版本已在应用迁移链中确认，None 仅表示没有版本记录。"""
+
+    current: str | None
+    expected: str
+
+    def require_current(self) -> None:
+        """严格校验版本，供只读启动检查和迁移后复查使用。"""
+        if self.current is None:
+            raise DatabaseSchemaError("数据库没有迁移版本记录，请核对目标数据库和初始化状态")
+        if self.current != self.expected:
+            raise DatabaseSchemaError(f"数据库迁移版本与应用不匹配，应用要求的版本为 {self.expected}")
+
+
+def _load_history() -> MigrationHistory:
     try:
-        directory = Path(__file__).resolve().with_name("migrations")
-        heads = ScriptDirectory(directory).get_heads()
+        directory = ScriptDirectory(Path(__file__).resolve().with_name("migrations"))
+        heads = directory.get_heads()
+        if not heads:
+            raise DatabaseSetupError("应用缺少迁移版本，请检查安装包中的迁移脚本")
+        if len(heads) != 1:
+            raise DatabaseSetupError("应用存在多个迁移头，请检查迁移历史")
+
+        head = heads[0]
+        revisions: set[str] = set()
+
+        # 项目只允许单条线性历史。合并分支也可能只有一个 head。
+        for script in directory.walk_revisions(head=head):
+            if script.dependencies is not None or isinstance(script.down_revision, tuple):
+                raise DatabaseSetupError("应用迁移历史必须为单条线性版本链")
+            revisions.add(script.revision)
+
+        revisions.remove(head)
+        return MigrationHistory(head=head, ancestors=frozenset(revisions))
+    except DatabaseSetupError:
+        raise
     except Exception as exc:
-        # Alembic 会加载版本模块，文件读取和模块执行都可能失败。
+        # Alembic 会导入并执行版本模块，保留底层错误供诊断。
         raise DatabaseSetupError("无法加载应用的迁移脚本") from exc
 
+
+async def load_migration_history() -> MigrationHistory:
+    """在工作线程中读取迁移脚本，调用方应在开启数据库事务前加载。"""
+    return await asyncio.to_thread(_load_history)
+
+
+def read_schema_version(connection: Connection, history: MigrationHistory) -> SchemaVersion:
+    """读取当前连接可见的版本，拒绝多个版本及当前应用无法识别的版本。"""
+    heads = MigrationContext.configure(connection).get_current_heads()
+
     if not heads:
-        raise DatabaseSetupError("应用缺少迁移版本，请检查安装包中的迁移脚本")
+        return SchemaVersion(current=None, expected=history.head)
 
     if len(heads) != 1:
-        raise DatabaseSetupError("应用存在多个迁移头，请检查迁移历史")
+        raise DatabaseSchemaError("数据库记录了多个迁移版本，请检查迁移历史")
 
-    return heads[0]
+    current = heads[0]
+
+    # 只接受完整的 revision ID，不能将前缀或 head 等符号当作数据库版本。
+    if current != history.head and current not in history.ancestors:
+        raise DatabaseSchemaError("数据库迁移版本与应用不匹配，当前版本不在应用迁移历史中")
+
+    return SchemaVersion(current=current, expected=history.head)
 
 
-def _read_database_heads(connection: Connection) -> tuple[str, ...]:
-    """读取当前连接可见的迁移版本，版本表不存在或为空时返回空元组。"""
-    return MigrationContext.configure(connection).get_current_heads()
+def is_empty_sqlite_database(connection: Connection) -> bool:
+    """仅当 SQLite 主库没有用户定义的结构对象时返回 True。"""
+    if connection.dialect.name != "sqlite":
+        return False
+
+    # 即使只剩空的版本表，也不能认定这是首次启动。
+    result = connection.exec_driver_sql("SELECT 1 FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1")
+    return result.first() is None
 
 
 async def check_schema_version(database: Database) -> None:
-    """检查数据库是否处于应用要求的版本，检查期间不建表、不执行迁移。"""
-    # 先在线程中加载本地脚本，避免读取文件时阻塞事件循环或占用数据库连接。
-    expected = await asyncio.to_thread(_load_expected_head)
+    """独立执行一次严格的版本预检，不建表、不迁移。"""
+    history = await load_migration_history()
 
     async with database.transaction() as session:
         connection = await session.connection()
-        current = await connection.run_sync(_read_database_heads)
-
-    if not current:
-        raise DatabaseSchemaError("数据库没有迁移版本记录，请核对目标数据库和初始化状态")
-
-    if len(current) != 1:
-        raise DatabaseSchemaError("数据库记录了多个迁移版本，请检查迁移历史")
-
-    if current[0] != expected:
-        raise DatabaseSchemaError(f"数据库迁移版本与应用不匹配，应用要求的版本为 {expected}")
+        version = await connection.run_sync(read_schema_version, history)
+        version.require_current()

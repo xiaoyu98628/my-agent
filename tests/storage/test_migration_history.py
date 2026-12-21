@@ -1,7 +1,5 @@
 """运行项目保存的迁移，验证初始版本的数据约束、回退行为和最新版本与 ORM 的一致性。"""
 
-from pathlib import Path
-
 import pytest
 import pytest_asyncio
 from alembic import command
@@ -13,19 +11,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.runtime import paths
-from app.storage import migrations
 from app.storage.model_registry import load_model_metadata
 
 # 初始版本重新生成时编号会变化，逐步建表的顺序由外键依赖决定。
 _INITIAL_TABLES = ("credentials", "model_providers", "models")
-
-
-@pytest.fixture
-def project_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
-    # 只读取项目的配置和版本文件，所有数据库路径均指向本次测试目录。
-    monkeypatch.setattr(paths, "data_dir", lambda: tmp_path / "state")
-    ini = Path(migrations.__file__).resolve().parents[1] / "alembic.ini"
-    return Config(str(ini))
 
 
 def _history(directory: ScriptDirectory) -> list[Script]:

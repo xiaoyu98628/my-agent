@@ -4,11 +4,23 @@ import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import pytest
 import pytest_asyncio
+from alembic.config import Config
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.config.database import DatabaseSettings
+from app.runtime import paths
+from app.storage import migrations
 from app.storage.engine import create_database_engine
+
+
+@pytest.fixture
+def project_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
+    # 只读取项目的配置和版本文件，所有数据库路径均指向本次测试目录。
+    monkeypatch.setattr(paths, "data_dir", lambda: tmp_path / "state")
+    ini = Path(migrations.__file__).resolve().parents[1] / "alembic.ini"
+    return Config(str(ini))
 
 
 @pytest_asyncio.fixture
