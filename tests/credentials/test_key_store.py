@@ -15,34 +15,12 @@ from keyring.errors import InitError, KeyringLocked, PasswordSetError
 from app.credentials import key_store
 from app.credentials.errors import CredentialKeyInvalidError, CredentialKeyNotFoundError, CredentialKeyringError
 from app.credentials.key_store import MasterKey, SystemKeyStore
+from tests.credentials.memory_keyring import MemoryKeyring
 
 _INDEX = "credential-key-id"
 _MATERIAL = bytes(range(32))
 _KEY_ID = sha256(_MATERIAL).hexdigest()
 _ENTRY = (f"my-agent.credentials.v1.{_KEY_ID}", "master")
-
-
-class _MemoryKeyring:
-    def __init__(self) -> None:
-        self.entries: dict[tuple[str, str], str] = {}
-        self.writes = 0
-
-    def get_password(self, service: str, username: str) -> str | None:
-        return self.entries.get((service, username))
-
-    def set_password(self, service: str, username: str, password: str) -> None:
-        self.writes += 1
-        self.entries[service, username] = password
-
-
-@pytest.fixture
-def backend() -> _MemoryKeyring:
-    return _MemoryKeyring()
-
-
-@pytest.fixture
-def store(tmp_path: Path, backend: _MemoryKeyring) -> SystemKeyStore:
-    return SystemKeyStore(tmp_path, backend_factory=lambda: backend)
 
 
 def test_master_key_contract() -> None:
@@ -57,7 +35,7 @@ def test_master_key_contract() -> None:
         SystemKeyStore(Path("relative"))
 
 
-def test_lazy_creation_and_reopen(tmp_path: Path, backend: _MemoryKeyring) -> None:
+def test_lazy_creation_and_reopen(tmp_path: Path, backend: MemoryKeyring) -> None:
     directory = tmp_path / "profile"
     factory = Mock(return_value=backend)
     store = SystemKeyStore(directory, backend_factory=factory)
@@ -77,7 +55,7 @@ def test_lazy_creation_and_reopen(tmp_path: Path, backend: _MemoryKeyring) -> No
     assert backend.writes == 1
 
 
-def test_profiles_and_historical_keys(tmp_path: Path, backend: _MemoryKeyring, store: SystemKeyStore) -> None:
+def test_profiles_and_historical_keys(tmp_path: Path, backend: MemoryKeyring, store: SystemKeyStore) -> None:
     other = SystemKeyStore(tmp_path / "other", backend_factory=lambda: backend)
     old = asyncio.run(store.for_encryption())
     assert asyncio.run(other.for_encryption()) != old
@@ -94,7 +72,7 @@ def test_profiles_and_historical_keys(tmp_path: Path, backend: _MemoryKeyring, s
     assert backend.writes == 3
 
 
-def test_missing_key_never_replaced(tmp_path: Path, backend: _MemoryKeyring, store: SystemKeyStore) -> None:
+def test_missing_key_never_replaced(tmp_path: Path, backend: MemoryKeyring, store: SystemKeyStore) -> None:
     with pytest.raises(CredentialKeyNotFoundError):
         asyncio.run(store.for_decryption(_KEY_ID))
     assert not list(tmp_path.iterdir())
@@ -126,7 +104,7 @@ def test_invalid_id_never_reaches_keyring(tmp_path: Path, value: str) -> None:
 
 
 def test_dangling_symlink_does_not_trigger_creation(
-    tmp_path: Path, backend: _MemoryKeyring, store: SystemKeyStore
+    tmp_path: Path, backend: MemoryKeyring, store: SystemKeyStore
 ) -> None:
     index = tmp_path / _INDEX
     target = tmp_path / "missing"
@@ -142,7 +120,7 @@ def test_dangling_symlink_does_not_trigger_creation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", ["", "invalid", "AA" * 32, "00" * 32])
-async def test_corrupt_or_mismatched_key(store: SystemKeyStore, backend: _MemoryKeyring, value: str) -> None:
+async def test_corrupt_or_mismatched_key(store: SystemKeyStore, backend: MemoryKeyring, value: str) -> None:
     backend.entries[_ENTRY] = value
     with pytest.raises(CredentialKeyInvalidError):
         await store.for_decryption(_KEY_ID)
@@ -150,7 +128,7 @@ async def test_corrupt_or_mismatched_key(store: SystemKeyStore, backend: _Memory
     assert backend.writes == 0
 
 
-def test_existing_entry_never_overwritten(tmp_path: Path, store: SystemKeyStore, backend: _MemoryKeyring) -> None:
+def test_existing_entry_never_overwritten(tmp_path: Path, store: SystemKeyStore, backend: MemoryKeyring) -> None:
     backend.entries[_ENTRY] = "occupied"
     with patch.object(key_store, "token_bytes", return_value=_MATERIAL), pytest.raises(CredentialKeyInvalidError):
         asyncio.run(store.for_encryption())
@@ -161,7 +139,7 @@ def test_existing_entry_never_overwritten(tmp_path: Path, store: SystemKeyStore,
 
 @pytest.mark.parametrize("stored", [None, "00" * 32, "无效"])
 def test_failed_readback_never_publishes_index(
-    tmp_path: Path, store: SystemKeyStore, backend: _MemoryKeyring, stored: str | None
+    tmp_path: Path, store: SystemKeyStore, backend: MemoryKeyring, stored: str | None
 ) -> None:
     with patch.object(backend, "get_password", side_effect=[None, stored]), pytest.raises(CredentialKeyInvalidError):
         asyncio.run(store.for_encryption())
@@ -172,7 +150,7 @@ def test_failed_readback_never_publishes_index(
 @pytest.mark.parametrize("stage", ["init", "read", "write", "verify"])
 def test_keyring_failure_is_sanitized_and_retryable(tmp_path: Path, stage: str) -> None:
     marker = "private-backend-marker"
-    backend = Mock(spec=_MemoryKeyring)
+    backend = Mock(spec=MemoryKeyring)
     backend.get_password.return_value = None
     factory = Mock(return_value=backend)
     if stage == "init":
@@ -193,7 +171,7 @@ def test_keyring_failure_is_sanitized_and_retryable(tmp_path: Path, stage: str) 
         backend.set_password.assert_not_called()
 
     factory.side_effect = None
-    factory.return_value = _MemoryKeyring()
+    factory.return_value = MemoryKeyring()
     key = asyncio.run(store.for_encryption())
     assert asyncio.run(store.for_decryption(key.key_id)) == key
 
@@ -215,7 +193,7 @@ def test_lock_timeout_never_reaches_keyring(tmp_path: Path) -> None:
 
 
 def test_index_publication_preserves_concurrent_file(
-    tmp_path: Path, backend: _MemoryKeyring, store: SystemKeyStore
+    tmp_path: Path, backend: MemoryKeyring, store: SystemKeyStore
 ) -> None:
     index = tmp_path / _INDEX
 
@@ -262,13 +240,13 @@ def test_unsupported_platform_does_not_fall_back(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_memory_error_propagates(store: SystemKeyStore, backend: _MemoryKeyring) -> None:
+async def test_memory_error_propagates(store: SystemKeyStore, backend: MemoryKeyring) -> None:
     with patch.object(backend, "get_password", side_effect=MemoryError), pytest.raises(MemoryError):
         await store.for_decryption(_KEY_ID)
 
 
 @pytest.mark.asyncio
-async def test_concurrent_first_use(tmp_path: Path, backend: _MemoryKeyring) -> None:
+async def test_concurrent_first_use(tmp_path: Path, backend: MemoryKeyring) -> None:
     stores = [SystemKeyStore(tmp_path, backend_factory=lambda: backend) for _ in range(12)]
     async with asyncio.timeout(15):
         keys = await asyncio.gather(*(store.for_encryption() for store in stores))
@@ -279,7 +257,7 @@ async def test_concurrent_first_use(tmp_path: Path, backend: _MemoryKeyring) -> 
 
 @pytest.mark.asyncio
 async def test_cancelled_write_keeps_lock_until_publication(
-    tmp_path: Path, store: SystemKeyStore, backend: _MemoryKeyring
+    tmp_path: Path, store: SystemKeyStore, backend: MemoryKeyring
 ) -> None:
     started, release = Event(), Event()
     write = backend.set_password

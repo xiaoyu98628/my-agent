@@ -4,12 +4,15 @@ import pytest
 
 from app.credentials.errors import (
     CredentialConflictError,
+    CredentialDecryptionError,
+    CredentialEncryptionError,
     CredentialError,
     CredentialInUseError,
     CredentialKeyInvalidError,
     CredentialKeyNotFoundError,
     CredentialKeyringError,
     CredentialNotFoundError,
+    CredentialUnsupportedFormatError,
 )
 from app.storage.errors import DatabaseError
 
@@ -20,6 +23,9 @@ _ERROR_TYPES = (
     CredentialKeyringError,
     CredentialKeyNotFoundError,
     CredentialKeyInvalidError,
+    CredentialUnsupportedFormatError,
+    CredentialEncryptionError,
+    CredentialDecryptionError,
 )
 
 

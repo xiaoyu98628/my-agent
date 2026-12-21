@@ -27,3 +27,23 @@ class CredentialKeyNotFoundError(CredentialError):
 
 class CredentialKeyInvalidError(CredentialError):
     """密钥标识、密钥内容或写入校验结果无效。"""
+
+
+class CredentialUnsupportedFormatError(CredentialError):
+    """当前客户端不支持该凭据的密文格式版本。"""
+
+
+class CredentialEncryptionError(CredentialError):
+    """无法完成凭据加密。"""
+
+
+class CredentialDecryptionError(CredentialError):
+    """密文无效、认证失败或无法还原凭据。"""
+
+
+class CredentialEnvUnavailableError(CredentialError):
+    """引用的环境变量未配置、不可用或值为空。"""
+
+
+class CredentialKindMismatchError(CredentialError):
+    """凭据类型与调用方要求的类型不匹配。"""
