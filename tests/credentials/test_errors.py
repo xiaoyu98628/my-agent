@@ -6,11 +6,13 @@ from app.credentials.errors import (
     CredentialConflictError,
     CredentialDecryptionError,
     CredentialEncryptionError,
+    CredentialEnvUnavailableError,
     CredentialError,
     CredentialInUseError,
     CredentialKeyInvalidError,
     CredentialKeyNotFoundError,
     CredentialKeyringError,
+    CredentialKindMismatchError,
     CredentialNotFoundError,
     CredentialUnsupportedFormatError,
 )
@@ -26,6 +28,8 @@ _ERROR_TYPES = (
     CredentialUnsupportedFormatError,
     CredentialEncryptionError,
     CredentialDecryptionError,
+    CredentialEnvUnavailableError,
+    CredentialKindMismatchError,
 )
 
 
