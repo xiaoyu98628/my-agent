@@ -1,12 +1,19 @@
 """通过独立子进程验证源码入口、退出码以及标准流隔离。"""
 
+import asyncio
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text
+
+from app.config.database import DatabaseSettings
+from app.storage.database import open_database
+from app.storage.schema import check_schema_version
 
 _ROOT = Path(__file__).resolve().parents[2]
 _INFO = b'{"jsonrpc":"2.0","id":1,"method":"system.info"}\n'
@@ -25,6 +32,156 @@ def _command(tmp_path: Path, *, setup: str = "") -> list[str]:
     # 子进程不继承 pytest 的 monkeypatch，在执行入口前注入测试所需的故障。
     script = _SETUP + setup + '\nrunpy.run_path("main.py", run_name="__main__")'
     return [sys.executable, "-B", "-c", script, str(tmp_path)]
+
+
+@pytest.fixture
+def startup_command(
+    tmp_path: Path, startup_settings: DatabaseSettings, migration_postgresql_config: Path | None
+) -> list[str]:
+    # 在子进程中观测真实连接池的释放，标记文件仅写入当前测试目录。
+    setup = """
+import asyncio
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+open_database = build.open_database
+dispose = AsyncEngine.dispose
+
+def track_open(settings):
+    global owner
+    owner = asyncio.get_running_loop()
+    return open_database(settings)
+
+async def track_dispose(engine):
+    assert asyncio.get_running_loop() is owner
+    await dispose(engine)
+    with (directory / "disposed").open("ab") as marker:
+        marker.write(b"1")
+
+build.open_database = track_open
+AsyncEngine.dispose = track_dispose
+"""
+    if migration_postgresql_config is None:
+        return _command(tmp_path, setup=setup)
+
+    # 只传递专用测试配置的路径和本次分配的 schema，不复制密码到命令行或临时文件。
+    assert startup_settings.postgresql is not None
+    schema = startup_settings.postgresql.schema_name
+    assert schema.startswith("agent_test_")
+    setup += """
+from functools import partial
+
+target = build.Settings(config_file=Path(sys.argv[2]), database={"postgresql": {"schema_name": sys.argv[3]}}).database
+assert target.driver == "postgresql" and target.postgresql.schema_name == sys.argv[3]
+build.Settings = partial(build.Settings, database=target)
+"""
+    return [*_command(tmp_path, setup=setup), str(migration_postgresql_config), schema]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", [False, True], ids=["eof", "sigint"])
+async def test_committed_database_before_first_response(
+    tmp_path: Path, startup_command: list[str], startup_settings: DatabaseSettings, interrupt: bool
+) -> None:
+    if interrupt and os.name != "posix":
+        pytest.skip("仅在 POSIX 下向独立子进程发送 SIGINT")
+    process = await asyncio.create_subprocess_exec(
+        *startup_command,
+        cwd=_ROOT,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(15):
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write(_INFO)
+            await process.stdin.drain()
+            response = json.loads(await process.stdout.readline())
+            assert response == {"jsonrpc": "2.0", "id": 1, "result": {"name": "my-agent"}}
+
+            # 保持输入管道打开，从另一个连接确认迁移已提交，排除退出时才提交的情况。
+            async with open_database(startup_settings) as observer:
+                await check_schema_version(observer)
+            assert process.returncode is None
+            assert not await asyncio.to_thread((tmp_path / "disposed").exists)
+            if interrupt:
+                process.send_signal(signal.SIGINT)
+                await process.wait()
+            remaining, errors = await process.communicate()
+            assert process.returncode == (130 if interrupt else 0)
+            assert remaining == errors == b""
+            assert await asyncio.to_thread((tmp_path / "disposed").read_bytes) == b"1"
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+@pytest.mark.asyncio
+async def test_incompatible_schema_rejects_requests(
+    tmp_path: Path, startup_command: list[str], startup_settings: DatabaseSettings
+) -> None:
+    async with open_database(startup_settings) as observer:
+        async with observer.transaction() as session:
+            await session.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)"))
+            await session.execute(text("INSERT INTO alembic_version VALUES ('private-unknown-version')"))
+
+        result = await asyncio.to_thread(
+            subprocess.run, startup_command, cwd=_ROOT, input=_INFO, capture_output=True, timeout=10
+        )
+        assert result.returncode == 1 and result.stdout == b""
+        assert isinstance(result.stderr, bytes)
+        assert b"private-unknown-version" not in result.stderr
+        record = json.loads(result.stderr)
+        assert record["event"] == "database.schema_failed"
+        assert record["error_type"] == "DatabaseSchemaError"
+        assert await asyncio.to_thread((tmp_path / "disposed").read_bytes) == b"1"
+        async with observer.transaction() as session:
+            assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "private-unknown-version"
+
+
+def test_connection_failure_logs_once_and_does_not_serve(tmp_path: Path) -> None:
+    setup = """
+from app.storage.errors import DatabaseConnectionError
+
+def fail(settings):
+    raise DatabaseConnectionError("private-connection-marker")
+
+build.open_database = fail
+"""
+    result = subprocess.run(_command(tmp_path, setup=setup), cwd=_ROOT, input=_INFO, capture_output=True, timeout=10)
+    assert result.returncode == 1 and result.stdout == b""
+    assert b"private-connection-marker" not in result.stderr
+    record = json.loads(result.stderr)
+    assert record["event"] == "database.open_failed"
+    assert record["error_type"] == "DatabaseConnectionError"
+
+
+def test_service_failure_survives_database_cleanup_failure(tmp_path: Path) -> None:
+    setup = """
+from app.stdio import server
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+dispose = AsyncEngine.dispose
+
+def fail_request(*args, **kwargs):
+    raise LookupError("private-service-marker")
+
+async def fail_cleanup(engine):
+    await dispose(engine)
+    raise RuntimeError("private-cleanup-marker")
+
+server.serve = fail_request
+AsyncEngine.dispose = fail_cleanup
+"""
+    result = subprocess.run(_command(tmp_path, setup=setup), cwd=_ROOT, input=_INFO, capture_output=True, timeout=10)
+    assert result.returncode == 1 and result.stdout == b""
+    assert b"private-" not in result.stderr
+    logs = [json.loads(line) for line in result.stderr.splitlines()]
+    assert [(record["event"], record["error_type"]) for record in logs] == [
+        ("database.dispose_failed", "RuntimeError"),
+        ("stdio.unexpected_error", "LookupError"),
+    ]
 
 
 def test_start_and_exit(tmp_path: Path) -> None:

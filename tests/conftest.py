@@ -1,13 +1,15 @@
-"""为业务 ORM 测试提供临时 SQLite 库或显式启用的 PostgreSQL 临时表。"""
+"""为 ORM 和应用启动测试提供隔离的 SQLite 或 PostgreSQL 环境。"""
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import MetaData
 from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
-from sqlalchemy.schema import CreateTable
+from sqlalchemy.schema import CreateSchema, CreateTable, DropSchema
 
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
@@ -27,6 +29,40 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         type=Path,
         help="使用专用 PostgreSQL 测试库验证启动迁移，会创建和清理随机 schema，默认使用临时 SQLite。",
     )
+
+
+@pytest.fixture(scope="session")
+def migration_postgresql_config(pytestconfig: pytest.Config) -> Path | None:
+    path: Path | None = pytestconfig.getoption("--migration-postgresql-config")
+    return path.resolve(strict=True) if path is not None else None
+
+
+@pytest_asyncio.fixture
+async def startup_settings(tmp_path: Path, migration_postgresql_config: Path | None) -> AsyncIterator[DatabaseSettings]:
+    """每个用例独占可提交的临时库或随机 schema，允许跨连接、跨进程检查启动结果。"""
+    if migration_postgresql_config is None:
+        yield DatabaseSettings(data_dir=tmp_path)
+        return
+
+    config = await asyncio.to_thread(Settings, config_file=migration_postgresql_config)
+    settings = config.database
+    if settings.driver != "postgresql" or settings.postgresql is None:
+        pytest.fail("自动迁移集成测试配置必须选用 PostgreSQL")
+
+    # 管理连接始终保留原搜索路径，测试只获得指向新 schema 的配置。
+    name = f"agent_test_{uuid4().hex}"
+    target = settings.postgresql.model_copy(update={"schema_name": name})
+    admin = await asyncio.to_thread(create_database_engine, settings)
+    try:
+        async with admin.begin() as connection:
+            await connection.execute(CreateSchema(name))
+        try:
+            yield settings.model_copy(update={"postgresql": target})
+        finally:
+            async with admin.begin() as connection:
+                await connection.execute(DropSchema(name, cascade=True))
+    finally:
+        await admin.dispose()
 
 
 async def _create_temporary_tables(connection: AsyncConnection, metadata: MetaData) -> None:

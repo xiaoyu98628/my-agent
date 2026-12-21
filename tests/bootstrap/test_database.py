@@ -1,0 +1,105 @@
+"""验证数据库装配的就绪时机、异常边界、任务取消和资源释放。"""
+
+import asyncio
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from sqlalchemy import text
+
+from app.bootstrap import build
+from app.config.database import DatabaseSettings, SQLiteSettings
+from app.storage.database import Database
+from app.storage.errors import (
+    DatabaseClosedError,
+    DatabaseMigrationError,
+    DatabaseOperationError,
+    DatabaseSchemaError,
+    DatabaseSetupError,
+)
+from app.storage.schema import check_schema_version
+
+pytestmark = pytest.mark.asyncio
+
+
+async def _assert_closed(database: Database) -> None:
+    with pytest.raises(DatabaseClosedError):
+        async with database.transaction():
+            pytest.fail("退出应用上下文后不应再允许开启事务")
+
+
+async def test_ready_database_is_usable_and_runtime_errors_propagate(startup_settings: DatabaseSettings) -> None:
+    async with asyncio.timeout(10):
+        with pytest.raises(DatabaseOperationError):
+            async with build.open_application_database(startup_settings) as database:
+                await check_schema_version(database)
+                async with database.transaction() as session:
+                    await session.execute(text("SELECT * FROM missing_business_table"))
+
+        await _assert_closed(database)
+        async with build.open_application_database(startup_settings) as reopened:
+            await check_schema_version(reopened)
+        await _assert_closed(reopened)
+
+
+async def test_open_failure_skips_migration(startup_settings: DatabaseSettings, tmp_path: Path) -> None:
+    if startup_settings.postgresql is None:
+        # 已有普通文件占用父目录名，确保在创建引擎时失败。
+        await asyncio.to_thread((tmp_path / "blocked").touch)
+        sqlite = SQLiteSettings(path=Path("blocked/agent.db"))
+        settings = startup_settings.model_copy(update={"sqlite": sqlite})
+        expected = DatabaseSetupError
+    else:
+        target = startup_settings.postgresql
+        missing = target.model_copy(update={"schema_name": f"{target.schema_name}_missing"})
+        settings = startup_settings.model_copy(update={"postgresql": missing})
+        expected = DatabaseSchemaError
+
+    with patch.object(build, "ensure_database_schema") as migrate, pytest.raises(build.StartupError) as caught:
+        async with build.open_application_database(settings):
+            pytest.fail("连接失败时不应交出数据库")
+    assert caught.value.stage == "database_open"
+    assert isinstance(caught.value.__cause__, expected)
+    migrate.assert_not_called()
+
+
+@pytest.mark.parametrize("error_type", [DatabaseMigrationError, TypeError])
+async def test_schema_failure_closes_database_and_preserves_cause(
+    startup_settings: DatabaseSettings, error_type: type[Exception]
+) -> None:
+    error = error_type("private-migration-marker")
+    expected = build.StartupError if isinstance(error, DatabaseMigrationError) else error_type
+    with patch.object(build, "ensure_database_schema", side_effect=error) as migrate, pytest.raises(expected) as caught:
+        async with build.open_application_database(startup_settings):
+            pytest.fail("迁移失败时不应交出数据库")
+    if isinstance(caught.value, build.StartupError):
+        assert caught.value.stage == "database_schema"
+        assert caught.value.__cause__ is error
+        assert "private-migration-marker" not in str(caught.value)
+    else:
+        assert caught.value is error
+    migrate.assert_awaited_once()
+    assert migrate.await_args is not None
+    await _assert_closed(migrate.await_args.args[0])
+
+
+async def test_cancelling_startup_releases_database(startup_settings: DatabaseSettings) -> None:
+    started = asyncio.Event()
+    opened: list[Database] = []
+
+    async def pause(database: Database) -> None:
+        opened.append(database)
+        started.set()
+        await asyncio.Event().wait()
+
+    async def start() -> None:
+        async with build.open_application_database(startup_settings):
+            pytest.fail("被取消的启动不应交出数据库")
+
+    with patch.object(build, "ensure_database_schema", pause):
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(start())
+            await started.wait()
+            task.cancel()
+    assert task.cancelled()
+    await _assert_closed(opened[0])
