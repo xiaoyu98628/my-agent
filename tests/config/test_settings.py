@@ -24,7 +24,8 @@ def test_no_argument_models_distinguish_defaults_from_selected_database(
     directory.mkdir()
     path = directory / "config.toml"
     path.write_text(
-        '[database]\ndriver = "postgresql"\n[database.postgresql]\nusername = "demo"\ndatabase = "example"\n',
+        '[database]\ndriver = "postgresql"\n[database.postgresql]\n'
+        'username = "demo"\ndatabase = "example"\nschema_name = "public"\n',
         encoding="utf-8",
     )
 
@@ -68,7 +69,8 @@ def test_template_postgresql_example_is_usable(tmp_path: Path) -> None:
 def test_driver_override_keeps_other_toml_values_and_directory(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(
-        '[database]\ndriver = "postgresql"\n[database.postgresql]\nusername = "demo"\ndatabase = "example"\n'
+        '[database]\ndriver = "postgresql"\n[database.postgresql]\n'
+        'username = "demo"\ndatabase = "example"\nschema_name = "public"\n'
         '[database.sqlite]\npath = "nested/test.db"\ntimeout_seconds = 8\n',
         encoding="utf-8",
     )
@@ -158,7 +160,8 @@ def test_cannot_redirect_config(tmp_path: Path) -> None:
 def test_postgresql_selection(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(
-        '[database]\ndriver = "postgresql"\n[database.postgresql]\ndatabase = "test_db"\nusername = "test_user"\n',
+        '[database]\ndriver = "postgresql"\n[database.postgresql]\n'
+        'database = "test_db"\nusername = "test_user"\nschema_name = "public"\n',
         encoding="utf-8",
     )
 
@@ -167,8 +170,22 @@ def test_postgresql_selection(tmp_path: Path) -> None:
     assert database.postgresql is not None
     assert database.selected == database.postgresql
     assert database.postgresql.database == "test_db"
+    assert database.postgresql.schema_name == "public"
     assert database.url.drivername == "postgresql+asyncpg"
     assert database.url.database == "test_db"
+
+
+def test_existing_postgresql_config_requires_explicit_schema(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[database]\ndriver = "postgresql"\n[database.postgresql]\ndatabase = "test_db"\nusername = "test_user"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError) as caught:
+        Settings(config_file=path)
+    assert [(error["loc"], error["type"]) for error in caught.value.errors()] == [
+        (("database", "postgresql", "schema_name"), "missing")
+    ]
 
 
 def test_missing_file_is_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

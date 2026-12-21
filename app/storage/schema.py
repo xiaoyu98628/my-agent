@@ -96,6 +96,27 @@ def is_empty_sqlite_database(connection: Connection) -> bool:
     return result.first() is None
 
 
+def is_empty_postgresql_schema(connection: Connection) -> bool:
+    """检查当前 PostgreSQL schema，缺少目标或已存在依赖对象时拒绝初始化。"""
+    if connection.dialect.name != "postgresql":
+        return False
+
+    result = connection.exec_driver_sql(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_namespace AS n
+            WHERE n.nspname = pg_catalog.current_schema()
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_depend AS d
+                  WHERE d.refclassid = 'pg_catalog.pg_namespace'::regclass
+                    AND d.refobjid = n.oid
+              )
+        )
+        """
+    )
+    return result.scalar_one() is True
+
+
 async def check_schema_version(database: Database) -> None:
     """独立执行一次严格的版本预检，不建表、不迁移。"""
     history = await load_migration_history()

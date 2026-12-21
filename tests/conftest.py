@@ -22,6 +22,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         type=Path,
         help="使用指定的 PostgreSQL 测试配置运行应用 ORM 集成测试，默认使用临时 SQLite。",
     )
+    parser.addoption(
+        "--migration-postgresql-config",
+        type=Path,
+        help="使用专用 PostgreSQL 测试库验证启动迁移，会创建和清理随机 schema，默认使用临时 SQLite。",
+    )
 
 
 async def _create_temporary_tables(connection: AsyncConnection, metadata: MetaData) -> None:

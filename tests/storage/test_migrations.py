@@ -262,7 +262,8 @@ def test_incremental_revisions_keep_columns_and_index_together(
 def _select_postgresql(path: Path) -> None:
     path.parent.mkdir(exist_ok=True)
     path.write_text(
-        '[database]\ndriver = "postgresql"\n[database.postgresql]\nusername = "demo"\ndatabase = "example"\n',
+        '[database]\ndriver = "postgresql"\n[database.postgresql]\n'
+        'username = "demo"\ndatabase = "example"\nschema_name = "public"\n',
         encoding="utf-8",
     )
 
@@ -280,8 +281,11 @@ def test_offline_uses_selected_dialect(migration_config: Config, driver: str) ->
     assert "CREATE TABLE config_probe" in sql
     assert ("id SERIAL" if driver == "postgresql" else "id INTEGER") in sql
     if driver == "sqlite":
+        assert "search_path" not in sql
+        assert "pg_catalog" not in sql
         assert not path.parent.exists()
     else:
+        assert 'SET LOCAL search_path TO "public"' in sql
         assert list(path.parent.iterdir()) == [path]
 
 

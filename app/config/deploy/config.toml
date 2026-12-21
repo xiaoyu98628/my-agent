@@ -21,11 +21,15 @@ timeout_seconds = 30
 # PostgreSQL 配置
 # 使用 PostgreSQL 时，将 database.driver 修改为 "postgresql"，
 # 并取消下面配置项的注释，填写实际连接信息。
+# schema_name 必填。请预先创建目标 schema，并授予应用账号所需权限。
+# 已有数据库必须填写原业务表和 alembic_version 所在的 schema。
+# 独立数据库使用 public 时，显式填写 "public"。
 
 # [database.postgresql]
 # host = "127.0.0.1"
 # port = 5432
 # database = "my_agent"
+# schema_name = "my_agent"
 # username = "my_agent"
 
 # 如数据库要求密码，请在本地配置文件中单独填写 password。

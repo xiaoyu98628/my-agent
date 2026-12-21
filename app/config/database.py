@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from sqlalchemy import URL
 
 from app.config.base import ConfigModel
@@ -18,12 +18,13 @@ class SQLiteSettings(ConfigModel):
 
 
 class PostgreSQLSettings(ConfigModel):
-    """保存 PostgreSQL 连接参数和连接池配置。"""
+    """保存 PostgreSQL 连接参数、唯一目标 schema 和连接池配置。"""
 
     host: str = Field(default="127.0.0.1", min_length=1)
     port: int = Field(default=5432, ge=1, le=65535)
 
     database: str = Field(min_length=1)
+    schema_name: str = Field(strict=True, pattern=r"^[a-z_][a-z0-9_]{0,62}$")
     username: str = Field(min_length=1)
     password: SecretStr | None = Field(default=None, min_length=1)
 
@@ -31,6 +32,14 @@ class PostgreSQLSettings(ConfigModel):
     pool_size: int = Field(default=5, ge=1)
     max_overflow: int = Field(default=10, ge=0)
     pool_pre_ping: bool = True
+
+    @field_validator("schema_name")
+    @classmethod
+    def validate_schema_name(cls, value: str) -> str:
+        """仅接受单个普通标识符，拒绝系统和临时命名空间。"""
+        if value.startswith("pg_") or value == "information_schema":
+            raise ValueError("禁止使用 PostgreSQL 系统或临时 schema")
+        return value
 
 
 def _sqlite_path(directory: Path, path: Path) -> Path:

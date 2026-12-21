@@ -43,6 +43,9 @@ async def test_engine_connects_to_database_selected_by_toml(
                 assert configured_database.postgresql is not None
                 current = await connection.exec_driver_sql("SELECT current_database()")
                 assert current.scalar_one() == configured_database.postgresql.database
+                schema = await connection.exec_driver_sql("SELECT current_schema(), current_setting('search_path')")
+                expected = configured_database.postgresql.schema_name
+                assert schema.one() == (expected, expected)
     finally:
         await resource.dispose()
 
@@ -129,6 +132,7 @@ async def test_postgresql_pool_and_driver_options(tmp_path: Path) -> None:
     selected = PostgreSQLSettings(
         host="db.example.test",
         database="agent_test",
+        schema_name="tenant_one",
         username="demo",
         connect_timeout_seconds=7,
         pool_size=3,
@@ -159,6 +163,7 @@ async def test_postgresql_pool_and_driver_options(tmp_path: Path) -> None:
             call = connect.await_args
             assert call is not None
             assert call.kwargs["timeout"] == 7
+            assert call.kwargs["server_settings"] == {"search_path": "tenant_one"}
             assert call.kwargs["host"] == selected.host
     finally:
         await resource.dispose()

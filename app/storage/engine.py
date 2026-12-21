@@ -3,14 +3,17 @@
 import sqlite3
 from pathlib import Path
 
+from asyncpg.connection import Connection as PostgreSQLConnection
 from sqlalchemy import event
 from sqlalchemy.engine import Connection
-from sqlalchemy.engine.interfaces import DBAPIConnection
+from sqlalchemy.engine.interfaces import AdaptedConnection, DBAPIConnection
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
-from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy.pool.base import ConnectionPoolEntry, PoolProxiedConnection
 
-from app.config.database import DatabaseSettings, SQLiteSettings
-from app.storage.errors import DatabaseConnectionError
+from app.config.database import DatabaseSettings, PostgreSQLSettings, SQLiteSettings
+from app.storage.errors import DatabaseConnectionError, DatabaseSchemaError
+
+SQLITE_BEGIN_IMMEDIATE = "my_agent_sqlite_begin_immediate"
 
 
 def _configure_sqlite(connection: DBAPIConnection, _entry: ConnectionPoolEntry) -> None:
@@ -27,7 +30,40 @@ def _configure_sqlite(connection: DBAPIConnection, _entry: ConnectionPoolEntry) 
 
 
 def _begin_sqlite(connection: Connection) -> None:
-    connection.exec_driver_sql("BEGIN")
+    # 仅需要在读取前取得写锁的事务使用 IMMEDIATE。
+    immediate = connection.get_execution_options().get(SQLITE_BEGIN_IMMEDIATE) is True
+    connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
+
+
+def _configure_postgresql(engine: AsyncEngine, settings: PostgreSQLSettings) -> None:
+    expected = settings.schema_name
+
+    async def matches(driver: PostgreSQLConnection) -> bool:
+        # 同时核对配置文本与实际解析结果，防止缺失、无 USAGE 权限或连接池状态污染。
+        valid = await driver.fetchval(
+            """
+            SELECT pg_catalog.current_setting('search_path') = $1::text
+               AND pg_catalog.current_schema()::text = $1::text
+               AND pg_catalog.pg_my_temp_schema() = 0
+            """,
+            expected,
+            timeout=settings.connect_timeout_seconds,
+        )
+        return valid is True
+
+    @event.listens_for(engine.sync_engine, "checkout")
+    def check_schema(
+        connection: AdaptedConnection,
+        _entry: ConnectionPoolEntry,
+        _proxy: PoolProxiedConnection,
+    ) -> None:
+        try:
+            valid = connection.run_async(matches)
+        except Exception as exc:
+            raise DatabaseConnectionError("无法核对 PostgreSQL 连接的目标 schema") from exc
+
+        if not valid:
+            raise DatabaseSchemaError("PostgreSQL 专用 schema 不可用或连接搜索路径与配置不符")
 
 
 def create_database_engine(database: DatabaseSettings) -> AsyncEngine:
@@ -58,11 +94,16 @@ def create_database_engine(database: DatabaseSettings) -> AsyncEngine:
         event.listen(engine.sync_engine, "begin", _begin_sqlite)
         return engine
 
-    return create_async_engine(
+    engine = create_async_engine(
         url,
         hide_parameters=True,
         pool_size=selected.pool_size,
         max_overflow=selected.max_overflow,
         pool_pre_ping=selected.pool_pre_ping,
-        connect_args={"timeout": selected.connect_timeout_seconds},
+        connect_args={
+            "timeout": selected.connect_timeout_seconds,
+            "server_settings": {"search_path": selected.schema_name},
+        },
     )
+    _configure_postgresql(engine, selected)
+    return engine

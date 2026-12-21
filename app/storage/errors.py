@@ -17,6 +17,10 @@ class DatabaseSchemaError(DatabaseError):
     """数据库记录的迁移版本不符合当前应用要求。"""
 
 
+class DatabaseMigrationError(DatabaseError):
+    """无法启动或执行数据库迁移。"""
+
+
 class DatabaseClosedError(DatabaseError):
     """数据库资源关闭后仍尝试开启事务。"""
 

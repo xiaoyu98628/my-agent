@@ -8,7 +8,7 @@ from alembic import context
 from alembic.autogenerate.api import AutogenContext
 from sqlalchemy.engine import Connection
 
-from app.config.database import DatabaseSettings
+from app.config.database import DatabaseSettings, PostgreSQLSettings
 from app.config.settings import Settings
 from app.storage.engine import create_database_engine
 from app.storage.migrations.revisions import split_by_table
@@ -33,8 +33,9 @@ def render_item(kind: str, obj: object, _context: AutogenContext) -> str | Liter
 
 
 def run_migrations_offline() -> None:
-    """只使用当前方言生成 SQL，不创建引擎。"""
+    """生成与应用目标一致的离线 SQL，不创建数据库连接。"""
     database = Settings().database
+    selected = database.selected
 
     context.configure(
         url=database.url,
@@ -45,6 +46,22 @@ def run_migrations_offline() -> None:
     )
 
     with context.begin_transaction():
+        if isinstance(selected, PostgreSQLSettings):
+            # 离线脚本不经过连接池。只写入已校验的单个标识符，执行时再次核对。
+            name = selected.schema_name
+            context.execute(f'SET LOCAL search_path TO "{name}"')
+            context.execute(
+                f"""
+                DO $guard$
+                BEGIN
+                    IF pg_catalog.current_schema()::text IS DISTINCT FROM '{name}'
+                       OR pg_catalog.pg_my_temp_schema() <> 0 THEN
+                        RAISE EXCEPTION 'PostgreSQL schema unavailable or unsafe';
+                    END IF;
+                END;
+                $guard$
+                """
+            )
         context.run_migrations()
 
 

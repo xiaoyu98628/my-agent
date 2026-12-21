@@ -9,7 +9,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 from app.config.database import DatabaseSettings
 from app.storage import schema
@@ -18,6 +18,7 @@ from app.storage.errors import DatabaseOperationError, DatabaseSchemaError, Data
 from app.storage.schema import (
     SchemaVersion,
     check_schema_version,
+    is_empty_postgresql_schema,
     is_empty_sqlite_database,
     load_migration_history,
     read_schema_version,
@@ -143,6 +144,43 @@ async def test_non_sqlite_never_runs_sqlite_catalog_query() -> None:
     connection.dialect.name = "postgresql"
     assert is_empty_sqlite_database(connection) is False
     connection.exec_driver_sql.assert_not_called()
+
+
+async def test_sqlite_never_runs_postgresql_catalog_query(tmp_path: Path) -> None:
+    async with open_database(DatabaseSettings(data_dir=tmp_path)) as database, database.transaction() as session:
+        connection = await session.connection()
+        assert not await connection.run_sync(is_empty_postgresql_schema)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE TABLE business_data (id INTEGER)",
+        "CREATE VIEW business_view AS SELECT 1",
+        "CREATE TABLE alembic_version (version_num VARCHAR(32))",
+        "CREATE SEQUENCE business_sequence",
+        "CREATE TYPE business_state AS ENUM ('ready')",
+    ],
+    ids=["table", "view", "empty-version-table", "sequence", "type"],
+)
+async def test_postgresql_empty_schema_excludes_existing_objects(
+    postgresql_engines: tuple[AsyncEngine, AsyncEngine], statement: str
+) -> None:
+    engine, _ = postgresql_engines
+    async with engine.connect() as connection:
+        assert await connection.run_sync(is_empty_postgresql_schema)
+        await connection.exec_driver_sql(statement)
+        assert not await connection.run_sync(is_empty_postgresql_schema)
+        await connection.rollback()
+        assert await connection.run_sync(is_empty_postgresql_schema)
+
+
+async def test_missing_postgresql_schema_is_not_empty(postgresql_engines: tuple[AsyncEngine, AsyncEngine]) -> None:
+    engine, _ = postgresql_engines
+    async with engine.connect() as connection:
+        # 即使没有匹配到任何 schema，也不能将其视为可初始化的空目标。
+        await connection.exec_driver_sql("SET LOCAL search_path = ''")
+        assert not await connection.run_sync(is_empty_postgresql_schema)
 
 
 async def test_missing_version_table_is_not_created(

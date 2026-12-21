@@ -72,7 +72,9 @@ async def test_postgresql_connect_timeout_during_startup(tmp_path: Path, dispose
     settings = DatabaseSettings(
         data_dir=tmp_path,
         driver="postgresql",
-        postgresql=PostgreSQLSettings(host="db.example.test", database="agent_test", username="demo"),
+        postgresql=PostgreSQLSettings(
+            host="db.example.test", database="agent_test", username="demo", schema_name="public"
+        ),
     )
     original = TimeoutError("private-connection-marker")
     with (

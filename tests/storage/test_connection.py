@@ -78,6 +78,7 @@ def test_postgresql_url(tmp_path: Path, password: str | None) -> None:
         username="demo",
         password=SecretStr(password) if password is not None else None,
         database="agent_test",
+        schema_name="tenant_one",
     )
     directory = tmp_path / "unused"
     settings = DatabaseSettings(data_dir=directory, driver="postgresql", postgresql=target)
