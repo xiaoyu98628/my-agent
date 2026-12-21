@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
+from app.credentials.errors import CredentialConflictError
 from app.stdio import server
 from app.stdio.server import MessageTooLargeError, serve
 
@@ -45,6 +46,22 @@ def test_dispatch_does_not_swallow_fatal_errors_or_cancellation(failure: type[Ba
         serve(BytesIO(_INFO), writer, app_name="test")
 
     assert writer.getvalue() == b""
+
+
+def test_credential_error_keeps_diagnostics_private(caplog: pytest.LogCaptureFixture) -> None:
+    # 在凭据接口接入前，直接在分发边界模拟业务异常和底层原因。
+    error = CredentialConflictError("private-credential-marker")
+    error.__cause__ = ValueError("private-cause-marker")
+    with patch.object(server, "_dispatch", side_effect=error):
+        output = _exchange(_INFO)
+
+    response = json.loads(output)
+    assert response["id"] == 1
+    assert "error" in response
+    assert any(getattr(record, "error_type", None) == "CredentialConflictError" for record in caplog.records)
+    for marker in ("private-credential-marker", "private-cause-marker"):
+        assert marker not in str(response)
+        assert marker not in caplog.text
 
 
 @pytest.mark.parametrize(
