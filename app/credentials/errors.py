@@ -1,8 +1,17 @@
 """定义凭据模块对调用方公开的异常。"""
 
+from app.credentials.codes import CredentialCode
+from app.errors.base import AppError
 
-class CredentialError(RuntimeError):
+
+class CredentialError(AppError[CredentialCode], RuntimeError):
     """凭据操作失败。"""
+
+    code_type = CredentialCode
+
+
+class CredentialValidationError(CredentialError, ValueError):
+    """凭据输入或快照参数不合法，兼容原有 ValueError 捕获。"""
 
 
 class CredentialNotFoundError(CredentialError):
@@ -18,7 +27,7 @@ class CredentialInUseError(CredentialError):
 
 
 class CredentialKeyringError(CredentialError):
-    """无法访问系统密钥库或维护本地密钥索引。"""
+    """无法访问系统密钥库、生成主密钥或维护本地密钥索引。"""
 
 
 class CredentialKeyNotFoundError(CredentialError):

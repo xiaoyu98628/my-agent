@@ -5,10 +5,31 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from app.credentials.codes import CredentialCode
+from app.credentials.errors import CredentialValidationError
 
-def _check_name(value: str) -> None:
-    if not isinstance(value, str) or not value or value != value.strip() or "\x00" in value:
-        raise ValueError("名称不能为空或包含首尾空白、空字符")
+
+def _encode_name(value: str, code: CredentialCode) -> bytes:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or "\x00" in value
+    ):
+        raise CredentialValidationError(code)
+
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise CredentialValidationError(code) from None
+
+
+def encode_credential_kind(kind: str) -> bytes:
+    """统一校验两种来源的凭据类型，并返回用于身份认证的字节。"""
+    return _encode_name(
+        kind,
+        CredentialCode.KIND_INVALID,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,10 +39,15 @@ class EnvReference:
     env_name: str
 
     def __post_init__(self) -> None:
-        _check_name(self.env_name)
+        _encode_name(
+            self.env_name,
+            CredentialCode.ENV_NAME_INVALID,
+        )
 
         if "=" in self.env_name:
-            raise ValueError("环境变量名不能包含等号")
+            raise CredentialValidationError(
+                CredentialCode.ENV_NAME_INVALID
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,13 +59,23 @@ class EncryptedSecret:
     sealed_secret: bytes = field(repr=False)
 
     def __post_init__(self) -> None:
-        _check_name(self.key_id)
+        _encode_name(
+            self.key_id,
+            CredentialCode.KEY_NAME_INVALID,
+        )
 
-        if type(self.format_version) is not int or not 1 <= self.format_version <= 2_147_483_647:
-            raise ValueError("密文格式版本必须为正的 32 位整数")
+        if (
+            type(self.format_version) is not int
+            or not 1 <= self.format_version <= 2_147_483_647
+        ):
+            raise CredentialValidationError(
+                CredentialCode.VERSION_INVALID
+            )
 
         if not isinstance(self.sealed_secret, bytes) or not self.sealed_secret:
-            raise ValueError("密文必须为非空 bytes")
+            raise CredentialValidationError(
+                CredentialCode.SEALED_INVALID
+            )
 
 
 type CredentialValue = EnvReference | EncryptedSecret

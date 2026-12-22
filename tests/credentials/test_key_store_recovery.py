@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 from keyring.errors import KeyringLocked, PasswordSetError
 
+from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialKeyInvalidError, CredentialKeyNotFoundError, CredentialKeyringError
 from app.credentials.key_store import MasterKey, SystemKeyStore
 from tests.credentials.memory_keyring import MemoryKeyring
@@ -150,9 +151,17 @@ def test_unavailable_or_invalid_pending_key_is_not_replaced(
     assert backend.writes == 0
 
 
-@pytest.mark.parametrize("stage", ["bad-id", "symlink", "conflict", "missing-current"])
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [
+        ("bad-id", CredentialCode.INDEX_INVALID),
+        ("symlink", CredentialCode.INDEX_SYMLINK),
+        ("conflict", CredentialCode.INDEX_CONFLICT),
+        ("missing-current", CredentialCode.KEY_MISSING),
+    ],
+)
 def test_recovery_refuses_inconsistent_state(
-    tmp_path: Path, store: SystemKeyStore, backend: MemoryKeyring, stage: str
+    tmp_path: Path, store: SystemKeyStore, backend: MemoryKeyring, stage: str, expected: CredentialCode
 ) -> None:
     index, pending = tmp_path / _INDEX, tmp_path / _PENDING
     if stage == "symlink":
@@ -167,8 +176,9 @@ def test_recovery_refuses_inconsistent_state(
 
     before = {p.name: p.read_bytes() for p in (index, pending) if p.exists()}
     error = CredentialKeyNotFoundError if stage == "missing-current" else CredentialKeyInvalidError
-    with pytest.raises(error):
+    with pytest.raises(error) as caught:
         asyncio.run(store.for_encryption())
+    assert caught.value.error is expected
     assert {p.name: p.read_bytes() for p in (index, pending) if p.exists()} == before
     assert pending.is_symlink() == (stage == "symlink")
     assert backend.writes == 0

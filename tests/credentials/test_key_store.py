@@ -13,7 +13,13 @@ from filelock import FileLock, Timeout
 from keyring.errors import InitError, KeyringLocked, PasswordSetError
 
 from app.credentials import key_store
-from app.credentials.errors import CredentialKeyInvalidError, CredentialKeyNotFoundError, CredentialKeyringError
+from app.credentials.codes import CredentialCode
+from app.credentials.errors import (
+    CredentialKeyInvalidError,
+    CredentialKeyNotFoundError,
+    CredentialKeyringError,
+    CredentialValidationError,
+)
 from app.credentials.key_store import MasterKey, SystemKeyStore
 from tests.credentials.memory_keyring import MemoryKeyring
 
@@ -29,10 +35,12 @@ def test_master_key_contract() -> None:
     assert repr(_MATERIAL) not in repr(key)
     assert "material=" not in repr(key)
     for size in (0, 31, 33):
-        with pytest.raises(CredentialKeyInvalidError):
+        with pytest.raises(CredentialKeyInvalidError) as caught:
             MasterKey(bytes(size))
-    with pytest.raises(ValueError):
+        assert caught.value.error is CredentialCode.KEY_INVALID
+    with pytest.raises(CredentialValidationError) as invalid:
         SystemKeyStore(Path("relative"))
+    assert invalid.value.error is CredentialCode.DATA_DIR_INVALID
 
 
 def test_lazy_creation_and_reopen(tmp_path: Path, backend: MemoryKeyring) -> None:
@@ -73,8 +81,9 @@ def test_profiles_and_historical_keys(tmp_path: Path, backend: MemoryKeyring, st
 
 
 def test_missing_key_never_replaced(tmp_path: Path, backend: MemoryKeyring, store: SystemKeyStore) -> None:
-    with pytest.raises(CredentialKeyNotFoundError):
+    with pytest.raises(CredentialKeyNotFoundError) as failure:
         asyncio.run(store.for_decryption(_KEY_ID))
+    assert failure.value.error is CredentialCode.KEY_MISSING
     assert not list(tmp_path.iterdir())
 
     key = asyncio.run(store.for_encryption())
@@ -92,13 +101,15 @@ def test_missing_key_never_replaced(tmp_path: Path, backend: MemoryKeyring, stor
 def test_invalid_id_never_reaches_keyring(tmp_path: Path, value: str) -> None:
     factory = Mock()
     store = SystemKeyStore(tmp_path, backend_factory=factory)
-    with pytest.raises(CredentialKeyInvalidError):
+    with pytest.raises(CredentialKeyInvalidError) as failure:
         asyncio.run(store.for_decryption(value))
+    assert failure.value.error is CredentialCode.KEY_ID_INVALID
 
     index = tmp_path / _INDEX
     index.write_bytes(value.encode())
-    with pytest.raises(CredentialKeyInvalidError):
+    with pytest.raises(CredentialKeyInvalidError) as failure:
         asyncio.run(store.for_encryption())
+    assert failure.value.error is CredentialCode.INDEX_INVALID
     assert index.read_bytes() == value.encode()
     factory.assert_not_called()
 
@@ -112,8 +123,9 @@ def test_dangling_symlink_does_not_trigger_creation(
         index.symlink_to(target)
     except (NotImplementedError, PermissionError) as exc:
         pytest.skip(f"当前环境无法创建文件符号链接：{exc}")
-    with pytest.raises(CredentialKeyInvalidError):
+    with pytest.raises(CredentialKeyInvalidError) as failure:
         asyncio.run(store.for_encryption())
+    assert failure.value.error is CredentialCode.INDEX_SYMLINK
     assert index.is_symlink() and not target.exists()
     assert backend.writes == 0
 
@@ -122,16 +134,22 @@ def test_dangling_symlink_does_not_trigger_creation(
 @pytest.mark.parametrize("value", ["", "invalid", "AA" * 32, "00" * 32])
 async def test_corrupt_or_mismatched_key(store: SystemKeyStore, backend: MemoryKeyring, value: str) -> None:
     backend.entries[_ENTRY] = value
-    with pytest.raises(CredentialKeyInvalidError):
+    with pytest.raises(CredentialKeyInvalidError) as failure:
         await store.for_decryption(_KEY_ID)
+    expected = CredentialCode.KEY_MISMATCH if value == "00" * 32 else CredentialCode.KEY_FORMAT
+    assert failure.value.error is expected
     assert backend.entries == {_ENTRY: value}
     assert backend.writes == 0
 
 
 def test_existing_entry_never_overwritten(tmp_path: Path, store: SystemKeyStore, backend: MemoryKeyring) -> None:
     backend.entries[_ENTRY] = "occupied"
-    with patch.object(key_store, "token_bytes", return_value=_MATERIAL), pytest.raises(CredentialKeyInvalidError):
+    with (
+        patch.object(key_store, "token_bytes", return_value=_MATERIAL),
+        pytest.raises(CredentialKeyInvalidError) as failure,
+    ):
         asyncio.run(store.for_encryption())
+    assert failure.value.error is CredentialCode.KEY_OCCUPIED
     assert backend.entries == {_ENTRY: "occupied"}
     assert backend.writes == 0
     assert not (tmp_path / _INDEX).exists()
@@ -141,8 +159,12 @@ def test_existing_entry_never_overwritten(tmp_path: Path, store: SystemKeyStore,
 def test_failed_readback_never_publishes_index(
     tmp_path: Path, store: SystemKeyStore, backend: MemoryKeyring, stored: str | None
 ) -> None:
-    with patch.object(backend, "get_password", side_effect=[None, stored]), pytest.raises(CredentialKeyInvalidError):
+    with (
+        patch.object(backend, "get_password", side_effect=[None, stored]),
+        pytest.raises(CredentialKeyInvalidError) as failure,
+    ):
         asyncio.run(store.for_encryption())
+    assert failure.value.error is CredentialCode.KEY_VERIFY
     assert backend.writes == 1
     assert not (tmp_path / _INDEX).exists()
 
@@ -165,6 +187,7 @@ def test_keyring_failure_is_sanitized_and_retryable(tmp_path: Path, stage: str) 
     store = SystemKeyStore(tmp_path, backend_factory=factory)
     with pytest.raises(CredentialKeyringError) as caught:
         asyncio.run(store.for_encryption())
+    assert caught.value.error is (CredentialCode.KEYRING_LOCKED if stage == "read" else CredentialCode.KEYRING_FAILED)
     assert marker not in "".join(format_exception(caught.value))
     assert not (tmp_path / _INDEX).exists()
     if stage in ("init", "read"):
@@ -187,6 +210,7 @@ def test_lock_timeout_never_reaches_keyring(tmp_path: Path) -> None:
         pytest.raises(CredentialKeyringError) as caught,
     ):
         asyncio.run(store.for_encryption())
+    assert caught.value.error is CredentialCode.INDEX_TIMEOUT
     assert isinstance(caught.value.__cause__, Timeout)
     factory.assert_not_called()
     assert not (tmp_path / _INDEX).exists()
@@ -206,6 +230,7 @@ def test_index_publication_preserves_concurrent_file(
         pytest.raises(CredentialKeyringError) as caught,
     ):
         asyncio.run(store.for_encryption())
+    assert caught.value.error is CredentialCode.INDEX_IO
     assert isinstance(caught.value.__cause__, FileExistsError)
     assert index.read_text() == _KEY_ID
 
@@ -232,9 +257,10 @@ def test_unsupported_platform_does_not_fall_back(tmp_path: Path) -> None:
     with (
         patch.object(key_store, "sys", SimpleNamespace(platform="unsupported")),
         patch("keyring.get_keyring") as auto_select,
-        pytest.raises(CredentialKeyringError),
+        pytest.raises(CredentialKeyringError) as failure,
     ):
         asyncio.run(SystemKeyStore(tmp_path).for_encryption())
+    assert failure.value.error is CredentialCode.KEYRING_UNSUPPORTED
     auto_select.assert_not_called()
     assert not (tmp_path / _INDEX).exists()
 
@@ -284,3 +310,21 @@ async def test_cancelled_write_keeps_lock_until_publication(
         key = await asyncio.wait_for(store.for_encryption(), timeout=5)
         assert backend.writes == 1
         assert await store.for_decryption(key.key_id) == key
+
+
+def test_master_key_generation_is_not_index_io(store: SystemKeyStore, backend: MemoryKeyring) -> None:
+    with (
+        patch.object(key_store, "token_bytes", side_effect=OSError("private-marker")),
+        pytest.raises(CredentialKeyringError) as failure,
+    ):
+        asyncio.run(store.for_encryption())
+    assert failure.value.error is CredentialCode.KEY_GENERATION
+    assert "private-marker" not in "".join(format_exception(failure.value))
+    assert backend.writes == 0
+
+
+def test_index_permission_is_distinct(store: SystemKeyStore, backend: MemoryKeyring) -> None:
+    with patch.object(Path, "mkdir", side_effect=PermissionError()), pytest.raises(CredentialKeyringError) as failure:
+        asyncio.run(store.for_encryption())
+    assert failure.value.error is CredentialCode.INDEX_PERMISSION
+    assert backend.writes == 0

@@ -3,9 +3,20 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, String, delete, insert, or_, select, type_coerce, update
+from sqlalchemy import (
+    ColumnElement,
+    String,
+    delete,
+    insert,
+    or_,
+    select,
+    type_coerce,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.credentials.codes import CredentialCode
+from app.credentials.errors import CredentialValidationError
 from app.credentials.persistence.models import Credential
 from app.credentials.types import (
     CredentialInfo,
@@ -13,6 +24,7 @@ from app.credentials.types import (
     EncryptedSecret,
     EnvReference,
     StoredCredential,
+    encode_credential_kind,
 )
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
@@ -56,8 +68,7 @@ class CredentialRepository:
         created_at: datetime,
     ) -> None:
         """新增凭据，主键和创建时间由调用方提供，重复主键由数据库拒绝。"""
-        if not isinstance(kind, str) or not kind or kind != kind.strip() or "\x00" in kind:
-            raise ValueError("凭据类型无效")
+        encode_credential_kind(kind)
 
         stmt = insert(Credential).values(
             id=credential_id,
@@ -85,13 +96,19 @@ class CredentialRepository:
             Credential.updated_at,
         ).where(Credential.id == credential_id)
 
-        row = (await self._session.execute(stmt)).one_or_none()
+        row = (
+            await self._session.execute(stmt)
+        ).one_or_none()
 
         return CredentialInfo(*row) if row is not None else None
 
-    async def get_for_use(self, credential_id: UUID) -> StoredCredential | None:
+    async def get_for_use(
+        self,
+        credential_id: UUID,
+    ) -> StoredCredential | None:
         """仅获取凭据存储内容，解析服务应使用带版本的查询。"""
         snapshot = await self.get_for_use_with_version(credential_id)
+
         return snapshot[0] if snapshot is not None else None
 
     async def get_for_use_with_version(
@@ -109,30 +126,52 @@ class CredentialRepository:
             Credential.updated_at,
         ).where(Credential.id == credential_id)
 
-        row = (await self._session.execute(stmt)).one_or_none()
+        row = (
+            await self._session.execute(stmt)
+        ).one_or_none()
+
         if row is None:
             return None
 
-        kind, source, env, key, version, sealed, updated_at = row
+        (
+            kind,
+            source,
+            env,
+            key,
+            version,
+            sealed,
+            updated_at,
+        ) = row
 
         try:
             match source, env, key, version, sealed:
                 case "env", str(name), None, None, None:
                     value = EnvReference(name)
+
                 case "encrypted", None, str(key_id), int(number), bytes(data):
-                    value = EncryptedSecret(key_id, number, data)
+                    value = EncryptedSecret(
+                        key_id,
+                        number,
+                        data,
+                    )
+
                 case _:
                     raise DatabaseOperationError(
                         DatabaseCode.OPERATION_FAILED,
                         detail="凭据来源与存储字段不一致",
                     )
-        except ValueError as exc:
+
+        except CredentialValidationError as exc:
             raise DatabaseOperationError(
                 DatabaseCode.OPERATION_FAILED,
                 detail="凭据存储数据无效",
             ) from exc
 
-        return StoredCredential(credential_id, kind, value), updated_at
+        return StoredCredential(
+            credential_id,
+            kind,
+            value,
+        ), updated_at
 
     async def replace_source(
         self,
@@ -142,10 +181,22 @@ class CredentialRepository:
         updated_at: datetime,
     ) -> bool:
         """仅当快照仍匹配时替换凭据来源，记录已删除或发生变化时返回 False。"""
-        if updated_at.utcoffset() is None or updated_at.astimezone(UTC) <= current.updated_at:
-            raise ValueError("更新时间必须带时区且晚于原时间")
+        try:
+            if (
+                updated_at.utcoffset() is None
+                or updated_at.astimezone(UTC) <= current.updated_at
+            ):
+                raise CredentialValidationError(
+                    CredentialCode.UPDATE_TIME_INVALID
+                )
 
-        # 使用读取时的更新时间作为并发更新条件，防止旧快照覆盖新凭据。
+        except OverflowError as exc:
+            raise CredentialValidationError(
+                CredentialCode.UPDATE_TIME_INVALID
+            ) from exc
+
+        # 使用读取时的更新时间作为并发更新条件，
+        # 防止旧快照覆盖新凭据。
         stmt = (
             update(Credential)
             .where(
@@ -174,17 +225,34 @@ class CredentialRepository:
 
         return (await self._session.scalar(stmt)) is not None
 
-    def _matches_timestamp(self, expected: datetime) -> ColumnElement[bool]:
+    def _matches_timestamp(
+        self,
+        expected: datetime,
+    ) -> ColumnElement[bool]:
         exact = Credential.updated_at == expected
 
-        if expected.microsecond != 0 or self._session.get_bind(mapper=Credential).dialect.name != "sqlite":
+        if (
+            expected.microsecond != 0
+            or self._session.get_bind(
+                mapper=Credential
+            ).dialect.name != "sqlite"
+        ):
             return exact
 
-        # SQLite 的 CURRENT_TIMESTAMP 只保存到秒，ORM 对同一整秒会写入 .000000。
+        # SQLite 的 CURRENT_TIMESTAMP 只保存到秒，
+        # ORM 对同一整秒会写入 .000000。
         # 仅兼容这两种等价表示，保留其他时间点的微秒级并发检查。
-        seconds = expected.astimezone(UTC).replace(tzinfo=None).isoformat(" ", timespec="seconds")
+        seconds = (
+            expected
+            .astimezone(UTC)
+            .replace(tzinfo=None)
+            .isoformat(" ", timespec="seconds")
+        )
 
         return or_(
             exact,
-            type_coerce(Credential.updated_at, String()) == seconds,
+            type_coerce(
+                Credential.updated_at,
+                String(),
+            ) == seconds,
         )

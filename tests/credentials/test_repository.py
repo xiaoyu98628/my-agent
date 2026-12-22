@@ -11,6 +11,8 @@ from sqlalchemy.orm import undefer
 
 from app.bootstrap.build import open_application_database
 from app.config.database import DatabaseSettings
+from app.credentials.codes import CredentialCode
+from app.credentials.errors import CredentialValidationError
 from app.credentials.persistence.models import Credential
 from app.credentials.persistence.repository import CredentialRepository
 from app.credentials.types import CredentialInfo, CredentialValue, EncryptedSecret, EnvReference, StoredCredential
@@ -104,6 +106,8 @@ async def test_malformed_storage_is_not_treated_as_missing(database: Database) -
         async with database.transaction() as session:
             await CredentialRepository(session).get_for_use(key)
     assert isinstance(caught.value.__cause__, ValueError)
+    assert isinstance(caught.value.__cause__, CredentialValidationError)
+    assert caught.value.__cause__.error is CredentialCode.ENV_NAME_INVALID
     assert "private-marker" not in str(caught.value)
 
 
@@ -195,13 +199,22 @@ async def test_delete_with_database_timestamp(database: Database) -> None:
         assert await CredentialRepository(session).get_info(snapshot.id) is None
 
 
-@pytest.mark.parametrize("invalid", [_NOW, _NOW - timedelta(seconds=1), _LATER.replace(tzinfo=None)])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        _NOW,
+        _NOW - timedelta(seconds=1),
+        _LATER.replace(tzinfo=None),
+        datetime.fromisoformat("9999-12-31T23:59:59-01:00"),
+    ],
+)
 async def test_invalid_write_time(database: Database, invalid: datetime) -> None:
     current = await _create(database)
     async with database.transaction() as session:
         repo = CredentialRepository(session)
-        with pytest.raises(ValueError):
+        with pytest.raises(CredentialValidationError) as caught:
             await repo.replace_source(current, value=_SECRET, updated_at=invalid)
+        assert caught.value.error is CredentialCode.UPDATE_TIME_INVALID
         assert await repo.get_info(current.id) == current
 
 

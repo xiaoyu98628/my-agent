@@ -14,6 +14,7 @@ from pydantic import SecretStr
 
 from app.credentials import cipher, key_store
 from app.credentials.cipher import CredentialCipher
+from app.credentials.codes import CredentialCode
 from app.credentials.errors import (
     CredentialDecryptionError,
     CredentialEncryptionError,
@@ -21,6 +22,7 @@ from app.credentials.errors import (
     CredentialKeyNotFoundError,
     CredentialKeyringError,
     CredentialUnsupportedFormatError,
+    CredentialValidationError,
 )
 from app.credentials.key_store import SystemKeyStore
 from app.credentials.types import EncryptedSecret, EnvReference, StoredCredential
@@ -70,11 +72,19 @@ async def test_invalid_input_rejected_before_key_creation(store: SystemKeyStore)
     service = CredentialCipher(store)
     with patch.object(store, "for_encryption") as get_key:
         for kind in ("", " api", "api ", "api\x00key", "\ud800"):
-            with pytest.raises(ValueError):
+            with pytest.raises(CredentialValidationError) as caught:
                 await service.encrypt(credential_id=_ID, kind=kind, secret=SecretStr(_TEXT))
-        for text in ("", "x" * (_LIMIT + 1), "🔑" * (_LIMIT // 4) + "x", "private-marker\ud800"):
-            with pytest.raises(ValueError) as caught:
+            assert caught.value.error is CredentialCode.KIND_INVALID
+        for text, code in (
+            ("", CredentialCode.SECRET_EMPTY),
+            ("x" * (_LIMIT + 1), CredentialCode.SECRET_TOO_LONG),
+            ("🔑" * (_LIMIT // 4) + "x", CredentialCode.SECRET_TOO_LONG),
+            ("private-marker\ud800", CredentialCode.SECRET_ENCODING),
+        ):
+            with pytest.raises(CredentialValidationError) as caught:
                 await service.encrypt(credential_id=_ID, kind=_KIND, secret=SecretStr(text))
+            assert caught.value.error is code
+            assert isinstance(caught.value, ValueError)
             assert "private-marker" not in "".join(format_exception(caught.value))
         get_key.assert_not_called()
 
@@ -83,15 +93,18 @@ async def test_invalid_records_rejected_before_key_lookup(store: SystemKeyStore)
     service = CredentialCipher(store)
     value = EncryptedSecret("a" * 64, 1, bytes(29))
     with patch.object(store, "for_decryption") as get_key:
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match="仅支持解密加密来源的凭据"):
             await service.decrypt(StoredCredential(_ID, _KIND, EnvReference("TEST_TOKEN")))
-        with pytest.raises(CredentialUnsupportedFormatError):
+        with pytest.raises(CredentialUnsupportedFormatError) as failure:
             await service.decrypt(StoredCredential(_ID, _KIND, replace(value, format_version=2)))
-        with pytest.raises(CredentialDecryptionError):
+        assert failure.value.error is CredentialCode.UNSUPPORTED_FORMAT
+        with pytest.raises(CredentialDecryptionError) as failure:
             await service.decrypt(StoredCredential(_ID, "invalid\x00kind", value))
+        assert failure.value.error is CredentialCode.IDENTITY_INVALID
         for length in (1, 12, 28, 29 + _LIMIT):
-            with pytest.raises(CredentialDecryptionError):
+            with pytest.raises(CredentialDecryptionError) as failure:
                 await service.decrypt(StoredCredential(_ID, _KIND, replace(value, sealed_secret=bytes(length))))
+            assert failure.value.error is CredentialCode.SEALED_LENGTH
         get_key.assert_not_called()
 
 
@@ -177,5 +190,8 @@ async def test_crypto_errors_do_not_expose_sensitive_details(store: SystemKeySto
             await service.encrypt(credential_id=_ID, kind=_KIND, secret=SecretStr(_TEXT))
         with pytest.raises(CredentialDecryptionError) as decryption:
             await service.decrypt(StoredCredential(_ID, _KIND, value))
+    assert rng.value.error is CredentialCode.ENCRYPTION_FAILED
+    assert encryption.value.error is CredentialCode.ENCRYPTION_FAILED
+    assert decryption.value.error is CredentialCode.DECRYPTION_FAILED
     for error in (rng.value, encryption.value, decryption.value):
         assert marker not in "".join(format_exception(error))
