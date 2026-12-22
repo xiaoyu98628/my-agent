@@ -41,6 +41,16 @@ async def _versions(engine: AsyncEngine) -> list[str]:
         return list(rows.scalars())
 
 
+async def _create_empty_version_table(engine: AsyncEngine, config: Config) -> None:
+    # 用当前 Alembic 创建真实版本表，避免手写 DDL 与开发者生成迁移后的状态不一致。
+    def create(connection: Connection) -> None:
+        config.attributes["connection"] = connection
+        command.ensure_version(config)
+
+    async with engine.begin() as connection:
+        await connection.run_sync(create)
+
+
 async def _seed_old_database(engine: AsyncEngine, config: Config) -> str:
     def seed(connection: Connection) -> None:
         config.attributes["connection"] = connection
@@ -62,9 +72,20 @@ async def _assert_seed_preserved(engine: AsyncEngine) -> None:
         assert (await connection.exec_driver_sql("SELECT env_name FROM credentials")).scalar_one() == "TEST_ENV"
 
 
-async def test_first_start_commits_schema_and_repeat_is_a_noop(startup_engines: Engines) -> None:
+@pytest.mark.parametrize("with_version_table", [False, True], ids=["empty", "empty-version-table"])
+async def test_first_start_commits_schema_and_repeat_is_a_noop(
+    startup_engines: Engines, project_config: Config, with_version_table: bool
+) -> None:
     first, second = startup_engines
     history = await load_migration_history()
+    if with_version_table:
+        await _create_empty_version_table(first, project_config)
+        assert await _tables(second) == {"alembic_version"}
+        assert await _versions(second) == []
+        # 允许启动时初始化，不改变只读预检要求版本已就绪的契约。
+        with pytest.raises(DatabaseSchemaError, match="没有迁移版本记录"):
+            await check_schema_version(_database(second))
+
     with patch.object(command, "upgrade", wraps=command.upgrade) as upgrade:
         await ensure_database_schema(_database(first))
         assert await _tables(second) == set(load_model_metadata().tables) | {"alembic_version"}
@@ -89,8 +110,13 @@ async def test_upgrade_preserves_existing_data(startup_engines: Engines, project
         "CREATE TABLE business_data (id INTEGER)",
         "CREATE VIEW business_view AS SELECT 1",
         "CREATE TABLE alembic_version (version_num VARCHAR(32))",
+        "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)",
+        "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY, extra INTEGER)",
+        "CREATE TABLE alembic_version (version_num VARCHAR(8) NOT NULL PRIMARY KEY)",
+        "CREATE TABLE alembic_version (version_num INTEGER NOT NULL PRIMARY KEY)",
+        "CREATE VIEW alembic_version AS SELECT 'unused' AS version_num WHERE FALSE",
     ],
-    ids=["table", "view", "empty-version-table"],
+    ids=["table", "view", "nullable", "missing-pk", "extra-column", "short-version", "integer", "version-view"],
 )
 async def test_unversioned_objects_prevent_initialization(startup_engines: Engines, statement: str) -> None:
     first, second = startup_engines
@@ -101,6 +127,40 @@ async def test_unversioned_objects_prevent_initialization(startup_engines: Engin
         await ensure_database_schema(_database(second))
     upgrade.assert_not_called()
     assert await _tables(first) == before
+
+
+@pytest.mark.parametrize("statement", ["CREATE TABLE other (id INTEGER)", "CREATE VIEW other AS SELECT 1"])
+async def test_empty_version_table_with_other_objects_is_rejected(
+    startup_engines: Engines, project_config: Config, statement: str
+) -> None:
+    first, second = startup_engines
+    await _create_empty_version_table(first, project_config)
+    async with first.begin() as connection:
+        await connection.exec_driver_sql(statement)
+    before = await _tables(first)
+    with patch.object(command, "upgrade") as upgrade, pytest.raises(DatabaseSchemaError, match="拒绝自动初始化"):
+        await ensure_database_schema(_database(second))
+    upgrade.assert_not_called()
+    assert await _versions(first) == []
+    assert await _tables(first) == before
+
+
+async def test_empty_version_table_rollback_and_retry(startup_engines: Engines, project_config: Config) -> None:
+    first, second = startup_engines
+    await _create_empty_version_table(first, project_config)
+    original = command.upgrade
+
+    def fail_after_upgrade(config: Config, target: str) -> None:
+        original(config, target)
+        raise RuntimeError("模拟建表后提交前失败")
+
+    with patch.object(command, "upgrade", side_effect=fail_after_upgrade), pytest.raises(DatabaseMigrationError):
+        await ensure_database_schema(_database(first))
+    assert await _tables(second) == {"alembic_version"}
+    assert await _versions(second) == []
+    async with asyncio.timeout(5):
+        await ensure_database_schema(_database(second))
+    await check_schema_version(_database(first))
 
 
 @pytest.mark.parametrize("extra_head", [False, True], ids=["unknown", "multiple"])
@@ -165,8 +225,13 @@ async def test_failed_upgrade_rolls_back_and_releases_locks(
     await _assert_seed_preserved(first)
 
 
-async def test_concurrent_startup_reads_committed_version_after_lock(startup_engines: Engines) -> None:
+@pytest.mark.parametrize("with_version_table", [False, True], ids=["empty", "empty-version-table"])
+async def test_concurrent_startup_reads_committed_version_after_lock(
+    startup_engines: Engines, project_config: Config, with_version_table: bool
+) -> None:
     first, second = startup_engines
+    if with_version_table:
+        await _create_empty_version_table(first, project_config)
     ready = asyncio.Event()
     waiting = asyncio.Event()
     release = asyncio.Event()

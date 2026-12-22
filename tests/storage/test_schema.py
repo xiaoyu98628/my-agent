@@ -1,4 +1,4 @@
-"""验证迁移历史、版本读取与严格预检，以及 SQLite 主库的空库判定。"""
+"""验证迁移历史、版本读取与严格预检，以及 SQLite 和 PostgreSQL 的初始化条件。"""
 
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -18,6 +18,7 @@ from app.storage.errors import DatabaseOperationError, DatabaseSchemaError, Data
 from app.storage.schema import (
     SchemaVersion,
     check_schema_version,
+    has_only_empty_version_table,
     is_empty_postgresql_schema,
     is_empty_sqlite_database,
     load_migration_history,
@@ -136,6 +137,46 @@ async def test_empty_sqlite_ignores_temporary_and_internal_objects(tmp_path: Pat
         await connection.exec_driver_sql("CREATE TABLE discarded (id INTEGER PRIMARY KEY AUTOINCREMENT)")
         await connection.exec_driver_sql("DROP TABLE discarded")
         assert await connection.run_sync(is_empty_sqlite_database)
+
+
+async def test_only_empty_version_table_distinguishes_missing_empty_and_populated(
+    startup_engines: tuple[AsyncEngine, AsyncEngine], project_config: Config
+) -> None:
+    def verify(connection: Connection) -> None:
+        project_config.attributes["connection"] = connection
+        assert not has_only_empty_version_table(connection)
+        command.ensure_version(project_config)
+        assert has_only_empty_version_table(connection)
+        connection.exec_driver_sql("INSERT INTO alembic_version (version_num) VALUES ('unknown')")
+        assert not has_only_empty_version_table(connection)
+
+    engine, _ = startup_engines
+    async with engine.connect() as connection:
+        await connection.run_sync(verify)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE SEQUENCE business_sequence",
+        "CREATE TYPE business_state AS ENUM ('ready')",
+        "ALTER TABLE alembic_version ENABLE ROW LEVEL SECURITY",
+    ],
+    ids=["sequence", "type", "row-security"],
+)
+async def test_postgresql_version_table_exception_rejects_other_dependencies_or_row_security(
+    postgresql_engines: tuple[AsyncEngine, AsyncEngine], project_config: Config, statement: str
+) -> None:
+    def verify(connection: Connection) -> None:
+        project_config.attributes["connection"] = connection
+        command.ensure_version(project_config)
+        assert has_only_empty_version_table(connection)
+        connection.exec_driver_sql(statement)
+        assert not has_only_empty_version_table(connection)
+
+    engine, _ = postgresql_engines
+    async with engine.connect() as connection:
+        await connection.run_sync(verify)
 
 
 async def test_non_sqlite_never_runs_sqlite_catalog_query() -> None:

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from sqlalchemy import VARCHAR, inspect
 from sqlalchemy.engine import Connection
 
 from app.storage.database import Database
@@ -91,7 +92,7 @@ def is_empty_sqlite_database(connection: Connection) -> bool:
     if connection.dialect.name != "sqlite":
         return False
 
-    # 即使只剩空的版本表，也不能认定这是首次启动。
+    # 这里描述物理空库，启动时对空版本表的例外另行判断。
     result = connection.exec_driver_sql("SELECT 1 FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1")
     return result.first() is None
 
@@ -115,6 +116,66 @@ def is_empty_postgresql_schema(connection: Connection) -> bool:
         """
     )
     return result.scalar_one() is True
+
+
+def has_only_empty_version_table(connection: Connection) -> bool:
+    """在迁移锁内确认目标仅有本项目 Alembic 使用的空版本表。"""
+    if connection.dialect.name == "sqlite":
+        objects = connection.exec_driver_sql(
+            "SELECT type, name FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 2"
+        )
+        if objects.all() != [("table", "alembic_version")]:
+            return False
+
+        schema = "main"
+        query = "SELECT 1 FROM main.alembic_version LIMIT 1"
+
+    elif connection.dialect.name == "postgresql":
+        # 保留所有 schema 依赖，避免遗漏视图、序列、自定义类型等对象。
+        objects = connection.exec_driver_sql(
+            """
+            SELECT c.relname
+            FROM pg_catalog.pg_depend AS d
+            LEFT JOIN pg_catalog.pg_class AS c
+              ON d.classid = 'pg_catalog.pg_class'::regclass
+             AND c.oid = d.objid
+             AND c.relnamespace = d.refobjid
+             AND c.relkind = 'r'
+             AND NOT c.relispartition
+             AND NOT c.relrowsecurity
+             AND NOT c.relhastriggers
+             AND NOT c.relhasrules
+            WHERE d.refclassid = 'pg_catalog.pg_namespace'::regclass
+              AND d.refobjid = pg_catalog.current_schema()::regnamespace
+            LIMIT 2
+            """
+        )
+        if objects.scalars().all() != ["alembic_version"]:
+            return False
+
+        schema = connection.exec_driver_sql("SELECT pg_catalog.current_schema()").scalar_one()
+        query = "SELECT 1 FROM alembic_version LIMIT 1"
+
+    else:
+        return False
+
+    inspector = inspect(connection)
+    columns = inspector.get_columns("alembic_version", schema=schema)
+
+    if len(columns) != 1:
+        return False
+
+    column = columns[0]
+    dtype = column["type"]
+
+    return (
+        column["name"] == "version_num"
+        and isinstance(dtype, VARCHAR)
+        and dtype.length == 32
+        and not column["nullable"]
+        and inspector.get_pk_constraint("alembic_version", schema=schema)["constrained_columns"] == ["version_num"]
+        and connection.exec_driver_sql(query).first() is None
+    )
 
 
 async def check_schema_version(database: Database) -> None:

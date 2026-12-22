@@ -14,6 +14,7 @@ from app.storage.engine import SQLITE_BEGIN_IMMEDIATE
 from app.storage.errors import DatabaseError, DatabaseMigrationError, DatabaseSchemaError
 from app.storage.schema import (
     MigrationHistory,
+    has_only_empty_version_table,
     is_empty_postgresql_schema,
     is_empty_sqlite_database,
     load_migration_history,
@@ -84,7 +85,7 @@ def _ensure_schema(connection: Connection, history: MigrationHistory) -> None:
     if version.current is None:
         is_empty = is_empty_sqlite_database if connection.dialect.name == "sqlite" else is_empty_postgresql_schema
 
-        if not is_empty(connection):
+        if not is_empty(connection) and not has_only_empty_version_table(connection):
             raise DatabaseSchemaError("目标库或 schema 已有结构对象但没有迁移版本记录，拒绝自动初始化")
 
     _upgrade(connection, history.head)
