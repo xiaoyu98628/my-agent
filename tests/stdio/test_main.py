@@ -187,6 +187,57 @@ AsyncEngine.dispose = fail_cleanup
         ("database.dispose_failed", "RuntimeError"),
         ("stdio.unexpected_error", "LookupError"),
     ]
+    assert logs[1]["error_code"] == "runtime.unexpected_error"
+
+
+def test_unhandled_app_error_logs_once_without_private_data(tmp_path: Path) -> None:
+    # 模拟异常从整个服务传到进程入口，单次请求的错误由分发层自行处理。
+    setup = """
+from app.stdio import server
+from app.storage.codes import DatabaseCode
+from app.storage.errors import DatabaseOperationError
+
+def fail(*args, **kwargs):
+    raise DatabaseOperationError(
+        DatabaseCode.OPERATION_FAILED, detail="private-detail", params={"note": "private-param"}
+    ) from ValueError("private-cause")
+
+server.serve = fail
+"""
+    result = subprocess.run(_command(tmp_path, setup=setup), cwd=_ROOT, input=_INFO, capture_output=True, timeout=10)
+    assert result.returncode == 1
+    assert result.stdout == b""
+    assert b"private-" not in result.stderr
+    [line] = result.stderr.splitlines()
+    record = json.loads(line)
+    assert record["level"] == "ERROR"
+    assert record["logger"] == "app.stdio"
+    assert record["event"] == "stdio.application_failed"
+    assert record["error_type"] == "DatabaseOperationError"
+    assert record["error_code"] == "database.operation_failed"
+    assert record["error_kind"] == "internal"
+    assert record["message"] == "数据库操作失败"
+    assert not {"field", "error_count", "line", "column"}.intersection(record)
+
+
+def test_runtime_timeout_is_not_a_startup_file_error(tmp_path: Path) -> None:
+    setup = """
+from app.stdio import server
+
+def fail(*args, **kwargs):
+    raise TimeoutError("private-timeout")
+
+server.serve = fail
+"""
+    result = subprocess.run(_command(tmp_path, setup=setup), cwd=_ROOT, input=_INFO, capture_output=True, timeout=10)
+    assert result.returncode == 1 and result.stdout == b""
+    assert b"private-timeout" not in result.stderr
+    record = json.loads(result.stderr)
+    assert record["event"] == "stdio.unexpected_error"
+    assert record["error_type"] == "TimeoutError"
+    assert record["error_code"] == "runtime.unexpected_error"
+    assert record["error_kind"] == "internal"
+    assert record["message"] == "应用发生未预期的内部错误"
 
 
 def test_start_and_exit(tmp_path: Path) -> None:
@@ -275,10 +326,15 @@ def test_config_error_before_startup(
 
 
 @pytest.mark.parametrize(
-    ("failure", "event"),
-    [("PermissionError", "runtime.data_dir_failed"), ("TypeError", "stdio.unexpected_error")],
+    ("failure", "event", "code", "kind"),
+    [
+        ("PermissionError", "runtime.data_dir_failed", "file.permission", "permission_denied"),
+        ("TimeoutError", "runtime.data_dir_failed", "file.timeout", "timeout"),
+        ("ValueError", "runtime.data_dir_failed", "startup.failed", "internal"),
+        ("TypeError", "stdio.unexpected_error", "runtime.unexpected_error", "internal"),
+    ],
 )
-def test_startup_error_is_logged_once(tmp_path: Path, failure: str, event: str) -> None:
+def test_startup_error_is_logged_once(tmp_path: Path, failure: str, event: str, code: str, kind: str) -> None:
     setup = f"""
 def fail():
     raise {failure}("private-startup-marker")
@@ -293,12 +349,9 @@ build.default_config_file = fail
     record = json.loads(result.stderr)
     assert record["event"] == event
     assert record["error_type"] == failure
-    if failure == "PermissionError":
-        assert record["error_code"] == "file.permission"
-        assert record["error_kind"] == "permission_denied"
-    else:
-        assert "error_code" not in record
-        assert "message" not in record
+    assert record["error_code"] == code
+    assert record["error_kind"] == kind
+    assert record["message"]
     assert record["level"] == "ERROR"
 
 

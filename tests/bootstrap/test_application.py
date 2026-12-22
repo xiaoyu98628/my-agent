@@ -13,10 +13,12 @@ from pydantic import SecretStr
 from app.bootstrap import build, runner
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
+from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialEnvUnavailableError, CredentialKeyNotFoundError
 from app.credentials.key_store import SystemKeyStore
 from app.credentials.types import EnvReference
 from app.runtime.application import Application
+from app.runtime.codes import RuntimeCode
 from app.storage.database import Database
 from app.storage.errors import DatabaseClosedError
 from tests.credentials.memory_keyring import MemoryKeyring
@@ -151,13 +153,16 @@ async def test_cancelling_active_application_closes_database(settings: Settings)
         await app.credentials.get_info(uuid7())
 
 
-@pytest.mark.parametrize(("mode", "expected_code"), [("sync", 7), ("async", 9), ("async_error", 1)])
-def test_process_entry_lifetime_and_exit_code(
-    settings: Settings, monkeypatch: pytest.MonkeyPatch, mode: str, expected_code: int, caplog: pytest.LogCaptureFixture
-) -> None:
-    # 在 pytest 进程内运行入口，避免替换进程共享的日志处理器和读取用户配置。
+@pytest.fixture
+def isolated_process(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """在 pytest 进程内运行入口，避免替换进程共享的日志处理器和读取用户配置。"""
     monkeypatch.setattr(runner, "configure_logging", lambda stream: logging.Logger("isolated"))
     monkeypatch.setattr(runner, "load_startup_settings", lambda: settings)
+
+
+@pytest.mark.usefixtures("isolated_process")
+@pytest.mark.parametrize(("mode", "expected_code"), [("sync", 7), ("async", 9), ("async_error", 1)])
+def test_process_entry_lifetime_and_exit_code(mode: str, expected_code: int, caplog: pytest.LogCaptureFixture) -> None:
     seen: list[Application] = []
 
     def sync_entry(app: Application) -> int:
@@ -181,6 +186,48 @@ def test_process_entry_lifetime_and_exit_code(
         [record] = [item for item in caplog.records if item.name == "app.example"]
         assert record.getMessage() == "example.unexpected_error"
         assert getattr(record, "error_type", None) == "LookupError"
+        assert getattr(record, "diagnostic", None) is RuntimeCode.UNEXPECTED
         assert "private-entry-marker" not in caplog.text
+    with pytest.raises(DatabaseClosedError):
+        asyncio.run(app.credentials.get_info(uuid7()))
+
+
+@pytest.mark.usefixtures("isolated_process")
+def test_async_entry_preserves_app_error_and_closes_database(caplog: pytest.LogCaptureFixture) -> None:
+    seen: list[Application] = []
+
+    async def entry(app: Application) -> int:
+        seen.append(app)
+        await app.credentials.get_info(uuid7())
+        pytest.fail("查询不存在的凭据应当失败")
+
+    assert runner.run_process("example", entry, environment={}) == 1
+    [record] = [item for item in caplog.records if item.name == "app.example"]
+    assert record.levelno == logging.ERROR
+    assert record.getMessage() == "example.application_failed"
+    assert getattr(record, "error_type", None) == "CredentialNotFoundError"
+    assert getattr(record, "diagnostic", None) is CredentialCode.NOT_FOUND
+    assert record.exc_info is None
+
+    [app] = seen
+    with pytest.raises(DatabaseClosedError):
+        asyncio.run(app.credentials.get_info(uuid7()))
+
+
+@pytest.mark.usefixtures("isolated_process")
+@pytest.mark.parametrize("signal", [asyncio.CancelledError(), SystemExit(7)], ids=["cancel", "exit"])
+def test_process_propagates_control_flow_after_cleanup(signal: BaseException, caplog: pytest.LogCaptureFixture) -> None:
+    seen: list[Application] = []
+
+    async def entry(app: Application) -> int:
+        seen.append(app)
+        raise signal
+
+    with pytest.raises(type(signal)) as caught:
+        runner.run_process("example", entry, environment={})
+
+    assert caught.value is signal
+    assert not any(item.name == "app.example" for item in caplog.records)
+    [app] = seen
     with pytest.raises(DatabaseClosedError):
         asyncio.run(app.credentials.get_info(uuid7()))

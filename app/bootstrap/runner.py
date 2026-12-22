@@ -14,7 +14,9 @@ from app.bootstrap.build import (
 )
 from app.bootstrap.diagnostics import startup_diagnostic
 from app.bootstrap.logging import configure_logging
+from app.errors.base import AppError
 from app.runtime.application import Application
+from app.runtime.codes import RuntimeCode
 
 type Entry = Callable[[Application], int | Awaitable[int]]
 
@@ -76,6 +78,18 @@ def run_process(
 
         return 1
 
+    except AppError as exc:
+        # 仅记录应用定义的固定诊断，避免输出异常详情、参数和异常链。
+        logger.error(
+            f"{name}.application_failed",
+            extra={
+                "error_type": type(exc).__name__,
+                "diagnostic": exc.error,
+            },
+        )
+
+        return 1
+
     except KeyboardInterrupt:
         return 130
 
@@ -84,6 +98,7 @@ def run_process(
             f"{name}.unexpected_error",
             extra={
                 "error_type": type(exc).__name__,
+                "diagnostic": RuntimeCode.UNEXPECTED,
             },
         )
 

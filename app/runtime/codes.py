@@ -5,7 +5,7 @@ from app.errors.kinds import ErrorKind
 
 
 class RuntimeCode(ErrorCode):
-    """定位目录、访问文件和解析启动文件时的失败原因。"""
+    """定义运行环境、启动文件和进程异常的固定诊断信息。"""
 
     INVALID_PROJECT = (
         "runtime.invalid_project_table",
@@ -59,4 +59,10 @@ class RuntimeCode(ErrorCode):
         "startup.failed",
         ErrorKind.INTERNAL,
         "启动失败，未能识别具体原因",
+    )
+
+    UNEXPECTED = (
+        "runtime.unexpected_error",
+        ErrorKind.INTERNAL,
+        "应用发生未预期的内部错误",
     )
