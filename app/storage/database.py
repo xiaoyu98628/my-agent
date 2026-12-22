@@ -5,13 +5,25 @@ import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from socket import gaierror
 
+from asyncpg.exceptions import (
+    InvalidAuthorizationSpecificationError,
+    InvalidCatalogNameError,
+    PostgresError,
+)
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError, DisconnectionError, IntegrityError, NoSuchModuleError
+from sqlalchemy.exc import (
+    DBAPIError,
+    DisconnectionError,
+    IntegrityError,
+    NoSuchModuleError,
+)
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.config.database import DatabaseSettings
+from app.storage.codes import DatabaseCode
 from app.storage.engine import create_database_engine
 from app.storage.errors import (
     DatabaseClosedError,
@@ -36,41 +48,84 @@ class Database:
     async def transaction(self) -> AsyncGenerator[AsyncSession]:
         """每次进入都创建独立 Session，正常完成时提交，异常退出时回滚。"""
         if self._closed:
-            raise DatabaseClosedError("数据库资源已关闭")
+            raise DatabaseClosedError(DatabaseCode.CLOSED)
 
         try:
             async with self._sessions.begin() as session:
                 yield session
         except IntegrityError as exc:
-            raise DatabaseConstraintError("数据库完整性约束冲突") from exc
+            raise DatabaseConstraintError(DatabaseCode.CONSTRAINT_VIOLATION) from exc
         except (DBAPIError, DisconnectionError, PoolTimeoutError) as exc:
-            raise DatabaseOperationError("数据库操作失败") from exc
+            raise DatabaseOperationError(DatabaseCode.OPERATION_FAILED) from exc
+
+
+def _connection_code(exc: Exception) -> DatabaseCode:
+    # 读取原始驱动异常进行分类，保留最外层 SQLAlchemy 异常作为 cause。
+    if isinstance(exc, DBAPIError):
+        try:
+            exc = exc.driver_exception
+        except ValueError:
+            return DatabaseCode.CONNECTION_FAILED
+
+    match exc:
+        case gaierror():
+            return DatabaseCode.DNS_FAILED
+
+        case ConnectionRefusedError():
+            return DatabaseCode.CONNECTION_REFUSED
+
+        case TimeoutError() | PoolTimeoutError():
+            return DatabaseCode.CONNECTION_TIMEOUT
+
+        case InvalidAuthorizationSpecificationError():
+            return DatabaseCode.AUTHENTICATION_FAILED
+
+        case InvalidCatalogNameError():
+            return DatabaseCode.NOT_FOUND
+
+        case _:
+            return DatabaseCode.CONNECTION_FAILED
 
 
 async def _check_connection(engine: AsyncEngine) -> None:
     try:
         async with engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
-    except (OSError, DBAPIError, DisconnectionError, PoolTimeoutError) as exc:
-        raise DatabaseConnectionError("数据库连接检查失败") from exc
+    except (
+        OSError,
+        DBAPIError,
+        DisconnectionError,
+        PoolTimeoutError,
+        PostgresError,
+    ) as exc:
+        raise DatabaseConnectionError(_connection_code(exc)) from exc
 
 
 @asynccontextmanager
 async def open_database(
     settings: DatabaseSettings,
 ) -> AsyncGenerator[Database]:
-    """检查连接后提供数据库资源，退出前调用方应先结束所有使用它的任务。"""
+    """检查连接后提供数据库资源，退出前调用方应先结束所有使用任务。"""
     try:
         engine = await asyncio.to_thread(
             create_database_engine,
             settings,
         )
-    except (OSError, ValueError, ModuleNotFoundError, NoSuchModuleError) as exc:
-        raise DatabaseSetupError("数据库初始化失败") from exc
+    except PermissionError as exc:
+        raise DatabaseSetupError(DatabaseCode.PERMISSION_DENIED) from exc
+    except (
+        OSError,
+        ValueError,
+        ModuleNotFoundError,
+        NoSuchModuleError,
+    ) as exc:
+        raise DatabaseSetupError(DatabaseCode.SETUP_FAILED) from exc
 
     try:
         sessions = create_session_factory(engine)
+
         await _check_connection(engine)
+
         database = Database(sessions)
 
         try:
@@ -83,7 +138,10 @@ async def open_database(
         try:
             await engine.dispose()
         except Exception as exc:
-            _logger.error("database.dispose_failed", extra={"error_type": type(exc).__name__})
+            _logger.error(
+                "database.dispose_failed",
+                extra={"error_type": type(exc).__name__},
+            )
 
         raise
     else:

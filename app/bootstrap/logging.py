@@ -5,24 +5,47 @@ import logging
 from datetime import UTC, datetime
 from typing import TextIO
 
+from app.bootstrap.diagnostics import StartupDiagnostic
+
 _HANDLER_NAME = "my-agent.stream"
 
 
 class _JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         """仅输出约定字段，不展开异常、请求或完整日志记录。"""
-        payload = {
-            "time": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
+        payload: dict[str, object] = {
+            "time": datetime.fromtimestamp(
+                record.created,
+                UTC,
+            ).isoformat(timespec="milliseconds"),
             "level": record.levelname,
             "logger": record.name,
             "event": record.getMessage(),
         }
 
         error_type = getattr(record, "error_type", None)
+
         if isinstance(error_type, str):
             payload["error_type"] = error_type
 
-        return json.dumps(payload, separators=(",", ":"))
+        diagnostic = getattr(record, "diagnostic", None)
+
+        if isinstance(diagnostic, StartupDiagnostic):
+            payload["error_code"] = diagnostic.error.code
+            payload["error_kind"] = diagnostic.error.kind.value
+            payload["message"] = diagnostic.error.message
+
+            for key in ("field", "error_count", "line", "column"):
+                value = getattr(diagnostic, key)
+
+                if value is not None:
+                    payload[key] = value
+
+        return json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
 
 
 def configure_logging(stream: TextIO) -> logging.Logger:
@@ -39,6 +62,7 @@ def configure_logging(stream: TextIO) -> logging.Logger:
     handler = logging.StreamHandler(stream)
     handler.set_name(_HANDLER_NAME)
     handler.setFormatter(_JsonFormatter())
+
     logger.addHandler(handler)
 
     return logger

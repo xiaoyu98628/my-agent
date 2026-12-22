@@ -17,6 +17,7 @@ from app.credentials.errors import (
 from app.credentials.persistence.constraints import is_credential_reference_error
 from app.credentials.persistence.repository import CredentialRepository
 from app.credentials.types import CredentialInfo, CredentialValue, EnvReference
+from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError, DatabaseOperationError
 
@@ -31,13 +32,19 @@ def _next_update(previous: datetime) -> datetime:
     try:
         return previous + timedelta(microseconds=1)
     except OverflowError as exc:
-        raise DatabaseOperationError("凭据更新时间超出可表示范围") from exc
+        raise DatabaseOperationError(
+            DatabaseCode.OPERATION_FAILED,
+            detail="凭据更新时间超出可表示范围",
+        ) from exc
 
 
 async def _read_after_write(repo: CredentialRepository, credential_id: UUID) -> CredentialInfo:
     info = await repo.get_info(credential_id)
     if info is None:
-        raise DatabaseOperationError("写入后无法读取凭据元信息")
+        raise DatabaseOperationError(
+            DatabaseCode.OPERATION_FAILED,
+            detail="写入后无法读取凭据元信息",
+        )
     return info
 
 

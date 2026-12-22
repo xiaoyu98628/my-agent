@@ -9,6 +9,7 @@ from sqlalchemy.exc import DBAPIError, DisconnectionError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
+from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.engine import SQLITE_BEGIN_IMMEDIATE
 from app.storage.errors import DatabaseError, DatabaseMigrationError, DatabaseSchemaError
@@ -42,7 +43,7 @@ def _prepare_postgresql(connection: Connection) -> None:
     ).scalar_one()
 
     if not valid:
-        raise DatabaseSchemaError("PostgreSQL 迁移需要唯一、明确的应用专用 schema")
+        raise DatabaseSchemaError(DatabaseCode.UNSAFE_SCHEMA)
 
 
 async def acquire_migration_connection(session: AsyncSession) -> AsyncConnection:
@@ -53,30 +54,42 @@ async def acquire_migration_connection(session: AsyncSession) -> AsyncConnection
     if connection.dialect.name == "postgresql":
         await connection.run_sync(_prepare_postgresql)
     elif connection.dialect.name != "sqlite":
-        raise DatabaseMigrationError("当前数据库不支持迁移")
+        raise DatabaseMigrationError(DatabaseCode.UNSUPPORTED_DIALECT)
 
     return connection
 
 
 def _upgrade(connection: Connection, target: str) -> None:
     if not _ALEMBIC_GUARD.acquire(blocking=False):
-        raise DatabaseMigrationError("当前进程正在执行另一个数据库迁移")
+        raise DatabaseMigrationError(DatabaseCode.MIGRATION_BUSY)
 
     try:
         config = Config()
-        config.set_main_option("script_location", "app.storage:migrations")
+
+        config.set_main_option(
+            "script_location",
+            "app.storage:migrations",
+        )
+
         config.attributes["connection"] = connection
+
         command.upgrade(config, target)
+
     except DatabaseError, DBAPIError, DisconnectionError, PoolTimeoutError:
         # 沿用 Database.transaction() 对数据库异常的分类。
         raise
+
     except Exception as exc:
-        raise DatabaseMigrationError("执行数据库迁移脚本失败") from exc
+        raise DatabaseMigrationError(DatabaseCode.MIGRATION_FAILED) from exc
+
     finally:
         _ALEMBIC_GUARD.release()
 
 
-def _ensure_schema(connection: Connection, history: MigrationHistory) -> None:
+def _ensure_schema(
+    connection: Connection,
+    history: MigrationHistory,
+) -> None:
     version = read_schema_version(connection, history)
 
     if version.current == history.head:
@@ -86,10 +99,14 @@ def _ensure_schema(connection: Connection, history: MigrationHistory) -> None:
         is_empty = is_empty_sqlite_database if connection.dialect.name == "sqlite" else is_empty_postgresql_schema
 
         if not is_empty(connection) and not has_only_empty_version_table(connection):
-            raise DatabaseSchemaError("目标库或 schema 已有结构对象但没有迁移版本记录，拒绝自动初始化")
+            raise DatabaseSchemaError(DatabaseCode.UNVERSIONED_OBJECTS)
 
     _upgrade(connection, history.head)
-    read_schema_version(connection, history).require_current()
+
+    read_schema_version(
+        connection,
+        history,
+    ).require_current()
 
 
 async def ensure_database_schema(database: Database) -> None:

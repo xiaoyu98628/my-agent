@@ -2,12 +2,15 @@
 
 from pathlib import Path
 from tomllib import TOMLDecodeError
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
 
 from app.bootstrap import build
 from app.runtime import paths
+from app.runtime.codes import RuntimeCode
+from app.runtime.errors import DataDirError, HomeDirectoryError
 
 
 def test_startup_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -40,8 +43,28 @@ def test_malformed_project_stops_before_loading_config(tmp_path: Path, monkeypat
 
     assert failure.value.stage == "data_dir"
     assert isinstance(failure.value.__cause__, ValueError)
+    assert isinstance(failure.value.__cause__, DataDirError)
+    assert failure.value.__cause__.error is RuntimeCode.INVALID_PROJECT
     assert not (home / ".my-agent").exists()
     assert not (tmp_path / ".my-agent").exists()
+
+
+def test_home_lookup_failure_preserves_runtime_cause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(paths, "__file__", str(tmp_path / "app" / "runtime" / "paths.py"))
+    original = RuntimeError("private-home-marker")
+    with (
+        patch.object(Path, "home", side_effect=original),
+        patch.object(build, "ensure_config_file") as ensure,
+        pytest.raises(build.StartupError) as failure,
+    ):
+        build.load_startup_settings()
+
+    assert failure.value.stage == "data_dir"
+    cause = failure.value.__cause__
+    assert isinstance(cause, HomeDirectoryError)
+    assert cause.error is RuntimeCode.HOME
+    assert cause.__cause__ is original
+    ensure.assert_not_called()
 
 
 @pytest.mark.parametrize(

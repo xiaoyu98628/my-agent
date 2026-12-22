@@ -14,6 +14,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.config.database import DatabaseSettings, SQLiteSettings
+from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseMigrationError, DatabaseOperationError, DatabaseSchemaError
 from app.storage.migration import ensure_database_schema
@@ -123,8 +124,12 @@ async def test_unversioned_objects_prevent_initialization(startup_engines: Engin
     async with first.begin() as connection:
         await connection.exec_driver_sql(statement)
     before = await _tables(first)
-    with patch.object(command, "upgrade") as upgrade, pytest.raises(DatabaseSchemaError, match="拒绝自动初始化"):
+    with (
+        patch.object(command, "upgrade") as upgrade,
+        pytest.raises(DatabaseSchemaError, match="拒绝自动初始化") as failure,
+    ):
         await ensure_database_schema(_database(second))
+    assert failure.value.error is DatabaseCode.UNVERSIONED_OBJECTS
     upgrade.assert_not_called()
     assert await _tables(first) == before
 
@@ -173,8 +178,10 @@ async def test_invalid_versions_are_never_upgraded(startup_engines: Engines, ext
         else:
             await connection.exec_driver_sql("UPDATE alembic_version SET version_num = 'unknown'")
     before = await _versions(first)
-    with patch.object(command, "upgrade") as upgrade, pytest.raises(DatabaseSchemaError):
+    with patch.object(command, "upgrade") as upgrade, pytest.raises(DatabaseSchemaError) as failure:
         await ensure_database_schema(_database(second))
+    expected = DatabaseCode.MULTIPLE_REVISIONS if extra_head else DatabaseCode.UNKNOWN_REVISION
+    assert failure.value.error is expected
     upgrade.assert_not_called()
     assert await _versions(first) == before
 
@@ -213,8 +220,13 @@ async def test_failed_upgrade_rolls_back_and_releases_locks(
     with patch.object(command, "upgrade", side_effect=fail_after_upgrade), pytest.raises(error) as caught:
         await ensure_database_schema(_database(first))
     if failure == "script":
+        assert isinstance(caught.value, DatabaseMigrationError)
+        assert caught.value.error is DatabaseCode.MIGRATION_FAILED
         assert caught.value.__cause__ is script_error
         assert "private-script-marker" not in str(caught.value)
+    elif failure == "postcheck":
+        assert isinstance(caught.value, DatabaseSchemaError)
+        assert caught.value.error is DatabaseCode.MISSING_REVISION
 
     assert await _tables(second) == {"credentials", "alembic_version"}
     assert await _versions(second) == [previous]

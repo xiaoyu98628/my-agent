@@ -135,6 +135,9 @@ async def test_incompatible_schema_rejects_requests(
         record = json.loads(result.stderr)
         assert record["event"] == "database.schema_failed"
         assert record["error_type"] == "DatabaseSchemaError"
+        assert record["error_code"] == "database.unknown_revision"
+        assert record["error_kind"] == "failed_precondition"
+        assert "不在应用迁移历史中" in record["message"]
         assert await asyncio.to_thread((tmp_path / "disposed").read_bytes) == b"1"
         async with observer.transaction() as session:
             assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "private-unknown-version"
@@ -142,10 +145,11 @@ async def test_incompatible_schema_rejects_requests(
 
 def test_connection_failure_logs_once_and_does_not_serve(tmp_path: Path) -> None:
     setup = """
+from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseConnectionError
 
 def fail(settings):
-    raise DatabaseConnectionError("private-connection-marker")
+    raise DatabaseConnectionError(DatabaseCode.CONNECTION_FAILED, detail="private-connection-marker")
 
 build.open_database = fail
 """
@@ -155,6 +159,7 @@ build.open_database = fail
     record = json.loads(result.stderr)
     assert record["event"] == "database.open_failed"
     assert record["error_type"] == "DatabaseConnectionError"
+    assert record["error_code"] == "database.connection_failed"
 
 
 def test_service_failure_survives_database_cleanup_failure(tmp_path: Path) -> None:
@@ -205,22 +210,68 @@ def test_debug_logs_are_separate_from_responses(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("content", "error_type"),
+    ("content", "error_type", "code", "field", "count"),
     [
-        (b"[invalid", "TOMLDecodeError"),
-        (b'[logging]\nlevel = "TRACE"', "ValidationError"),
+        (b"[invalid", "TOMLDecodeError", "toml.syntax", None, None),
+        (b"private-marker\xff", "UnicodeDecodeError", "toml.encoding", None, None),
+        (b'[logging]\nlevel = "TRACE"', "ValidationError", "config.log_level", "logging.level", 1),
+        (b'[database]\npath="private-marker"', "ValidationError", "config.misplaced_sqlite_path", "database.path", 1),
+        (b"[database.sqlite]\npath=123456789", "ValidationError", "config.string", "database.sqlite.path", 1),
+        (b'[database]\nsqlite="private-marker"', "ValidationError", "config.table", "database.sqlite", 1),
+        (
+            b'[database.postgresql]\ndatabase="demo"\nusername="private-marker"\nschema_name="public"\npassword=""',
+            "ValidationError",
+            "config.too_short",
+            "database.postgresql.password",
+            1,
+        ),
+        (b'[app]\nprivate-marker="x"', "ValidationError", "config.extra_forbidden", "app.<unknown>", 1),
+        (b'private-marker="x"', "ValidationError", "config.extra_forbidden", None, 1),
+        (
+            b'[database.postgresql]\npassword="private-marker"',
+            "ValidationError",
+            "config.missing",
+            "database.postgresql.database",
+            3,
+        ),
+        (b'[database]\ndriver="postgresql"', "ValidationError", "config.postgresql", "database.postgresql", 1),
+        (b'config_file="private-marker"', "ConfigError", "config.config_file", "config_file", None),
+        (b'[database]\ndata_dir="private-marker"', "ConfigError", "config.data_dir", "database.data_dir", None),
+        (
+            b'[database.sqlite]\npath="../private-marker"',
+            "ConfigError",
+            "config.sqlite_relative",
+            "database.sqlite.path",
+            None,
+        ),
     ],
 )
-def test_config_error_before_startup(tmp_path: Path, content: bytes, error_type: str) -> None:
+def test_config_error_before_startup(
+    tmp_path: Path, content: bytes, error_type: str, code: str, field: str | None, count: int | None
+) -> None:
     (tmp_path / "config.toml").write_bytes(content)
     result = subprocess.run(_command(tmp_path), cwd=_ROOT, input=_INFO, capture_output=True, timeout=10)
 
     assert result.returncode == 1
     assert result.stdout == b""
-    record = json.loads(result.stderr)
+    assert b"private-marker" not in result.stderr
+    assert b"123456789" not in result.stderr
+    [line] = result.stderr.splitlines()
+    record = json.loads(line)
     assert record["level"] == "ERROR"
     assert record["event"] == "config.load_failed"
     assert record["error_type"] == error_type
+    assert record["error_code"] == code
+    assert record["error_kind"] == "invalid_argument"
+    assert record["message"]
+    assert record.get("field") == field
+    assert record.get("error_count") == count
+    if code == "toml.syntax":
+        assert record["line"] == 1 and record["column"] > 0
+    else:
+        assert "line" not in record and "column" not in record
+    if code == "config.misplaced_sqlite_path":
+        assert "[database.sqlite]" in record["message"]
 
 
 @pytest.mark.parametrize(
@@ -242,6 +293,12 @@ build.default_config_file = fail
     record = json.loads(result.stderr)
     assert record["event"] == event
     assert record["error_type"] == failure
+    if failure == "PermissionError":
+        assert record["error_code"] == "file.permission"
+        assert record["error_kind"] == "permission_denied"
+    else:
+        assert "error_code" not in record
+        assert "message" not in record
     assert record["level"] == "ERROR"
 
 

@@ -1,12 +1,16 @@
-"""定位应用数据目录和默认配置文件，不创建目录或文件。"""
+"""确定应用数据目录和默认配置文件路径。"""
 
 import tomllib
 from pathlib import Path
+
+from app.runtime.codes import RuntimeCode
+from app.runtime.errors import DataDirError, HomeDirectoryError
 
 
 def data_dir() -> Path:
     """源码和可编辑安装使用项目目录，普通安装使用用户家目录。"""
     root = Path(__file__).resolve().parents[2]
+
     try:
         with (root / "pyproject.toml").open("rb") as file:
             project = tomllib.load(file).get("project", {})
@@ -14,11 +18,15 @@ def data_dir() -> Path:
         project = {}
 
     if not isinstance(project, dict):
-        raise ValueError("pyproject.toml 中的 project 必须是表")
+        raise DataDirError(RuntimeCode.INVALID_PROJECT)
 
-    base = root if project.get("name") == "my-agent" else Path.home()
+    try:
+        base = root if project.get("name") == "my-agent" else Path.home()
+    except RuntimeError as exc:
+        raise HomeDirectoryError(RuntimeCode.HOME) from exc
+
     if not base.is_absolute():
-        raise ValueError("应用数据目录必须是绝对路径")
+        raise DataDirError(RuntimeCode.RELATIVE_DIR)
 
     return base / ".my-agent"
 

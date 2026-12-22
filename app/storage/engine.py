@@ -11,7 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool.base import ConnectionPoolEntry, PoolProxiedConnection
 
 from app.config.database import DatabaseSettings, PostgreSQLSettings, SQLiteSettings
-from app.storage.errors import DatabaseConnectionError, DatabaseSchemaError
+from app.storage.codes import DatabaseCode
+from app.storage.errors import (
+    DatabaseConnectionError,
+    DatabaseSchemaError,
+    DatabaseSetupError,
+)
 
 SQLITE_BEGIN_IMMEDIATE = "my_agent_sqlite_begin_immediate"
 
@@ -24,7 +29,7 @@ def _configure_sqlite(connection: DBAPIConnection, _entry: ConnectionPoolEntry) 
         cursor.execute("PRAGMA foreign_keys")
         row = cursor.fetchone()
         if row is None or row[0] != 1:
-            raise DatabaseConnectionError("SQLite 外键约束未启用")
+            raise DatabaseConnectionError(DatabaseCode.FOREIGN_KEYS_DISABLED)
     finally:
         cursor.close()
 
@@ -60,10 +65,10 @@ def _configure_postgresql(engine: AsyncEngine, settings: PostgreSQLSettings) -> 
         try:
             valid = connection.run_async(matches)
         except Exception as exc:
-            raise DatabaseConnectionError("无法核对 PostgreSQL 连接的目标 schema") from exc
+            raise DatabaseConnectionError(DatabaseCode.SCHEMA_CHECK_FAILED) from exc
 
         if not valid:
-            raise DatabaseSchemaError("PostgreSQL 专用 schema 不可用或连接搜索路径与配置不符")
+            raise DatabaseSchemaError(DatabaseCode.SCHEMA_UNAVAILABLE)
 
 
 def create_database_engine(database: DatabaseSettings) -> AsyncEngine:
@@ -73,7 +78,7 @@ def create_database_engine(database: DatabaseSettings) -> AsyncEngine:
 
     if isinstance(selected, SQLiteSettings):
         if not url.database:
-            raise ValueError("缺少 SQLite 文件路径")
+            raise DatabaseSetupError(DatabaseCode.SQLITE_PATH_MISSING)
 
         Path(url.database).parent.mkdir(parents=True, exist_ok=True)
 

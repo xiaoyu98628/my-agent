@@ -7,11 +7,14 @@ from tempfile import TemporaryDirectory
 
 from filelock import FileLock
 
+from app.config.codes import ConfigCode
+from app.config.errors import ConfigError
+
 
 def read_config_file(path: Path) -> dict[str, object]:
     """只读配置，文件缺失时使用模型默认值，其他读取错误交给调用方。"""
     if not path.is_absolute():
-        raise ValueError("配置文件必须使用绝对路径")
+        raise ConfigError(ConfigCode.RELATIVE_FILE)
 
     try:
         with path.open("rb") as file:

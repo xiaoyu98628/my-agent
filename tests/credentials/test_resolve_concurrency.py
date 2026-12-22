@@ -20,6 +20,7 @@ from app.credentials.key_store import MasterKey, SystemKeyStore
 from app.credentials.persistence.repository import CredentialRepository
 from app.credentials.service import CredentialService
 from app.credentials.types import CredentialInfo, EnvReference
+from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseOperationError
 
@@ -219,7 +220,7 @@ async def test_failed_recheck_never_returns_secret(
     first, _ = databases
     service = _service(first, store)
     info = await service.create(kind=_KIND, source=source)
-    failure = DatabaseOperationError("复查失败")
+    failure = DatabaseOperationError(DatabaseCode.OPERATION_FAILED, detail="复查失败")
     with (
         patch.object(CredentialRepository, "get_info", side_effect=failure),
         pytest.raises(DatabaseOperationError) as exc,

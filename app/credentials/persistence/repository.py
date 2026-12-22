@@ -14,6 +14,7 @@ from app.credentials.types import (
     EnvReference,
     StoredCredential,
 )
+from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
 
 
@@ -121,9 +122,15 @@ class CredentialRepository:
                 case "encrypted", None, str(key_id), int(number), bytes(data):
                     value = EncryptedSecret(key_id, number, data)
                 case _:
-                    raise DatabaseOperationError("凭据来源与存储字段不一致")
+                    raise DatabaseOperationError(
+                        DatabaseCode.OPERATION_FAILED,
+                        detail="凭据来源与存储字段不一致",
+                    )
         except ValueError as exc:
-            raise DatabaseOperationError("凭据存储数据无效") from exc
+            raise DatabaseOperationError(
+                DatabaseCode.OPERATION_FAILED,
+                detail="凭据存储数据无效",
+            ) from exc
 
         return StoredCredential(credential_id, kind, value), updated_at
 

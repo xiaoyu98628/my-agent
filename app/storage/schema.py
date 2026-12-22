@@ -9,6 +9,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import VARCHAR, inspect
 from sqlalchemy.engine import Connection
 
+from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.errors import DatabaseSchemaError, DatabaseSetupError
 
@@ -31,19 +32,26 @@ class SchemaVersion:
     def require_current(self) -> None:
         """严格校验版本，供只读启动检查和迁移后复查使用。"""
         if self.current is None:
-            raise DatabaseSchemaError("数据库没有迁移版本记录，请核对目标数据库和初始化状态")
+            raise DatabaseSchemaError(DatabaseCode.MISSING_REVISION)
+
         if self.current != self.expected:
-            raise DatabaseSchemaError(f"数据库迁移版本与应用不匹配，应用要求的版本为 {self.expected}")
+            raise DatabaseSchemaError(
+                DatabaseCode.REVISION_MISMATCH,
+                detail=(f"数据库迁移版本与应用不匹配，应用要求的版本为 {self.expected}"),
+            )
 
 
 def _load_history() -> MigrationHistory:
     try:
         directory = ScriptDirectory(Path(__file__).resolve().with_name("migrations"))
+
         heads = directory.get_heads()
+
         if not heads:
-            raise DatabaseSetupError("应用缺少迁移版本，请检查安装包中的迁移脚本")
+            raise DatabaseSetupError(DatabaseCode.MISSING_SCRIPTS)
+
         if len(heads) != 1:
-            raise DatabaseSetupError("应用存在多个迁移头，请检查迁移历史")
+            raise DatabaseSetupError(DatabaseCode.MULTIPLE_HEADS)
 
         head = heads[0]
         revisions: set[str] = set()
@@ -51,16 +59,23 @@ def _load_history() -> MigrationHistory:
         # 项目只允许单条线性历史。合并分支也可能只有一个 head。
         for script in directory.walk_revisions(head=head):
             if script.dependencies is not None or isinstance(script.down_revision, tuple):
-                raise DatabaseSetupError("应用迁移历史必须为单条线性版本链")
+                raise DatabaseSetupError(DatabaseCode.NONLINEAR_HISTORY)
+
             revisions.add(script.revision)
 
         revisions.remove(head)
-        return MigrationHistory(head=head, ancestors=frozenset(revisions))
+
+        return MigrationHistory(
+            head=head,
+            ancestors=frozenset(revisions),
+        )
+
     except DatabaseSetupError:
         raise
+
     except Exception as exc:
         # Alembic 会导入并执行版本模块，保留底层错误供诊断。
-        raise DatabaseSetupError("无法加载应用的迁移脚本") from exc
+        raise DatabaseSetupError(DatabaseCode.SCRIPT_LOAD_FAILED) from exc
 
 
 async def load_migration_history() -> MigrationHistory:
@@ -68,23 +83,31 @@ async def load_migration_history() -> MigrationHistory:
     return await asyncio.to_thread(_load_history)
 
 
-def read_schema_version(connection: Connection, history: MigrationHistory) -> SchemaVersion:
+def read_schema_version(
+    connection: Connection,
+    history: MigrationHistory,
+) -> SchemaVersion:
     """读取当前连接可见的版本，拒绝多个版本及当前应用无法识别的版本。"""
     heads = MigrationContext.configure(connection).get_current_heads()
 
     if not heads:
-        return SchemaVersion(current=None, expected=history.head)
+        return SchemaVersion(
+            current=None,
+            expected=history.head,
+        )
 
     if len(heads) != 1:
-        raise DatabaseSchemaError("数据库记录了多个迁移版本，请检查迁移历史")
+        raise DatabaseSchemaError(DatabaseCode.MULTIPLE_REVISIONS)
 
     current = heads[0]
 
-    # 只接受完整的 revision ID，不能将前缀或 head 等符号当作数据库版本。
     if current != history.head and current not in history.ancestors:
-        raise DatabaseSchemaError("数据库迁移版本与应用不匹配，当前版本不在应用迁移历史中")
+        raise DatabaseSchemaError(DatabaseCode.UNKNOWN_REVISION)
 
-    return SchemaVersion(current=current, expected=history.head)
+    return SchemaVersion(
+        current=current,
+        expected=history.head,
+    )
 
 
 def is_empty_sqlite_database(connection: Connection) -> bool:

@@ -8,7 +8,10 @@ from io import StringIO
 
 import pytest
 
+from app.bootstrap.diagnostics import startup_diagnostic
 from app.bootstrap.logging import configure_logging
+from app.storage.codes import DatabaseCode
+from app.storage.errors import DatabaseConnectionError
 
 
 @pytest.fixture
@@ -75,3 +78,22 @@ def test_exception_details_and_unapproved_fields_are_omitted(app_logger: logging
     record = json.loads(output)
     assert record["error_type"] == "ValueError"
     assert record["event"] == "example.failed"
+
+
+def test_arbitrary_diagnostic_dictionary_is_ignored(app_logger: logging.Logger) -> None:
+    stream = StringIO()
+    configure_logging(stream)
+    app_logger.error("config.load_failed", extra={"diagnostic": {"message": "private-marker"}})
+    assert "private-marker" not in stream.getvalue()
+    assert "message" not in json.loads(stream.getvalue())
+
+
+def test_private_details_never_become_diagnostic_fields(app_logger: logging.Logger) -> None:
+    stream = StringIO()
+    configure_logging(stream)
+    exc = DatabaseConnectionError(
+        DatabaseCode.CONNECTION_FAILED, params={"note": "private-param"}, detail="private-detail"
+    )
+    app_logger.error("database.open_failed", extra={"diagnostic": startup_diagnostic(exc)})
+    assert "private" not in stream.getvalue()
+    assert json.loads(stream.getvalue())["message"] == exc.message

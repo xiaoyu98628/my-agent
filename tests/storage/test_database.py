@@ -3,16 +3,19 @@
 import asyncio
 from contextlib import AsyncExitStack
 from pathlib import Path
+from socket import gaierror
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from asyncpg.exceptions import InvalidCatalogNameError, InvalidPasswordError
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.config.database import DatabaseSettings, PostgreSQLSettings
+from app.storage.codes import DatabaseCode
 from app.storage.database import open_database
 from app.storage.errors import (
     DatabaseClosedError,
@@ -54,9 +57,10 @@ async def test_database_lifetime(tmp_path: Path, disposed: list[AsyncEngine]) ->
             assert await second.scalar(text("SELECT id FROM notes")) == 1
 
     assert len(disposed) == 1
-    with pytest.raises(DatabaseClosedError, match="数据库资源已关闭"):
+    with pytest.raises(DatabaseClosedError, match="数据库资源已关闭") as failure:
         async with database.transaction():
             pytest.fail("资源关闭后不应重新打开连接池")
+    assert failure.value.error is DatabaseCode.CLOSED
 
 
 async def test_invalid_data_dir_fails_before_engine_creation(disposed: list[AsyncEngine]) -> None:
@@ -68,7 +72,21 @@ async def test_invalid_data_dir_fails_before_engine_creation(disposed: list[Asyn
     assert not disposed
 
 
-async def test_postgresql_connect_timeout_during_startup(tmp_path: Path, disposed: list[AsyncEngine]) -> None:
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (TimeoutError, DatabaseCode.CONNECTION_TIMEOUT),
+        (PoolTimeoutError, DatabaseCode.CONNECTION_TIMEOUT),
+        (gaierror, DatabaseCode.DNS_FAILED),
+        (ConnectionRefusedError, DatabaseCode.CONNECTION_REFUSED),
+        (InvalidPasswordError, DatabaseCode.AUTHENTICATION_FAILED),
+        (InvalidCatalogNameError, DatabaseCode.NOT_FOUND),
+        (OSError, DatabaseCode.CONNECTION_FAILED),
+    ],
+)
+async def test_postgresql_connect_failure_during_startup(
+    tmp_path: Path, disposed: list[AsyncEngine], source: type[Exception], expected: DatabaseCode
+) -> None:
     settings = DatabaseSettings(
         data_dir=tmp_path,
         driver="postgresql",
@@ -76,18 +94,37 @@ async def test_postgresql_connect_timeout_during_startup(tmp_path: Path, dispose
             host="db.example.test", database="agent_test", username="demo", schema_name="public"
         ),
     )
-    original = TimeoutError("private-connection-marker")
+    original = source("private-connection-marker")
     with (
         patch("asyncpg.connect", new_callable=AsyncMock, side_effect=original) as connect,
         pytest.raises(DatabaseConnectionError) as failure,
     ):
         async with open_database(settings):
-            pytest.fail("连接超时时不应交出数据库资源")
+            pytest.fail("连接失败时不应交出数据库资源")
 
     connect.assert_awaited_once()
-    assert failure.value.__cause__ is original
+    assert failure.value.error is expected
+    cause = failure.value.__cause__
+    if isinstance(original, (InvalidPasswordError, InvalidCatalogNameError)):
+        # SQLAlchemy 包装 asyncpg 异常后，分类仍应基于原始驱动错误。
+        assert isinstance(cause, DBAPIError)
+        assert cause.driver_exception is original
+    else:
+        assert cause is original
     assert "private-connection-marker" not in str(failure.value)
     assert len(disposed) == 1
+
+
+async def test_database_directory_permission_denied(tmp_path: Path, disposed: list[AsyncEngine]) -> None:
+    original = PermissionError("private-path-marker")
+    settings = DatabaseSettings(data_dir=tmp_path)
+    with patch.object(Path, "mkdir", side_effect=original), pytest.raises(DatabaseSetupError) as failure:
+        async with open_database(settings):
+            pytest.fail("无法创建目录时不应交出数据库资源")
+    assert failure.value.error is DatabaseCode.PERMISSION_DENIED
+    assert failure.value.__cause__ is original
+    assert "private-path-marker" not in str(failure.value)
+    assert not disposed
 
 
 @pytest.mark.parametrize("stage", ["factory", "probe"])
@@ -139,6 +176,7 @@ async def test_duplicate_value_rolls_back_entire_transaction(tmp_path: Path) -> 
                 await session.execute(insert, {"title": marker})
 
         assert isinstance(failure.value.__cause__, IntegrityError)
+        assert failure.value.error is DatabaseCode.CONSTRAINT_VIOLATION
         assert marker not in str(failure.value)
         async with database.transaction() as session:
             assert list(await session.scalars(text("SELECT title FROM notes"))) == [marker]
@@ -172,6 +210,7 @@ async def test_invalid_sql_is_not_a_constraint_error(tmp_path: Path) -> None:
                 await session.execute(text("SELECT * FROM missing_table"))
 
         assert not isinstance(failure.value, DatabaseConstraintError)
+        assert failure.value.error is DatabaseCode.OPERATION_FAILED
         assert isinstance(failure.value.__cause__, OperationalError)
         assert "missing_table" not in str(failure.value)
 

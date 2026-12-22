@@ -9,6 +9,7 @@ from sqlalchemy import text
 
 from app.bootstrap import build
 from app.config.database import DatabaseSettings, SQLiteSettings
+from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.errors import (
     DatabaseClosedError,
@@ -60,15 +61,24 @@ async def test_open_failure_skips_migration(startup_settings: DatabaseSettings, 
             pytest.fail("连接失败时不应交出数据库")
     assert caught.value.stage == "database_open"
     assert isinstance(caught.value.__cause__, expected)
+    expected_code = (
+        DatabaseCode.SETUP_FAILED if startup_settings.postgresql is None else DatabaseCode.SCHEMA_UNAVAILABLE
+    )
+    assert caught.value.__cause__.error is expected_code
     migrate.assert_not_called()
 
 
-@pytest.mark.parametrize("error_type", [DatabaseMigrationError, TypeError])
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (DatabaseMigrationError(DatabaseCode.MIGRATION_FAILED, detail="private-migration-marker"), build.StartupError),
+        (TypeError("private-migration-marker"), TypeError),
+    ],
+    ids=["migration", "unexpected"],
+)
 async def test_schema_failure_closes_database_and_preserves_cause(
-    startup_settings: DatabaseSettings, error_type: type[Exception]
+    startup_settings: DatabaseSettings, error: Exception, expected: type[Exception]
 ) -> None:
-    error = error_type("private-migration-marker")
-    expected = build.StartupError if isinstance(error, DatabaseMigrationError) else error_type
     with patch.object(build, "ensure_database_schema", side_effect=error) as migrate, pytest.raises(expected) as caught:
         async with build.open_application_database(startup_settings):
             pytest.fail("迁移失败时不应交出数据库")

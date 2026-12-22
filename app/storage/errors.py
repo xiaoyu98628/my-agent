@@ -1,8 +1,13 @@
 """定义持久化模块对调用方公开的异常。"""
 
+from app.errors.base import AppError
+from app.storage.codes import DatabaseCode
 
-class DatabaseError(RuntimeError):
+
+class DatabaseError(AppError[DatabaseCode], RuntimeError):
     """数据库资源或操作失败。"""
+
+    code_type = DatabaseCode
 
 
 class DatabaseSetupError(DatabaseError):

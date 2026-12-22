@@ -7,6 +7,8 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from sqlalchemy import URL
 
 from app.config.base import ConfigModel
+from app.config.codes import ConfigCode
+from app.config.errors import ConfigError
 from app.runtime import paths
 
 
@@ -24,7 +26,11 @@ class PostgreSQLSettings(ConfigModel):
     port: int = Field(default=5432, ge=1, le=65535)
 
     database: str = Field(min_length=1)
-    schema_name: str = Field(strict=True, pattern=r"^[a-z_][a-z0-9_]{0,62}$")
+    schema_name: str = Field(
+        strict=True,
+        pattern=r"^[a-z_][a-z0-9_]{0,62}$",
+    )
+
     username: str = Field(min_length=1)
     password: SecretStr | None = Field(default=None, min_length=1)
 
@@ -38,25 +44,26 @@ class PostgreSQLSettings(ConfigModel):
     def validate_schema_name(cls, value: str) -> str:
         """仅接受单个普通标识符，拒绝系统和临时命名空间。"""
         if value.startswith("pg_") or value == "information_schema":
-            raise ValueError("禁止使用 PostgreSQL 系统或临时 schema")
+            raise ConfigError(ConfigCode.SCHEMA)
+
         return value
 
 
 def _sqlite_path(directory: Path, path: Path) -> Path:
     if not directory.is_absolute():
-        raise ValueError("应用数据目录必须是绝对路径")
+        raise ConfigError(ConfigCode.RELATIVE_ROOT)
 
     if path.anchor or ".." in path.parts:
-        raise ValueError("SQLite 路径必须相对于应用数据目录")
+        raise ConfigError(ConfigCode.SQLITE_RELATIVE)
 
     if not path.name.strip() or path.name == ":memory:" or "\x00" in str(path):
-        raise ValueError("SQLite 路径必须指定有效的文件名")
+        raise ConfigError(ConfigCode.SQLITE_FILE)
 
     root = directory.resolve()
     target = (root / path).resolve()
 
     if not target.is_relative_to(root) or target == root or target.is_dir():
-        raise ValueError("SQLite 文件必须位于应用数据目录内")
+        raise ConfigError(ConfigCode.SQLITE_LOCATION)
 
     return target
 
@@ -64,8 +71,11 @@ def _sqlite_path(directory: Path, path: Path) -> Path:
 class DatabaseSettings(ConfigModel):
     """保存后端选择和两种数据库的独立配置。"""
 
-    # 单独构造时使用应用数据目录，读取 TOML 时由 Settings 传入配置文件所在目录。
-    data_dir: Path = Field(default_factory=paths.data_dir, exclude=True, repr=False)
+    data_dir: Path = Field(
+        default_factory=paths.data_dir,
+        exclude=True,
+        repr=False,
+    )
 
     driver: Literal["sqlite", "postgresql"] = "sqlite"
 
@@ -74,7 +84,7 @@ class DatabaseSettings(ConfigModel):
 
     @model_validator(mode="after")
     def validate_selected_driver(self) -> Self:
-        """选择 PostgreSQL 时，在创建配置对象时就检查必填的配置段。"""
+        """选择 PostgreSQL 时，在创建配置对象时检查必填配置段。"""
         _ = self.selected
         return self
 
@@ -85,7 +95,7 @@ class DatabaseSettings(ConfigModel):
             return self.sqlite
 
         if self.postgresql is None:
-            raise ValueError("使用 PostgreSQL 时必须配置 database.postgresql")
+            raise ConfigError(ConfigCode.POSTGRESQL)
 
         return self.postgresql
 
@@ -96,7 +106,11 @@ class DatabaseSettings(ConfigModel):
 
         if isinstance(selected, SQLiteSettings):
             path = _sqlite_path(self.data_dir, selected.path)
-            return URL.create("sqlite+aiosqlite", database=str(path))
+
+            return URL.create(
+                "sqlite+aiosqlite",
+                database=str(path),
+            )
 
         return URL.create(
             "postgresql+asyncpg",
@@ -104,5 +118,5 @@ class DatabaseSettings(ConfigModel):
             port=selected.port,
             database=selected.database,
             username=selected.username,
-            password=selected.password.get_secret_value() if selected.password is not None else None,
+            password=(selected.password.get_secret_value() if selected.password is not None else None),
         )

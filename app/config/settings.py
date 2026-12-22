@@ -3,11 +3,18 @@
 from pathlib import Path
 
 from pydantic import Field
-from pydantic_settings import BaseSettings, InitSettingsSource, PydanticBaseSettingsSource, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    InitSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 from app.config.app import AppSettings
 from app.config.base import BASE_MODEL_CONFIG
+from app.config.codes import ConfigCode
 from app.config.database import DatabaseSettings
+from app.config.errors import ConfigError
 from app.config.loader import read_config_file
 from app.config.logging import LoggingSettings
 from app.runtime.paths import default_config_file
@@ -16,9 +23,16 @@ from app.runtime.paths import default_config_file
 class Settings(BaseSettings):
     """保存一次加载的配置快照，不创建文件或数据库连接。"""
 
-    model_config = SettingsConfigDict(**BASE_MODEL_CONFIG, case_sensitive=True)
+    model_config = SettingsConfigDict(
+        **BASE_MODEL_CONFIG,
+        case_sensitive=True,
+    )
 
-    config_file: Path = Field(default_factory=default_config_file, exclude=True, repr=False)
+    config_file: Path = Field(
+        default_factory=default_config_file,
+        exclude=True,
+        repr=False,
+    )
 
     app: AppSettings = Field(default_factory=AppSettings)
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)
@@ -35,15 +49,18 @@ class Settings(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         """只接收显式构造参数和 TOML，路径信息由程序提供。"""
         args = init_settings()
+
         path = Path(args["config_file"]) if "config_file" in args else default_config_file()
+
         values = read_config_file(path)
 
         if "config_file" in values:
-            raise ValueError("TOML 中不能指定 config_file")
+            raise ConfigError(ConfigCode.CONFIG_FILE)
 
         database = values.get("database")
+
         if isinstance(database, dict) and "data_dir" in database:
-            raise ValueError("TOML 中不能指定 database.data_dir")
+            raise ConfigError(ConfigCode.DATA_DIR)
 
         runtime = {
             "config_file": path,
