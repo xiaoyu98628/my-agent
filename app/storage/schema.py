@@ -43,23 +43,32 @@ class SchemaVersion:
 
 def _load_history() -> MigrationHistory:
     try:
-        directory = ScriptDirectory(Path(__file__).resolve().with_name("migrations"))
+        directory = ScriptDirectory(
+            Path(__file__).resolve().with_name("migrations"),
+        )
 
         heads = directory.get_heads()
 
         if not heads:
-            raise DatabaseSetupError(DatabaseCode.MISSING_SCRIPTS)
+            raise DatabaseSetupError(
+                DatabaseCode.MISSING_SCRIPTS,
+            )
 
         if len(heads) != 1:
-            raise DatabaseSetupError(DatabaseCode.MULTIPLE_HEADS)
+            raise DatabaseSetupError(
+                DatabaseCode.MULTIPLE_HEADS,
+            )
 
         head = heads[0]
+
         revisions: set[str] = set()
 
         # 项目只允许单条线性历史。合并分支也可能只有一个 head。
         for script in directory.walk_revisions(head=head):
             if script.dependencies is not None or isinstance(script.down_revision, tuple):
-                raise DatabaseSetupError(DatabaseCode.NONLINEAR_HISTORY)
+                raise DatabaseSetupError(
+                    DatabaseCode.NONLINEAR_HISTORY,
+                )
 
             revisions.add(script.revision)
 
@@ -70,12 +79,14 @@ def _load_history() -> MigrationHistory:
             ancestors=frozenset(revisions),
         )
 
-    except DatabaseSetupError:
+    except MemoryError, DatabaseSetupError:
         raise
 
     except Exception as exc:
         # Alembic 会导入并执行版本模块，保留底层错误供诊断。
-        raise DatabaseSetupError(DatabaseCode.SCRIPT_LOAD_FAILED) from exc
+        raise DatabaseSetupError(
+            DatabaseCode.SCRIPT_LOAD_FAILED,
+        ) from exc
 
 
 async def load_migration_history() -> MigrationHistory:

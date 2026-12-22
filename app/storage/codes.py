@@ -22,7 +22,7 @@ class DatabaseCode(ErrorCode):
     CONNECTION_FAILED = (
         "database.connection_failed",
         ErrorKind.UNAVAILABLE,
-        "数据库连接检查失败",
+        "数据库连接或可用性检查失败",
     )
 
     DNS_FAILED = (
@@ -40,7 +40,25 @@ class DatabaseCode(ErrorCode):
     CONNECTION_TIMEOUT = (
         "database.connection_timeout",
         ErrorKind.TIMEOUT,
-        "数据库连接检查超时",
+        "数据库连接或可用性检查超时",
+    )
+
+    POOL_TIMEOUT = (
+        "database.pool_timeout",
+        ErrorKind.TIMEOUT,
+        "等待数据库连接池提供连接超时",
+    )
+
+    POOL_ERROR = (
+        "database.pool_error",
+        ErrorKind.INTERNAL,
+        "数据库连接池报告异常",
+    )
+
+    DISPOSE_FAILED = (
+        "database.dispose_failed",
+        ErrorKind.INTERNAL,
+        "释放数据库连接池失败",
     )
 
     AUTHENTICATION_FAILED = (
@@ -118,7 +136,7 @@ class DatabaseCode(ErrorCode):
     MULTIPLE_REVISIONS = (
         "database.multiple_revisions",
         ErrorKind.FAILED_PRECONDITION,
-        "数据库记录了多个迁移版本，请检查迁移历史",
+        "数据库记录了多个迁移版本，请核对迁移历史",
     )
 
     UNKNOWN_REVISION = (

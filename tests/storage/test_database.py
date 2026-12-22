@@ -76,7 +76,7 @@ async def test_invalid_data_dir_fails_before_engine_creation(disposed: list[Asyn
     ("source", "expected"),
     [
         (TimeoutError, DatabaseCode.CONNECTION_TIMEOUT),
-        (PoolTimeoutError, DatabaseCode.CONNECTION_TIMEOUT),
+        (PoolTimeoutError, DatabaseCode.POOL_TIMEOUT),
         (gaierror, DatabaseCode.DNS_FAILED),
         (ConnectionRefusedError, DatabaseCode.CONNECTION_REFUSED),
         (InvalidPasswordError, DatabaseCode.AUTHENTICATION_FAILED),
@@ -223,6 +223,7 @@ async def test_pool_timeout_is_a_database_operation_error(tmp_path: Path) -> Non
                 await session.execute(text("SELECT 1"))
 
         assert failure.value.__cause__ is original
+        assert failure.value.error is DatabaseCode.POOL_TIMEOUT
         assert "private-pool-marker" not in str(failure.value)
 
 
@@ -258,13 +259,21 @@ async def test_disposal_failure_keeps_primary_error(
         raise cleanup
 
     monkeypatch.setattr(AsyncEngine, "dispose", fail_after_dispose)
-    expected = original if body_failed else cleanup
-    with pytest.raises(type(expected)) as failure:
+    expected = ValueError if body_failed else DatabaseOperationError
+    with pytest.raises(expected) as failure:
         async with open_database(DatabaseSettings(data_dir=tmp_path)):
             if body_failed:
                 raise original
 
-    assert failure.value is expected
+    if body_failed:
+        assert failure.value is original
+    else:
+        assert isinstance(failure.value, DatabaseOperationError)
+        assert failure.value.error is DatabaseCode.DISPOSE_FAILED
+        assert failure.value.__cause__ is cleanup
+        assert "private-cleanup-marker" not in str(failure.value)
     events = [record for record in caplog.records if record.getMessage() == "database.dispose_failed"]
     assert len(events) == int(body_failed)
+    if body_failed:
+        assert getattr(events[0], "diagnostic", None) is DatabaseCode.DISPOSE_FAILED
     assert "private-cleanup-marker" not in caplog.text

@@ -337,7 +337,7 @@ async def test_injected_connection_skips_config_and_preserves_transaction(
 
 def test_rejects_extra_arguments_and_invalid_connections(migration_config: Config) -> None:
     migration_config.cmd_opts = Namespace(x=["driver=postgresql"])
-    with pytest.raises(ValueError, match="-x"):
+    with pytest.raises(CommandError, match="-x"):
         command.upgrade(migration_config, "head")
 
     migration_config.cmd_opts = None
@@ -457,3 +457,13 @@ async def test_generated_revision_in_caller_transaction(
     initial_config: Config, migration_connection: AsyncConnection
 ) -> None:
     await migration_connection.run_sync(_round_trip, initial_config)
+
+
+def test_cli_script_errors_keep_original_exception(migration_scripts: Path) -> None:
+    script = _REVISION.replace("def downgrade():", '    raise ValueError("migration bug")\n\ndef downgrade():')
+    (migration_scripts / "versions" / "probe.py").write_text(script, encoding="utf-8")
+    cli = CommandLine()
+    config = _config(migration_scripts)
+    config.cmd_opts = cli.parser.parse_args(["--raiseerr", "upgrade", "head"])
+    with pytest.raises(ValueError, match="migration bug"):
+        cli.run_cmd(config, config.cmd_opts)

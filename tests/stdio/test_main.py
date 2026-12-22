@@ -187,6 +187,9 @@ AsyncEngine.dispose = fail_cleanup
         ("database.dispose_failed", "RuntimeError"),
         ("stdio.unexpected_error", "LookupError"),
     ]
+    assert logs[0]["error_code"] == "database.dispose_failed"
+    assert logs[0]["error_kind"] == "internal"
+    assert logs[0]["message"] == "释放数据库连接池失败"
     assert logs[1]["error_code"] == "runtime.unexpected_error"
 
 
@@ -535,3 +538,24 @@ server.serve = fail
     assert record["error_type"] == "OSError"
     assert record["error_code"] == f"stdio.{operation}_failed"
     assert record["error_kind"] == "unavailable"
+
+
+def test_database_dispose_only_failure_logs_once(tmp_path: Path) -> None:
+    setup = """
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+dispose = AsyncEngine.dispose
+async def fail_cleanup(engine):
+    await dispose(engine)
+    raise OSError("private-dispose")
+AsyncEngine.dispose = fail_cleanup
+"""
+    result = subprocess.run(_command(tmp_path, setup=setup), cwd=_ROOT, input=b"", capture_output=True, timeout=10)
+    assert result.returncode == 1 and result.stdout == b""
+    assert b"private-" not in result.stderr
+    [line] = result.stderr.splitlines()
+    record = json.loads(line)
+    assert record["event"] == "stdio.application_failed"
+    assert record["error_type"] == "DatabaseOperationError"
+    assert record["error_code"] == "database.dispose_failed"
+    assert record["error_kind"] == "internal"
