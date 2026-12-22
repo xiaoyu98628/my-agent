@@ -1,8 +1,8 @@
 """create model_providers
 
-Revision ID: 2ac502e3ab28
-Revises: 571423adeb12
-Create Date: 2026-12-20 23:40:27.515758
+Revision ID: 654f1b855742
+Revises: 6480a2d6955f
+Create Date: 2026-12-22 20:53:46.033944
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "2ac502e3ab28"
-down_revision: str | Sequence[str] | None = "571423adeb12"
+revision: str = "654f1b855742"
+down_revision: str | Sequence[str] | None = "6480a2d6955f"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -27,10 +27,7 @@ def upgrade() -> None:
         sa.Column("protocol", sa.Text(), nullable=False, comment="调用供应商 API 使用的协议标识，如 chat_completions"),
         sa.Column("base_url", sa.Text(), nullable=False, comment="供应商 API 的基础 URL"),
         sa.Column(
-            "auth_type",
-            sa.Text(),
-            nullable=False,
-            comment="认证方式，none 表示匿名，bearer 表示 Bearer 令牌，x_api_key 表示 X-API-Key 请求头",
+            "auth_type", sa.Text(), nullable=False, comment="认证方式，none 表示匿名访问，api_key 表示使用 API 密钥"
         ),
         sa.Column(
             "credential_id", sa.Uuid(), nullable=True, comment="认证凭据 ID，匿名连接须为空，需认证的连接启用时必填"
@@ -50,9 +47,7 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "auth_type <> 'none' OR credential_id IS NULL", name=op.f("ck_model_providers_anonymous_without_credential")
         ),
-        sa.CheckConstraint(
-            "auth_type IN ('none', 'bearer', 'x_api_key')", name=op.f("ck_model_providers_auth_type_valid")
-        ),
+        sa.CheckConstraint("auth_type IN ('none', 'api_key')", name=op.f("ck_model_providers_auth_type_valid")),
         sa.CheckConstraint("length(trim(base_url)) > 0", name=op.f("ck_model_providers_base_url_not_blank")),
         sa.CheckConstraint("length(trim(name)) > 0", name=op.f("ck_model_providers_name_not_blank")),
         sa.CheckConstraint("length(trim(protocol)) > 0", name=op.f("ck_model_providers_protocol_not_blank")),

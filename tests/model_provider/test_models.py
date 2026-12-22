@@ -74,7 +74,15 @@ async def test_new_providers_default_to_disabled_and_allow_multiple_null_referen
     async with database.transaction() as session:
         rows = list(await session.scalars(select(Provider)))
         assert len(rows) == 2
-        assert all(row.enabled is False and row.auth_type == "none" and row.credential_id is None for row in rows)
+        assert all(row.enabled is False and row.auth_type == "api_key" and row.credential_id is None for row in rows)
+
+
+async def test_enabling_without_explicit_auth_requires_credential(database: Database) -> None:
+    provider = _provider()
+    provider.enabled = True
+    with pytest.raises(DatabaseConstraintError):
+        async with database.transaction() as session:
+            session.add(provider)
 
 
 @pytest.mark.parametrize(
@@ -84,14 +92,12 @@ async def test_new_providers_default_to_disabled_and_allow_multiple_null_referen
         ("none", True, False, True),
         ("none", False, True, False),
         ("none", True, True, False),
-        ("bearer", False, False, True),
-        ("bearer", True, False, False),
-        ("bearer", False, True, True),
-        ("bearer", True, True, True),
-        ("x_api_key", False, False, True),
-        ("x_api_key", True, False, False),
-        ("x_api_key", False, True, True),
-        ("x_api_key", True, True, True),
+        ("api_key", False, False, True),
+        ("api_key", True, False, False),
+        ("api_key", False, True, True),
+        ("api_key", True, True, True),
+        ("bearer", True, True, False),
+        ("x_api_key", True, True, False),
         ("unknown", False, False, False),
     ],
 )
@@ -121,13 +127,13 @@ async def test_authentication_rules(
     async with database.transaction() as session:
         row = await session.get(Provider, provider_id)
         assert row is not None
-        expected = (auth_type, enabled, reference) if accepted else ("none", False, None)
+        expected = (auth_type, enabled, reference) if accepted else ("api_key", False, None)
         assert (row.auth_type, row.enabled, row.credential_id) == expected
 
 
 async def test_unknown_credential_rejected(database: Database) -> None:
     provider = _provider()
-    provider.auth_type = "bearer"
+    provider.auth_type = "api_key"
     provider.credential_id = uuid7()
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
@@ -137,7 +143,7 @@ async def test_unknown_credential_rejected(database: Database) -> None:
 async def test_credential_is_exclusive_and_survives_provider_deletion(database: Database, credential_id: UUID) -> None:
     first, other = _provider(), _provider()
     for provider in (first, other):
-        provider.auth_type = "bearer"
+        provider.auth_type = "api_key"
         provider.credential_id = credential_id
         provider.enabled = True
     async with database.transaction() as session:
@@ -166,7 +172,7 @@ async def test_detaching_credential_requires_disabling_and_preserves_model_state
     database: Database, credential_id: UUID
 ) -> None:
     provider = _provider()
-    provider.auth_type = "x_api_key"
+    provider.auth_type = "api_key"
     provider.credential_id = credential_id
     provider.enabled = True
     model = _model(provider.id)

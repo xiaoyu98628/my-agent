@@ -120,7 +120,7 @@ def _populate_initial_tables(connection: Connection, config: Config) -> None:
         """INSERT INTO model_providers
                (id, name, protocol, base_url, auth_type, credential_id, enabled, created_at, updated_at)
            SELECT '00000000000000000000000000000002', '测试连接', 'chat_completions',
-                  'https://gateway.example.test/v1', 'bearer', id, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                  'https://gateway.example.test/v1', 'api_key', id, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
            FROM credentials"""
     )
     command.upgrade(config, "+1")
@@ -150,6 +150,8 @@ async def populated_connection(project_config: Config, migration_connection: Asy
         ("UPDATE credentials SET source = 'encrypted', env_name = NULL", "ck_credentials_source_fields"),
         ("UPDATE model_providers SET credential_id = NULL", "ck_model_providers_enabled_auth_has_credential"),
         ("UPDATE model_providers SET auth_type = 'none'", "ck_model_providers_anonymous_without_credential"),
+        ("UPDATE model_providers SET auth_type = 'bearer'", "ck_model_providers_auth_type_valid"),
+        ("UPDATE model_providers SET auth_type = 'x_api_key'", "ck_model_providers_auth_type_valid"),
         ("UPDATE models SET max_output_tokens = 0", "ck_models_max_output_tokens_valid"),
     ],
 )
@@ -182,3 +184,14 @@ async def test_downgrade_preserves_rows_in_remaining_tables(
     await populated_connection.run_sync(downgrade)
     result = await populated_connection.exec_driver_sql("SELECT env_name FROM credentials")
     assert result.scalar_one() == "DEMO_TOKEN"
+
+
+@pytest.mark.asyncio
+async def test_initial_provider_can_explicitly_enable_anonymous_access(populated_connection: AsyncConnection) -> None:
+    # 同一条语句切换认证方式并解绑凭据，避免产生违反约束的中间状态。
+    await populated_connection.exec_driver_sql("UPDATE model_providers SET auth_type = 'none', credential_id = NULL")
+    row = await populated_connection.exec_driver_sql(
+        "SELECT p.auth_type, p.credential_id, p.enabled, m.remote_model_id FROM model_providers p "
+        "JOIN models m ON m.provider_id = p.id"
+    )
+    assert row.one() == ("none", None, True, "demo-chat")

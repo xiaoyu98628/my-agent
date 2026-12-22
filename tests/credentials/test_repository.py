@@ -238,7 +238,7 @@ async def test_duplicate_and_referenced_credentials_preserve_original(database: 
                 name="Demo",
                 protocol="chat_completions",
                 base_url="https://example.test",
-                auth_type="bearer",
+                auth_type="api_key",
                 enabled=True,
                 credential_id=key,
                 created_at=_NOW,

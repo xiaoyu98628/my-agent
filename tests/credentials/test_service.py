@@ -233,7 +233,7 @@ async def test_referenced_credential_cannot_be_deleted(
                     name="Demo",
                     protocol="chat_completions",
                     base_url="https://example.test",
-                    auth_type="bearer",
+                    auth_type="api_key",
                     enabled=True,
                     credential_id=info.id,
                     created_at=info.created_at,

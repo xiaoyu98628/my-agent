@@ -21,7 +21,7 @@ class Provider(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint("length(trim(name)) > 0", name="name_not_blank"),
         CheckConstraint("length(trim(protocol)) > 0", name="protocol_not_blank"),
         CheckConstraint("length(trim(base_url)) > 0", name="base_url_not_blank"),
-        CheckConstraint("auth_type IN ('none', 'bearer', 'x_api_key')", name="auth_type_valid"),
+        CheckConstraint("auth_type IN ('none', 'api_key')", name="auth_type_valid"),
         CheckConstraint("auth_type <> 'none' OR credential_id IS NULL", name="anonymous_without_credential"),
         CheckConstraint(
             "NOT enabled OR auth_type = 'none' OR credential_id IS NOT NULL",
@@ -36,10 +36,10 @@ class Provider(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         comment="调用供应商 API 使用的协议标识，如 chat_completions",
     )
     base_url: Mapped[str] = mapped_column(Text(), comment="供应商 API 的基础 URL")
-    auth_type: Mapped[Literal["none", "bearer", "x_api_key"]] = mapped_column(
+    auth_type: Mapped[Literal["none", "api_key"]] = mapped_column(
         Text(),
-        default="none",
-        comment="认证方式，none 表示匿名，bearer 表示 Bearer 令牌，x_api_key 表示 X-API-Key 请求头",
+        default="api_key",
+        comment="认证方式，none 表示匿名访问，api_key 表示使用 API 密钥",
     )
     credential_id: Mapped[UUID | None] = mapped_column(
         ForeignKey(Credential.id, ondelete="RESTRICT"),

@@ -1,8 +1,8 @@
 """create models
 
-Revision ID: 43dcf84bd884
-Revises: 2ac502e3ab28
-Create Date: 2026-12-20 23:40:27.520726
+Revision ID: 2f224c54bafe
+Revises: 654f1b855742
+Create Date: 2026-12-22 20:53:46.036703
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "43dcf84bd884"
-down_revision: str | Sequence[str] | None = "2ac502e3ab28"
+revision: str = "2f224c54bafe"
+down_revision: str | Sequence[str] | None = "654f1b855742"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
