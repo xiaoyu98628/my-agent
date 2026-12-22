@@ -1,12 +1,16 @@
-"""装配各入口共用的启动依赖。"""
+"""加载启动配置，装配并管理各入口共用的应用依赖。"""
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Literal
 
 from app.config.database import DatabaseSettings
 from app.config.loader import ensure_config_file
 from app.config.settings import Settings
+from app.credentials.cipher import CredentialCipher
+from app.credentials.key_store import SystemKeyStore
+from app.credentials.service import CredentialService
+from app.runtime.application import Application
 from app.runtime.paths import default_config_file
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseError
@@ -59,3 +63,19 @@ async def open_application_database(
 
         # 迁移事务已提交。调用方的业务异常不属于启动失败。
         yield database
+
+
+@asynccontextmanager
+async def open_application(
+    settings: Settings,
+    *,
+    environment: Mapping[str, str],
+) -> AsyncGenerator[Application]:
+    """迁移完成后装配服务，装配失败或使用结束时释放数据库。"""
+    async with open_application_database(settings.database) as database:
+        # 主密钥索引属于本机数据目录，与数据库类型和位置无关。
+        key_store = SystemKeyStore(data_dir=settings.config_file.parent)
+        cipher = CredentialCipher(key_store)
+        credentials = CredentialService(database, cipher, environment=environment)
+
+        yield Application(name=settings.app.name, credentials=credentials)

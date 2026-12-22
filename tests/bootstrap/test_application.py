@@ -1,0 +1,186 @@
+"""验证 SQLite 和 PostgreSQL 上的应用装配、凭据依赖隔离、进程入口与退出清理。"""
+
+import asyncio
+import logging
+from pathlib import Path
+from typing import Never
+from unittest.mock import Mock
+from uuid import uuid7
+
+import pytest
+from pydantic import SecretStr
+
+from app.bootstrap import build, runner
+from app.config.database import DatabaseSettings
+from app.config.settings import Settings
+from app.credentials.errors import CredentialEnvUnavailableError, CredentialKeyNotFoundError
+from app.credentials.key_store import SystemKeyStore
+from app.credentials.types import EnvReference
+from app.runtime.application import Application
+from app.storage.database import Database
+from app.storage.errors import DatabaseClosedError
+from tests.credentials.memory_keyring import MemoryKeyring
+
+_CONFIG = '[app]\nname = "local"\n'
+
+
+@pytest.fixture
+def settings(tmp_path: Path, startup_settings: DatabaseSettings) -> Settings:
+    # 本机配置与数据库位置分开，避免误用数据库目录保存主密钥索引。
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    path = profile / "config.toml"
+    path.write_text(_CONFIG, encoding="utf-8")
+    return Settings(config_file=path, database=startup_settings)
+
+
+@pytest.fixture(autouse=True)
+def keyring_factory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Mock:
+    # 保留真实的密钥管理和加解密逻辑，所有用例只能访问内存密钥库。
+    factory = Mock(return_value=MemoryKeyring())
+
+    def make_store(data_dir: Path) -> SystemKeyStore:
+        assert data_dir == tmp_path / "profile"
+        return SystemKeyStore(data_dir, backend_factory=factory)
+
+    monkeypatch.setattr(build, "SystemKeyStore", make_store)
+    return factory
+
+
+@pytest.mark.asyncio
+async def test_change_environment_reference_without_reconfiguring(settings: Settings, keyring_factory: Mock) -> None:
+    environment = {"DEMO_A": "fake-a"}
+    async with build.open_application(settings, environment=environment) as app:
+        assert isinstance(app, Application)
+        assert app.name == "local"
+        original = await app.credentials.create(kind="api_key", source=EnvReference("DEMO_A"))
+        assert await app.credentials.resolve(original.id, expected_kind="api_key") == SecretStr("fake-a")
+
+        changed = await app.credentials.replace_source(
+            original.id, expected_updated_at=original.updated_at, source=EnvReference("DEMO_B")
+        )
+        with pytest.raises(CredentialEnvUnavailableError):
+            await app.credentials.resolve(changed.id, expected_kind="api_key")
+        environment["DEMO_B"] = "fake-b"
+        assert await app.credentials.resolve(changed.id, expected_kind="api_key") == SecretStr("fake-b")
+
+    keyring_factory.assert_not_called()
+    assert not await asyncio.to_thread((settings.config_file.parent / "credential-key-id").exists)
+    assert await asyncio.to_thread(settings.config_file.read_text, encoding="utf-8") == _CONFIG
+    with pytest.raises(DatabaseClosedError):
+        await app.credentials.get_info(original.id)
+
+
+@pytest.mark.asyncio
+async def test_applications_sharing_database_keep_separate_environments(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DEMO_A", "outside")
+    async with build.open_application(settings, environment={"DEMO_A": "local"}) as first:
+        ref = await first.credentials.create(kind="api_key", source=EnvReference("DEMO_A"))
+        async with build.open_application(settings, environment={}) as second:
+            assert await second.credentials.get_info(ref.id) == ref
+            with pytest.raises(CredentialEnvUnavailableError):
+                await second.credentials.resolve(ref.id, expected_kind=ref.kind)
+        assert await first.credentials.resolve(ref.id, expected_kind=ref.kind) == SecretStr("local")
+
+
+@pytest.mark.asyncio
+async def test_encrypted_credential_survives_reopen_and_requires_original_key(
+    settings: Settings, keyring_factory: Mock
+) -> None:
+    index = settings.config_file.parent / "credential-key-id"
+    secret = SecretStr("local-test-secret")
+    async with build.open_application(settings, environment={}) as app:
+        keyring_factory.assert_not_called()
+        assert not await asyncio.to_thread(index.exists)
+        ref = await app.credentials.create(kind="api_key", source=secret)
+        assert await asyncio.to_thread(index.read_text, encoding="ascii") == ref.key_id
+
+    async with build.open_application(settings, environment={}) as reopened:
+        assert await reopened.credentials.resolve(ref.id, expected_kind=ref.kind) == secret
+        assert keyring_factory.return_value.writes == 1
+
+    # 模拟可访问同一数据库，但系统密钥库中没有对应主密钥的情况。
+    empty = MemoryKeyring()
+    keyring_factory.return_value = empty
+    async with build.open_application(settings, environment={}) as fresh:
+        with pytest.raises(CredentialKeyNotFoundError):
+            await fresh.credentials.resolve(ref.id, expected_kind=ref.kind)
+    assert empty.writes == 0
+    assert await asyncio.to_thread(index.read_text, encoding="ascii") == ref.key_id
+
+
+@pytest.mark.asyncio
+async def test_assembly_failure_closes_database_and_preserves_error(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    error = RuntimeError("assembly failed")
+    opened: list[Database] = []
+
+    def fail(database: Database, *args: object, **kwargs: object) -> Never:
+        opened.append(database)
+        raise error
+
+    monkeypatch.setattr(build, "CredentialService", fail)
+    with pytest.raises(RuntimeError) as caught:
+        async with build.open_application(settings, environment={}):
+            pytest.fail("装配失败时不应交出应用")
+    assert caught.value is error
+    [database] = opened
+    with pytest.raises(DatabaseClosedError):
+        async with database.transaction():
+            pytest.fail("装配失败后数据库应已关闭")
+
+
+@pytest.mark.asyncio
+async def test_cancelling_active_application_closes_database(settings: Settings) -> None:
+    ready: asyncio.Future[Application] = asyncio.get_running_loop().create_future()
+
+    async def serve() -> None:
+        async with build.open_application(settings, environment={}) as app:
+            ready.set_result(app)
+            await asyncio.Event().wait()
+
+    async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(serve())
+        app = await ready
+        task.cancel()
+    assert task.cancelled()
+    with pytest.raises(DatabaseClosedError):
+        await app.credentials.get_info(uuid7())
+
+
+@pytest.mark.parametrize(("mode", "expected_code"), [("sync", 7), ("async", 9), ("async_error", 1)])
+def test_process_entry_lifetime_and_exit_code(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, mode: str, expected_code: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 在 pytest 进程内运行入口，避免替换进程共享的日志处理器和读取用户配置。
+    monkeypatch.setattr(runner, "configure_logging", lambda stream: logging.Logger("isolated"))
+    monkeypatch.setattr(runner, "load_startup_settings", lambda: settings)
+    seen: list[Application] = []
+
+    def sync_entry(app: Application) -> int:
+        seen.append(app)
+        return 7
+
+    async def async_entry(app: Application) -> int:
+        seen.append(app)
+        ref = await app.credentials.create(kind="api_key", source=EnvReference("DEMO_C"))
+        assert await app.credentials.resolve(ref.id, expected_kind=ref.kind) == SecretStr("fake-c")
+        if mode == "async_error":
+            raise LookupError("private-entry-marker")
+        return 9
+
+    entry = sync_entry if mode == "sync" else async_entry
+    code = runner.run_process("example", entry, environment={"DEMO_C": "fake-c"})
+    assert code == expected_code
+    [app] = seen
+    assert app.name == "local"
+    if mode == "async_error":
+        [record] = [item for item in caplog.records if item.name == "app.example"]
+        assert record.getMessage() == "example.unexpected_error"
+        assert getattr(record, "error_type", None) == "LookupError"
+        assert "private-entry-marker" not in caplog.text
+    with pytest.raises(DatabaseClosedError):
+        asyncio.run(app.credentials.get_info(uuid7()))

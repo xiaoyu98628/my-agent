@@ -1,28 +1,13 @@
-"""管理 stdio 子进程的启动和退出。"""
+"""连接标准输入输出，处理 stdio 专属的传输错误。"""
 
-import asyncio
 import logging
 import os
 import sys
-from contextlib import ExitStack
 
-from app.bootstrap.build import (
-    StartupError,
-    StartupStage,
-    load_startup_settings,
-    open_application_database,
-)
-from app.bootstrap.logging import configure_logging
+from app.bootstrap.runner import run_process
 from app.stdio.server import MessageTooLargeError, serve
 
 _logger = logging.getLogger("app.stdio")
-
-_STARTUP_EVENTS: dict[StartupStage, str] = {
-    "data_dir": "runtime.data_dir_failed",
-    "config": "config.load_failed",
-    "database_open": "database.open_failed",
-    "database_schema": "database.schema_failed",
-}
 
 
 def _serve(app_name: str) -> int:
@@ -55,45 +40,9 @@ def _serve(app_name: str) -> int:
     return 0
 
 
-def _run(app_logger: logging.Logger) -> int:
-    settings = load_startup_settings()
-    app_logger.setLevel(settings.logging.level)
-
-    # 同步 serve 在主线程读写。数据库的进入和退出使用同一个事件循环。
-    with asyncio.Runner() as runner, ExitStack() as stack:
-        scope = open_application_database(settings.database)
-
-        runner.run(scope.__aenter__())
-
-        # 将正常退出或原始异常传回异步上下文，
-        # 先释放数据库，再关闭事件循环。
-        stack.push(lambda *exc: runner.run(scope.__aexit__(*exc)))
-
-        return _serve(settings.app.name)
-
-
 def main() -> int:
-    """初始化日志，统一处理启动失败和未预期的进程错误。"""
-    app_logger = configure_logging(sys.stderr)
-
-    try:
-        return _run(app_logger)
-    except StartupError as exc:
-        cause = exc.__cause__ if exc.__cause__ is not None else exc
-
-        _logger.error(
-            _STARTUP_EVENTS[exc.stage],
-            extra={"error_type": type(cause).__name__},
-        )
-        return 1
-    except KeyboardInterrupt:
-        return 130
-    except Exception as exc:
-        _logger.error(
-            "stdio.unexpected_error",
-            extra={"error_type": type(exc).__name__},
-        )
-        return 1
+    """以当前用户的进程环境启动本地 stdio 服务。"""
+    return run_process("stdio", lambda app: _serve(app.name), environment=os.environ)
 
 
 if __name__ == "__main__":
