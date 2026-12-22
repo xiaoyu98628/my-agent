@@ -108,11 +108,11 @@ AI 编码代理应遵守以下要求：
 
 ### 参考项目
 
-- Callum：`/Users/xiaoyu/www/go/src/works/callum`
+- Callum：`/Users/xiaoyu/www/go/works/callum`
   主要参考 Agent 业务架构、模型接入、会话管理、执行调度、工具调用、
   权限审批、上下文管理和资源生命周期。
 
-- fast-api-scaff：`/Users/xiaoyu/www/python/test/fast-api-scaff`
+- fast-api-scaff：`/Users/xiaoyu/www/python/works/fast-api-scaff`
   主要参考 Python 工程规范、配置管理、应用装配、数据库封装、
   异步资源管理、测试体系和代码质量检查。
 
