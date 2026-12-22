@@ -47,12 +47,7 @@ def _encode_identity(credential_id: UUID, kind: str) -> bytes:
 def _associated_data(identity: bytes, key_id: str) -> bytes:
     # 持久化协议固定为前缀、16 字节 UUID、UTF-8 类型、
     # 空字符和 ASCII 密钥标识。
-    return (
-        _AAD_PREFIX
-        + identity
-        + b"\x00"
-        + key_id.encode("ascii")
-    )
+    return _AAD_PREFIX + identity + b"\x00" + key_id.encode("ascii")
 
 
 def _encode_secret(secret: SecretStr) -> bytes:
@@ -62,43 +57,31 @@ def _encode_secret(secret: SecretStr) -> bytes:
     text = secret.get_secret_value()
 
     if not isinstance(text, str) or not text:
-        raise CredentialValidationError(
-            CredentialCode.SECRET_EMPTY
-        )
+        raise CredentialValidationError(CredentialCode.SECRET_EMPTY)
 
     # 限制编码前的内存分配，实际存储上限按 UTF-8 字节数计算。
     if len(text) > _MAX_SECRET_BYTES:
-        raise CredentialValidationError(
-            CredentialCode.SECRET_TOO_LONG
-        )
+        raise CredentialValidationError(CredentialCode.SECRET_TOO_LONG)
 
     try:
         data = text.encode("utf-8")
     except UnicodeEncodeError:
-        raise CredentialValidationError(
-            CredentialCode.SECRET_ENCODING
-        ) from None
+        raise CredentialValidationError(CredentialCode.SECRET_ENCODING) from None
 
     if len(data) > _MAX_SECRET_BYTES:
-        raise CredentialValidationError(
-            CredentialCode.SECRET_TOO_LONG
-        )
+        raise CredentialValidationError(CredentialCode.SECRET_TOO_LONG)
 
     return data
 
 
 def _split_sealed(value: EncryptedSecret) -> tuple[bytes, bytes]:
     if value.format_version != _FORMAT_VERSION:
-        raise CredentialUnsupportedFormatError(
-            CredentialCode.UNSUPPORTED_FORMAT
-        )
+        raise CredentialUnsupportedFormatError(CredentialCode.UNSUPPORTED_FORMAT)
 
     sealed = value.sealed_secret
 
     if not _MIN_SEALED_BYTES <= len(sealed) <= _MAX_SEALED_BYTES:
-        raise CredentialDecryptionError(
-            CredentialCode.SEALED_LENGTH
-        )
+        raise CredentialDecryptionError(CredentialCode.SEALED_LENGTH)
 
     # AESGCM 接收和返回的密文都包含末尾的认证标签。
     return sealed[:_NONCE_BYTES], sealed[_NONCE_BYTES:]
@@ -136,9 +119,7 @@ class CredentialCipher:
             )
 
         except OSError, OverflowError, UnsupportedAlgorithm, InternalError:
-            raise CredentialEncryptionError(
-                CredentialCode.ENCRYPTION_FAILED
-            ) from None
+            raise CredentialEncryptionError(CredentialCode.ENCRYPTION_FAILED) from None
 
         return EncryptedSecret(
             key_id=key_id,
@@ -161,9 +142,7 @@ class CredentialCipher:
                 credential.kind,
             )
         except TypeError, CredentialValidationError:
-            raise CredentialDecryptionError(
-                CredentialCode.IDENTITY_INVALID
-            ) from None
+            raise CredentialDecryptionError(CredentialCode.IDENTITY_INVALID) from None
 
         # 保留密钥缺失、密钥无效和密钥库不可用各自的异常语义。
         key = await self._key_store.for_decryption(value.key_id)
@@ -186,6 +165,4 @@ class CredentialCipher:
             UnsupportedAlgorithm,
             InternalError,
         ):
-            raise CredentialDecryptionError(
-                CredentialCode.DECRYPTION_FAILED
-            ) from None
+            raise CredentialDecryptionError(CredentialCode.DECRYPTION_FAILED) from None

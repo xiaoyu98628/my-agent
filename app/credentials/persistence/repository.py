@@ -96,9 +96,7 @@ class CredentialRepository:
             Credential.updated_at,
         ).where(Credential.id == credential_id)
 
-        row = (
-            await self._session.execute(stmt)
-        ).one_or_none()
+        row = (await self._session.execute(stmt)).one_or_none()
 
         return CredentialInfo(*row) if row is not None else None
 
@@ -126,9 +124,7 @@ class CredentialRepository:
             Credential.updated_at,
         ).where(Credential.id == credential_id)
 
-        row = (
-            await self._session.execute(stmt)
-        ).one_or_none()
+        row = (await self._session.execute(stmt)).one_or_none()
 
         if row is None:
             return None
@@ -182,18 +178,11 @@ class CredentialRepository:
     ) -> bool:
         """仅当快照仍匹配时替换凭据来源，记录已删除或发生变化时返回 False。"""
         try:
-            if (
-                updated_at.utcoffset() is None
-                or updated_at.astimezone(UTC) <= current.updated_at
-            ):
-                raise CredentialValidationError(
-                    CredentialCode.UPDATE_TIME_INVALID
-                )
+            if updated_at.utcoffset() is None or updated_at.astimezone(UTC) <= current.updated_at:
+                raise CredentialValidationError(CredentialCode.UPDATE_TIME_INVALID)
 
         except OverflowError as exc:
-            raise CredentialValidationError(
-                CredentialCode.UPDATE_TIME_INVALID
-            ) from exc
+            raise CredentialValidationError(CredentialCode.UPDATE_TIME_INVALID) from exc
 
         # 使用读取时的更新时间作为并发更新条件，
         # 防止旧快照覆盖新凭据。
@@ -231,28 +220,19 @@ class CredentialRepository:
     ) -> ColumnElement[bool]:
         exact = Credential.updated_at == expected
 
-        if (
-            expected.microsecond != 0
-            or self._session.get_bind(
-                mapper=Credential
-            ).dialect.name != "sqlite"
-        ):
+        if expected.microsecond != 0 or self._session.get_bind(mapper=Credential).dialect.name != "sqlite":
             return exact
 
         # SQLite 的 CURRENT_TIMESTAMP 只保存到秒，
         # ORM 对同一整秒会写入 .000000。
         # 仅兼容这两种等价表示，保留其他时间点的微秒级并发检查。
-        seconds = (
-            expected
-            .astimezone(UTC)
-            .replace(tzinfo=None)
-            .isoformat(" ", timespec="seconds")
-        )
+        seconds = expected.astimezone(UTC).replace(tzinfo=None).isoformat(" ", timespec="seconds")
 
         return or_(
             exact,
             type_coerce(
                 Credential.updated_at,
                 String(),
-            ) == seconds,
+            )
+            == seconds,
         )

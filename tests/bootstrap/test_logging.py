@@ -10,6 +10,7 @@ import pytest
 
 from app.bootstrap.diagnostics import startup_diagnostic
 from app.bootstrap.logging import configure_logging
+from app.stdio.codes import RpcCode, StdioCode
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseConnectionError
 
@@ -97,3 +98,21 @@ def test_private_details_never_become_diagnostic_fields(app_logger: logging.Logg
     app_logger.error("database.open_failed", extra={"diagnostic": startup_diagnostic(exc)})
     assert "private" not in stream.getvalue()
     assert json.loads(stream.getvalue())["message"] == exc.message
+
+
+def test_runtime_diagnostic_only_accepts_internal_codes(app_logger: logging.Logger) -> None:
+    stream = StringIO()
+    configure_logging(stream)
+    error = DatabaseConnectionError(DatabaseCode.CONNECTION_FAILED, detail="private-marker")
+    for diagnostic in (StdioCode.ENCODE_FAILED, RpcCode.INTERNAL_ERROR, error):
+        app_logger.error("example.failed", extra={"diagnostic": diagnostic, "field": "private-field"})
+
+    output = stream.getvalue()
+    assert "private" not in output
+    runtime, protocol, exception = map(json.loads, output.splitlines())
+    assert runtime["error_code"] == "stdio.encode_failed"
+    assert runtime["error_kind"] == "internal"
+    assert runtime["message"] == StdioCode.ENCODE_FAILED.message
+    assert not {"field", "line", "column", "error_count"}.intersection(runtime)
+    for ignored in (protocol, exception):
+        assert not {"error_code", "error_kind", "message"}.intersection(ignored)

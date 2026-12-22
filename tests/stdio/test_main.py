@@ -335,6 +335,7 @@ server._dispatch = fail_selected
     records = [json.loads(line) for line in result.stderr.splitlines()]
     assert [item["error_type"] for item in records] == ["OSError", "RuntimeError"]
     assert all(item["event"] == "stdio.request_failed" for item in records)
+    assert all(item["error_code"] == "stdio.request_failed" and item["error_kind"] == "internal" for item in records)
 
 
 def test_oversized_line_logs_failure(tmp_path: Path) -> None:
@@ -344,7 +345,10 @@ def test_oversized_line_logs_failure(tmp_path: Path) -> None:
 
     assert result.returncode == 1
     assert result.stdout == b""
-    assert json.loads(result.stderr)["event"] == "stdio.line_too_large"
+    record = json.loads(result.stderr)
+    assert record["event"] == record["error_code"] == "stdio.line_too_large"
+    assert record["error_kind"] == "resource_exhausted"
+    assert record["error_type"] == "MessageTooLargeError"
 
 
 def test_config_error_keeps_input_private(tmp_path: Path) -> None:
@@ -388,4 +392,93 @@ def test_broken_pipe(tmp_path: Path) -> None:
 
     assert result.returncode == 1
     assert b"Exception ignored" not in result.stderr
-    assert json.loads(result.stderr)["event"] == "stdio.output_closed"
+    record = json.loads(result.stderr)
+    assert record["event"] == record["error_code"] == "stdio.output_closed"
+    assert record["error_kind"] == "unavailable"
+    assert record["error_type"] == "BrokenPipeError"
+
+
+def test_business_diagnostics_are_only_logged_locally(tmp_path: Path) -> None:
+    setup = """
+from app.stdio import server
+from app.credentials.codes import CredentialCode
+from app.credentials.errors import CredentialConflictError
+
+original = server._dispatch
+def dispatch(method, params, app_name):
+    if method == "private-method":
+        raise CredentialConflictError(
+            CredentialCode.CONFLICT, detail="private-detail", params={"name": "private-param"}
+        ) from RuntimeError("private-cause")
+    return original(method, params, app_name)
+server._dispatch = dispatch
+"""
+    request = b'{"jsonrpc":"2.0","id":null,"method":"private-method","params":{"x":"private-request"}}\n'
+    notice = b'{"jsonrpc":"2.0","method":"private-method"}\n'
+    result = subprocess.run(
+        _command(tmp_path, setup=setup), cwd=_ROOT, input=request + notice + _INFO, capture_output=True, timeout=10
+    )
+    assert result.returncode == 0
+    assert b"private-" not in result.stdout + result.stderr
+    failed, success = map(json.loads, result.stdout.splitlines())
+    assert failed == {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": "Internal error"}}
+    assert success["id"] == 1 and "result" in success
+    records = [json.loads(line) for line in result.stderr.splitlines()]
+    assert len(records) == 2
+    for record in records:
+        assert record["event"] == "stdio.request_failed"
+        assert record["error_type"] == "CredentialConflictError"
+        assert record["error_code"] == "credential.conflict"
+        assert record["error_kind"] == "conflict"
+        assert record["message"] == "凭据已被修改或删除"
+
+
+@pytest.mark.parametrize(
+    ("operation", "redirect_fails"),
+    [("read", False), ("write", False), ("write", True)],
+    ids=["read", "write", "write-and-redirect"],
+)
+def test_io_error_diagnostic(tmp_path: Path, operation: str, redirect_fails: bool) -> None:
+    setup = f"""
+from app.stdio import server
+from io import BytesIO
+
+class Broken(BytesIO):
+    def readline(self, size=-1):
+        raise OSError("private-marker")
+
+    def write(self, data):
+        raise OSError("private-marker")
+
+def fail_redirect(*args):
+    raise PermissionError("private-redirect-marker")
+
+serve = server.serve
+def fail(reader, writer, *, app_name):
+    if "{operation}" == "read":
+        reader = Broken()
+    else:
+        writer = Broken()
+    if {redirect_fails}:
+        import os
+        os.dup2 = fail_redirect
+    serve(reader, writer, app_name=app_name)
+
+server.serve = fail
+"""
+    result = subprocess.run(_command(tmp_path, setup=setup), cwd=_ROOT, input=_INFO, capture_output=True, timeout=10)
+    assert result.returncode == 1 and result.stdout == b""
+    assert b"private-" not in result.stderr
+    records = [json.loads(line) for line in result.stderr.splitlines()]
+    if redirect_fails:
+        warning, record = records
+        assert warning["event"] == "stdio.redirect_failed"
+        assert warning["level"] == "WARNING"
+        assert warning["error_type"] == "PermissionError"
+    else:
+        [record] = records
+    assert record["level"] == "ERROR"
+    assert record["event"] == "stdio.io_failed"
+    assert record["error_type"] == "OSError"
+    assert record["error_code"] == f"stdio.{operation}_failed"
+    assert record["error_kind"] == "unavailable"

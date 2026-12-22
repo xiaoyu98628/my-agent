@@ -26,11 +26,14 @@ def is_credential_reference_error(
         return False
 
     if isinstance(driver, ForeignKeyViolationError):
-        return getattr(
-            driver,
-            "constraint_name",
-            None,
-        ) == _PROVIDER_FK
+        return (
+            getattr(
+                driver,
+                "constraint_name",
+                None,
+            )
+            == _PROVIDER_FK
+        )
 
     if isinstance(driver, sqlite3.IntegrityError):
         code = getattr(
@@ -42,8 +45,7 @@ def is_credential_reference_error(
         # SQLite 的 RESTRICT 可能通过内部触发器报错，
         # 不能仅凭触发器错误码判断。
         return code == sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY or (
-            code == sqlite3.SQLITE_CONSTRAINT_TRIGGER
-            and driver.args == ("FOREIGN KEY constraint failed",)
+            code == sqlite3.SQLITE_CONSTRAINT_TRIGGER and driver.args == ("FOREIGN KEY constraint failed",)
         )
 
     return False

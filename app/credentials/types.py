@@ -10,12 +10,7 @@ from app.credentials.errors import CredentialValidationError
 
 
 def _encode_name(value: str, code: CredentialCode) -> bytes:
-    if (
-        not isinstance(value, str)
-        or not value
-        or value != value.strip()
-        or "\x00" in value
-    ):
+    if not isinstance(value, str) or not value or value != value.strip() or "\x00" in value:
         raise CredentialValidationError(code)
 
     try:
@@ -45,9 +40,7 @@ class EnvReference:
         )
 
         if "=" in self.env_name:
-            raise CredentialValidationError(
-                CredentialCode.ENV_NAME_INVALID
-            )
+            raise CredentialValidationError(CredentialCode.ENV_NAME_INVALID)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,18 +57,11 @@ class EncryptedSecret:
             CredentialCode.KEY_NAME_INVALID,
         )
 
-        if (
-            type(self.format_version) is not int
-            or not 1 <= self.format_version <= 2_147_483_647
-        ):
-            raise CredentialValidationError(
-                CredentialCode.VERSION_INVALID
-            )
+        if type(self.format_version) is not int or not 1 <= self.format_version <= 2_147_483_647:
+            raise CredentialValidationError(CredentialCode.VERSION_INVALID)
 
         if not isinstance(self.sealed_secret, bytes) or not self.sealed_secret:
-            raise CredentialValidationError(
-                CredentialCode.SEALED_INVALID
-            )
+            raise CredentialValidationError(CredentialCode.SEALED_INVALID)
 
 
 type CredentialValue = EnvReference | EncryptedSecret

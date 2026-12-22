@@ -13,13 +13,15 @@ from app.errors.base import AppError
 from app.errors.kinds import ErrorKind
 from app.runtime.codes import RuntimeCode
 from app.runtime.errors import DataDirError, HomeDirectoryError
+from app.stdio.codes import RpcCode, StdioCode
+from app.stdio.errors import StdioError
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseConnectionError, DatabaseError
 
 
 def test_application_codes_are_unique_and_complete() -> None:
     seen: set[str] = set()
-    for enum in (RuntimeCode, ConfigCode, DatabaseCode, CredentialCode):
+    for enum in (RuntimeCode, ConfigCode, DatabaseCode, CredentialCode, StdioCode):
         # 枚举迭代会跳过别名，同一个错误码不能通过别名重复定义。
         for member in enum.__members__.values():
             assert re.fullmatch(r"[a-z][a-z0-9_]*[.][a-z][a-z0-9_]*", member.code)
@@ -35,6 +37,7 @@ def test_application_codes_are_unique_and_complete() -> None:
         (ConfigError, ValueError, DatabaseCode.SETUP_FAILED),
         (CredentialError, RuntimeError, DatabaseCode.OPERATION_FAILED),
         (DatabaseError, RuntimeError, RuntimeCode.HOME),
+        (StdioError, Exception, RpcCode.INTERNAL_ERROR),
         (DataDirError, ValueError, ConfigCode.DATA_DIR),
         (HomeDirectoryError, RuntimeError, ConfigCode.MISSING),
     ],

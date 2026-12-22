@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import TextIO
 
 from app.bootstrap.diagnostics import StartupDiagnostic
+from app.errors.codes import ErrorCode
 
 _HANDLER_NAME = "my-agent.stream"
 
@@ -30,12 +31,20 @@ class _JsonFormatter(logging.Formatter):
 
         diagnostic = getattr(record, "diagnostic", None)
 
-        if isinstance(diagnostic, StartupDiagnostic):
-            payload["error_code"] = diagnostic.error.code
-            payload["error_kind"] = diagnostic.error.kind.value
-            payload["message"] = diagnostic.error.message
+        error = diagnostic.error if isinstance(diagnostic, StartupDiagnostic) else diagnostic
 
-            for key in ("field", "error_count", "line", "column"):
+        if isinstance(error, ErrorCode):
+            payload["error_code"] = error.code
+            payload["error_kind"] = error.kind.value
+            payload["message"] = error.message
+
+        if isinstance(diagnostic, StartupDiagnostic):
+            for key in (
+                "field",
+                "error_count",
+                "line",
+                "column",
+            ):
                 value = getattr(diagnostic, key)
 
                 if value is not None:
@@ -51,6 +60,7 @@ class _JsonFormatter(logging.Formatter):
 def configure_logging(stream: TextIO) -> logging.Logger:
     """在进程启动时配置 app 命名空间，保留其他组件的处理器。"""
     logger = logging.getLogger("app")
+
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
@@ -60,6 +70,7 @@ def configure_logging(stream: TextIO) -> logging.Logger:
             old.close()
 
     handler = logging.StreamHandler(stream)
+
     handler.set_name(_HANDLER_NAME)
     handler.setFormatter(_JsonFormatter())
 

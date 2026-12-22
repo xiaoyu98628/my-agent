@@ -117,14 +117,10 @@ class CredentialService:
     ) -> CredentialInfo:
         """查询不含密文的凭据快照。"""
         async with self._database.transaction() as session:
-            info = await CredentialRepository(
-                session
-            ).get_info(credential_id)
+            info = await CredentialRepository(session).get_info(credential_id)
 
         if info is None:
-            raise CredentialNotFoundError(
-                CredentialCode.NOT_FOUND
-            )
+            raise CredentialNotFoundError(CredentialCode.NOT_FOUND)
 
         return info
 
@@ -159,9 +155,7 @@ class CredentialService:
             )
 
             if not changed:
-                raise CredentialConflictError(
-                    CredentialCode.CONFLICT
-                )
+                raise CredentialConflictError(CredentialCode.CONFLICT)
 
             return await _read_after_write(
                 repo,
@@ -182,18 +176,12 @@ class CredentialService:
 
         try:
             async with self._database.transaction() as session:
-                if not await CredentialRepository(
-                    session
-                ).delete(current):
-                    raise CredentialConflictError(
-                        CredentialCode.CONFLICT
-                    )
+                if not await CredentialRepository(session).delete(current):
+                    raise CredentialConflictError(CredentialCode.CONFLICT)
 
         except DatabaseConstraintError as exc:
             if is_credential_reference_error(exc):
-                raise CredentialInUseError(
-                    CredentialCode.IN_USE
-                ) from exc
+                raise CredentialInUseError(CredentialCode.IN_USE) from exc
 
             raise
 
@@ -205,21 +193,15 @@ class CredentialService:
     ) -> SecretStr:
         """供受信任的业务组件解析凭据，复查时版本已变化则拒绝返回。"""
         async with self._database.transaction() as session:
-            snapshot = await CredentialRepository(
-                session
-            ).get_for_use_with_version(credential_id)
+            snapshot = await CredentialRepository(session).get_for_use_with_version(credential_id)
 
         if snapshot is None:
-            raise CredentialNotFoundError(
-                CredentialCode.NOT_FOUND
-            )
+            raise CredentialNotFoundError(CredentialCode.NOT_FOUND)
 
         record, updated_at = snapshot
 
         if record.kind != expected_kind:
-            raise CredentialKindMismatchError(
-                CredentialCode.KIND_MISMATCH
-            )
+            raise CredentialKindMismatchError(CredentialCode.KIND_MISMATCH)
 
         # 读取环境变量或等待系统密钥库授权时，
         # 不占用数据库连接。
@@ -243,14 +225,10 @@ class CredentialService:
         text = self._environment.get(reference.env_name)
 
         if text is None:
-            raise CredentialEnvUnavailableError(
-                CredentialCode.ENV_MISSING
-            )
+            raise CredentialEnvUnavailableError(CredentialCode.ENV_MISSING)
 
         if not text:
-            raise CredentialEnvUnavailableError(
-                CredentialCode.ENV_EMPTY
-            )
+            raise CredentialEnvUnavailableError(CredentialCode.ENV_EMPTY)
 
         return SecretStr(text)
 
@@ -278,25 +256,17 @@ class CredentialService:
         expected: datetime,
     ) -> CredentialInfo:
         if expected.utcoffset() is None:
-            raise CredentialValidationError(
-                CredentialCode.SNAPSHOT_NAIVE
-            )
+            raise CredentialValidationError(CredentialCode.SNAPSHOT_NAIVE)
 
         try:
             expected_utc = expected.astimezone(UTC)
         except OverflowError as exc:
-            raise CredentialValidationError(
-                CredentialCode.SNAPSHOT_RANGE
-            ) from exc
+            raise CredentialValidationError(CredentialCode.SNAPSHOT_RANGE) from exc
 
         async with self._database.transaction() as session:
-            current = await CredentialRepository(
-                session
-            ).get_info(credential_id)
+            current = await CredentialRepository(session).get_info(credential_id)
 
         if current is None or current.updated_at != expected_utc:
-            raise CredentialConflictError(
-                CredentialCode.CONFLICT
-            )
+            raise CredentialConflictError(CredentialCode.CONFLICT)
 
         return current

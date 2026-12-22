@@ -62,9 +62,7 @@ def _system_keyring() -> _Keyring:
 
         return LinuxKeyring()
 
-    raise CredentialKeyringError(
-        CredentialCode.KEYRING_UNSUPPORTED
-    )
+    raise CredentialKeyringError(CredentialCode.KEYRING_UNSUPPORTED)
 
 
 def _call[T](operation: Callable[[], T]) -> T:
@@ -76,14 +74,10 @@ def _call[T](operation: Callable[[], T]) -> T:
         raise
 
     except KeyringLocked:
-        raise CredentialKeyringError(
-            CredentialCode.KEYRING_LOCKED
-        ) from None
+        raise CredentialKeyringError(CredentialCode.KEYRING_LOCKED) from None
 
     except Exception:
-        raise CredentialKeyringError(
-            CredentialCode.KEYRING_FAILED
-        ) from None
+        raise CredentialKeyringError(CredentialCode.KEYRING_FAILED) from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,13 +87,8 @@ class MasterKey:
     material: bytes = field(repr=False)
 
     def __post_init__(self) -> None:
-        if (
-            not isinstance(self.material, bytes)
-            or len(self.material) != _KEY_BYTES
-        ):
-            raise CredentialKeyInvalidError(
-                CredentialCode.KEY_INVALID
-            )
+        if not isinstance(self.material, bytes) or len(self.material) != _KEY_BYTES:
+            raise CredentialKeyInvalidError(CredentialCode.KEY_INVALID)
 
     @property
     def key_id(self) -> str:
@@ -109,18 +98,14 @@ class MasterKey:
 
 def _service(key_id: str) -> str:
     if not isinstance(key_id, str) or not _HEX.fullmatch(key_id):
-        raise CredentialKeyInvalidError(
-            CredentialCode.KEY_ID_INVALID
-        )
+        raise CredentialKeyInvalidError(CredentialCode.KEY_ID_INVALID)
 
     return f"my-agent.credentials.v1.{key_id}"
 
 
 def _read_id(path: Path) -> str | None:
     if path.is_symlink():
-        raise CredentialKeyInvalidError(
-            CredentialCode.INDEX_SYMLINK
-        )
+        raise CredentialKeyInvalidError(CredentialCode.INDEX_SYMLINK)
 
     try:
         with path.open("rb") as stream:
@@ -130,16 +115,12 @@ def _read_id(path: Path) -> str | None:
         return None
 
     if not raw.isascii():
-        raise CredentialKeyInvalidError(
-            CredentialCode.INDEX_INVALID
-        )
+        raise CredentialKeyInvalidError(CredentialCode.INDEX_INVALID)
 
     key_id = raw.decode("ascii")
 
     if not _HEX.fullmatch(key_id):
-        raise CredentialKeyInvalidError(
-            CredentialCode.INDEX_INVALID
-        )
+        raise CredentialKeyInvalidError(CredentialCode.INDEX_INVALID)
 
     return key_id
 
@@ -168,9 +149,7 @@ class SystemKeyStore:
         backend_factory: Callable[[], _Keyring] = _system_keyring,
     ) -> None:
         if not data_dir.is_absolute():
-            raise CredentialValidationError(
-                CredentialCode.DATA_DIR_INVALID
-            )
+            raise CredentialValidationError(CredentialCode.DATA_DIR_INVALID)
 
         self._index = data_dir / "credential-key-id"
 
@@ -194,26 +173,18 @@ class SystemKeyStore:
 
         backend = _call(self._backend_factory)
 
-        value = _call(
-            lambda: backend.get_password(service, _ACCOUNT)
-        )
+        value = _call(lambda: backend.get_password(service, _ACCOUNT))
 
         if value is None:
-            raise CredentialKeyNotFoundError(
-                CredentialCode.KEY_MISSING
-            )
+            raise CredentialKeyNotFoundError(CredentialCode.KEY_MISSING)
 
         if not isinstance(value, str) or not _HEX.fullmatch(value):
-            raise CredentialKeyInvalidError(
-                CredentialCode.KEY_FORMAT
-            )
+            raise CredentialKeyInvalidError(CredentialCode.KEY_FORMAT)
 
         key = MasterKey(bytes.fromhex(value))
 
         if not compare_digest(key.key_id, key_id):
-            raise CredentialKeyInvalidError(
-                CredentialCode.KEY_MISMATCH
-            )
+            raise CredentialKeyInvalidError(CredentialCode.KEY_MISMATCH)
 
         return key
 
@@ -229,19 +200,13 @@ class SystemKeyStore:
                 return self._current_locked()
 
         except Timeout as exc:
-            raise CredentialKeyringError(
-                CredentialCode.INDEX_TIMEOUT
-            ) from exc
+            raise CredentialKeyringError(CredentialCode.INDEX_TIMEOUT) from exc
 
         except PermissionError as exc:
-            raise CredentialKeyringError(
-                CredentialCode.INDEX_PERMISSION
-            ) from exc
+            raise CredentialKeyringError(CredentialCode.INDEX_PERMISSION) from exc
 
         except OSError as exc:
-            raise CredentialKeyringError(
-                CredentialCode.INDEX_IO
-            ) from exc
+            raise CredentialKeyringError(CredentialCode.INDEX_IO) from exc
 
     def _current_locked(self) -> MasterKey:
         current = _read_id(self._index)
@@ -249,9 +214,7 @@ class SystemKeyStore:
 
         if current is not None:
             if pending is not None and pending != current:
-                raise CredentialKeyInvalidError(
-                    CredentialCode.INDEX_CONFLICT
-                )
+                raise CredentialKeyInvalidError(CredentialCode.INDEX_CONFLICT)
 
             # 正式索引可能已经用于加密，主密钥缺失时必须报错。
             key = self._existing(current)
@@ -283,18 +246,12 @@ class SystemKeyStore:
         try:
             key = MasterKey(token_bytes(_KEY_BYTES))
         except OSError:
-            raise CredentialKeyringError(
-                CredentialCode.KEY_GENERATION
-            ) from None
+            raise CredentialKeyringError(CredentialCode.KEY_GENERATION) from None
 
         service = _service(key.key_id)
 
-        if _call(
-            lambda: backend.get_password(service, _ACCOUNT)
-        ) is not None:
-            raise CredentialKeyInvalidError(
-                CredentialCode.KEY_OCCUPIED
-            )
+        if _call(lambda: backend.get_password(service, _ACCOUNT)) is not None:
+            raise CredentialKeyInvalidError(CredentialCode.KEY_OCCUPIED)
 
         # 写入可能实际成功后才报错，必须先留下可用于重试的标识。
         _publish_id(self._pending, key.key_id)
@@ -307,17 +264,9 @@ class SystemKeyStore:
             )
         )
 
-        stored = _call(
-            lambda: backend.get_password(service, _ACCOUNT)
-        )
+        stored = _call(lambda: backend.get_password(service, _ACCOUNT))
 
-        if (
-            not isinstance(stored, str)
-            or not stored.isascii()
-            or not compare_digest(stored, key.material.hex())
-        ):
-            raise CredentialKeyInvalidError(
-                CredentialCode.KEY_VERIFY
-            )
+        if not isinstance(stored, str) or not stored.isascii() or not compare_digest(stored, key.material.hex()):
+            raise CredentialKeyInvalidError(CredentialCode.KEY_VERIFY)
 
         return key
