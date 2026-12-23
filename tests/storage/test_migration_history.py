@@ -46,7 +46,8 @@ def test_sqlite_project_head_matches_orm_after_replay(project_config: Config) ->
 
 def _verify_schema(connection: Connection) -> None:
     inspector = inspect(connection)
-    for table in load_model_metadata().sorted_tables:
+    metadata = load_model_metadata()
+    for table in metadata.sorted_tables:
         columns = inspector.get_columns(table.name)
         assert [c["name"] for c in columns] == list(table.columns.keys())
         assert {c["name"] for c in columns if c["nullable"]} == {c.name for c in table.columns if c.nullable}
@@ -67,6 +68,9 @@ def _verify_schema(connection: Connection) -> None:
         ("models", "provider_id", "model_providers"),
     ):
         (key,) = inspector.get_foreign_keys(child)
+        # 凭据删除依赖驱动报告的约束名称与 ORM 中的声明一致。
+        (declared,) = metadata.tables[child].foreign_key_constraints
+        assert key["name"] == declared.name
         assert key["constrained_columns"] == [column]
         assert key["referred_table"] == parent
         assert key["referred_columns"] == ["id"]

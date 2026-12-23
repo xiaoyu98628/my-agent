@@ -15,6 +15,7 @@ from app.runtime.paths import default_config_file
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseError
 from app.storage.migration import ensure_database_schema
+from app.storage.model_registry import load_model_metadata
 
 type StartupStage = Literal["data_dir", "config", "database_open", "database_schema"]
 
@@ -50,6 +51,9 @@ async def open_application_database(
     settings: DatabaseSettings,
 ) -> AsyncGenerator[Database]:
     """在交出数据库前完成连接检查和自动迁移，退出时释放连接池。"""
+    # 数据库已是最新版本时会跳过迁移，仍需加载全部模型以识别外键引用。
+    load_model_metadata()
+
     async with AsyncExitStack() as stack:
         try:
             database = await stack.enter_async_context(open_database(settings))

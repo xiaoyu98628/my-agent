@@ -6,7 +6,6 @@ from uuid import UUID
 from sqlalchemy import JSON, Boolean, CheckConstraint, ForeignKey, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.credentials.persistence.models import Credential
 from app.storage.orm.base import Base
 from app.storage.orm.mixins import TimestampMixin, UUIDPrimaryKeyMixin
 
@@ -42,7 +41,12 @@ class Provider(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         comment="认证方式，none 表示匿名访问，api_key 表示使用 API 密钥",
     )
     credential_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey(Credential.id, ondelete="RESTRICT"),
+        # 显式沿用迁移中的约束名，避免自动命名时提前解析尚未注册的凭据表。
+        ForeignKey(
+            "credentials.id",
+            name="fk_model_providers_credential_id_credentials_id",
+            ondelete="RESTRICT",
+        ),
         comment="认证凭据 ID，匿名连接须为空，需认证的连接启用时必填",
     )
     enabled: Mapped[bool] = mapped_column(

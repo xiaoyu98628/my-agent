@@ -9,6 +9,7 @@ from sqlalchemy import text
 
 from app.bootstrap import build
 from app.config.database import DatabaseSettings, SQLiteSettings
+from app.storage import model_registry
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.errors import (
@@ -42,6 +43,16 @@ async def test_ready_database_is_usable_and_runtime_errors_propagate(startup_set
         async with build.open_application_database(startup_settings) as reopened:
             await check_schema_version(reopened)
         await _assert_closed(reopened)
+
+
+async def test_up_to_date_database_still_requires_registered_models(startup_settings: DatabaseSettings) -> None:
+    async with build.open_application_database(startup_settings) as database:
+        await check_schema_version(database)
+
+    # 第二次启动无需执行迁移，应用仍应在交出数据库前校验模型清单。
+    with patch.object(model_registry, "_ORM_MODELS", ()), pytest.raises(RuntimeError, match="模型清单不能为空"):
+        async with build.open_application_database(startup_settings):
+            pytest.fail("模型清单为空时不应交出数据库")
 
 
 async def test_open_failure_skips_migration(startup_settings: DatabaseSettings, tmp_path: Path) -> None:

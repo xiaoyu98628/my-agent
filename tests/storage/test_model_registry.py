@@ -20,22 +20,32 @@ from app.storage.orm.base import Base
 _TABLES = ("credentials", "model_providers", "models")
 
 
-def test_registry_loads_all_tables_in_a_fresh_interpreter(tmp_path: Path) -> None:
+@pytest.mark.parametrize("first", ["registry", "provider", "credentials"])
+def test_registry_loads_all_tables_in_a_fresh_interpreter(tmp_path: Path, first: str) -> None:
     # pytest 收集测试时已经导入业务模型，需要新进程来检验注册入口的独立性。
     script = """
 import sys
 sys.path.insert(0, sys.argv[1])
 from app.storage.orm.base import Base
 assert not Base.metadata.tables
+if sys.argv[2] == "provider":
+    from app.model_provider.persistence.models import Provider
+    assert "app.credentials.persistence.models" not in sys.modules
+elif sys.argv[2] == "credentials":
+    from app.credentials.service import CredentialService
+    assert "app.model_provider.persistence.models" not in sys.modules
 from app.storage.model_registry import load_model_metadata
 metadata = load_model_metadata()
 assert metadata is Base.metadata
 assert load_model_metadata() is metadata
-assert [table.key for table in metadata.sorted_tables] == sys.argv[2:]
+assert [table.key for table in metadata.sorted_tables] == sys.argv[3:]
+(fk,) = metadata.tables["model_providers"].c.credential_id.foreign_keys
+assert fk.column is metadata.tables["credentials"].c.id
+assert fk.ondelete == "RESTRICT"
 """
     root = Path(__file__).resolve().parents[2]
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", script, str(root), *_TABLES],
+        [sys.executable, "-I", "-B", "-c", script, str(root), first, *_TABLES],
         cwd=tmp_path,
         capture_output=True,
         text=True,
