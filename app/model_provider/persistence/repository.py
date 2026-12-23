@@ -14,7 +14,8 @@ from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
 
 
-def _info(row: Provider) -> ProviderInfo:
+def provider_info(row: Provider) -> ProviderInfo:
+    """将供应商记录还原为经过校验的配置快照。"""
     try:
         config = ProviderInput(
             name=row.name,
@@ -44,13 +45,13 @@ class ProviderRepository:
             .returning(Provider)
         )
 
-        return _info((await self._session.scalars(stmt)).one())
+        return provider_info((await self._session.scalars(stmt)).one())
 
     async def get(self, provider_id: UUID) -> ProviderInfo | None:
         """按主键查询供应商，不加载凭据。"""
         row = await self._session.get(Provider, provider_id)
 
-        return _info(row) if row is not None else None
+        return provider_info(row) if row is not None else None
 
     async def list_after(self, after_id: UUID | None, limit: int) -> ProviderPage:
         """按 ID 读取一页，只校验实际返回的配置。"""
@@ -60,7 +61,7 @@ class ProviderRepository:
             stmt = stmt.where(Provider.id > after_id)
 
         rows = (await self._session.scalars(stmt)).all()
-        items = tuple(_info(row) for row in rows[:limit])
+        items = tuple(provider_info(row) for row in rows[:limit])
 
         return ProviderPage(items, items[-1].id if len(rows) > limit else None)
 
@@ -77,7 +78,7 @@ class ProviderRepository:
 
         row = await self._session.scalar(stmt)
 
-        return _info(row) if row is not None else None
+        return provider_info(row) if row is not None else None
 
     async def delete(self, provider_id: UUID, expected: datetime) -> bool:
         """仅删除版本仍匹配的记录，由外键阻止删除已被引用的供应商。"""

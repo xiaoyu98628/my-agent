@@ -1,4 +1,4 @@
-"""定义供应商配置错误码和固定诊断信息。"""
+"""定义供应商和模型配置错误码和固定诊断信息。"""
 
 from app.errors.codes import ErrorCode
 from app.errors.kinds import ErrorKind
@@ -14,3 +14,16 @@ class ProviderCode(ErrorCode):
     CONFLICT = "provider.conflict", ErrorKind.CONFLICT, "供应商或关联凭据已发生变化"
     CREDENTIAL_IN_USE = "provider.credential_in_use", ErrorKind.CONFLICT, "凭据已被其他供应商占用"
     IN_USE = "provider.in_use", ErrorKind.CONFLICT, "供应商仍被模型引用"
+
+
+class ModelCode(ErrorCode):
+    """模型配置、供应商关联和并发修改错误。"""
+
+    INVALID = "model.invalid", ErrorKind.INVALID_ARGUMENT, "模型配置或参数无效"
+    PARAMETERS = "model.parameters", ErrorKind.INVALID_ARGUMENT, "调用参数与模型能力或输出上限冲突"
+    NOT_FOUND = "model.not_found", ErrorKind.NOT_FOUND, "模型不存在"
+    PROVIDER_NOT_FOUND = "model.provider_not_found", ErrorKind.NOT_FOUND, "关联的供应商不存在"
+    DUPLICATE = "model.duplicate", ErrorKind.CONFLICT, "同一供应商下的远端模型标识已存在"
+    CONFLICT = "model.conflict", ErrorKind.CONFLICT, "模型或关联供应商已发生变化"
+    DISABLED = "model.disabled", ErrorKind.FAILED_PRECONDITION, "模型已停用"
+    PROVIDER_DISABLED = "model.provider_disabled", ErrorKind.FAILED_PRECONDITION, "关联供应商已停用"
