@@ -67,9 +67,8 @@ def test_dispatch_does_not_swallow_fatal_errors_or_cancellation(failure: type[Ba
 
 def test_credential_error_keeps_diagnostics_private(caplog: pytest.LogCaptureFixture) -> None:
     # 在凭据接口接入前，直接在分发边界模拟业务异常和底层原因。
-    error = CredentialConflictError(
-        CredentialCode.CONFLICT, detail="private-credential-marker", params={"note": "private-param-marker"}
-    )
+    error = CredentialConflictError(CredentialCode.CONFLICT, detail="private-credential-marker")
+    error.add_note("private-note-marker")
     error.__cause__ = ValueError("private-cause-marker")
     with patch.object(server, "_dispatch", side_effect=error):
         output = _exchange(_INFO)
@@ -78,7 +77,7 @@ def test_credential_error_keeps_diagnostics_private(caplog: pytest.LogCaptureFix
     assert response["id"] == 1
     assert response["error"] == {"code": -32603, "message": "Internal error"}
     assert any(getattr(record, "error_type", None) == "CredentialConflictError" for record in caplog.records)
-    for marker in ("private-credential-marker", "private-cause-marker", "private-param-marker"):
+    for marker in ("private-credential-marker", "private-cause-marker", "private-note-marker"):
         assert marker not in str(response)
         assert marker not in caplog.text
 

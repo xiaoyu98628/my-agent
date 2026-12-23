@@ -1,7 +1,6 @@
-"""验证应用错误码的唯一性、异常类型约束和内部参数隔离。"""
+"""验证应用错误码的唯一性、异常类型约束和内部详情隔离。"""
 
 import re
-from types import MappingProxyType
 
 import pytest
 
@@ -50,14 +49,11 @@ def test_module_errors_require_their_own_enum(cls: type[Exception], parent: type
             cls(value)
 
 
-def test_error_params_are_an_immutable_snapshot() -> None:
-    params = {"key": "private-marker"}
-    exc = DatabaseConnectionError(DatabaseCode.CONNECTION_FAILED, params=params, detail="private-detail")
-    params.clear()
-    assert exc.params["key"] == "private-marker"
-    assert isinstance(exc.params, MappingProxyType)
+@pytest.mark.parametrize("detail", ["private-detail", ""])
+def test_detail_stays_out_of_diagnostic_message(detail: str) -> None:
+    exc = DatabaseConnectionError(DatabaseCode.CONNECTION_FAILED, detail=detail)
     assert exc.code == "database.connection_failed"
     assert exc.kind is ErrorKind.UNAVAILABLE
     assert exc.message == DatabaseCode.CONNECTION_FAILED.message
-    assert str(exc) == "private-detail"
+    assert str(exc) == detail
     assert str(DatabaseConnectionError(exc.error)) == exc.message

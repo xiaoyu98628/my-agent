@@ -202,7 +202,7 @@ from app.storage.errors import DatabaseOperationError
 
 def fail(*args, **kwargs):
     raise DatabaseOperationError(
-        DatabaseCode.OPERATION_FAILED, detail="private-detail", params={"note": "private-param"}
+        DatabaseCode.OPERATION_FAILED, detail="private-detail"
     ) from ValueError("private-cause")
 
 server.serve = fail
@@ -464,7 +464,7 @@ original = server._dispatch
 def dispatch(method, params, app_name):
     if method == "private-method":
         raise CredentialConflictError(
-            CredentialCode.CONFLICT, detail="private-detail", params={"name": "private-param"}
+            CredentialCode.CONFLICT, detail="private-detail"
         ) from RuntimeError("private-cause")
     return original(method, params, app_name)
 server._dispatch = dispatch

@@ -92,9 +92,8 @@ def test_arbitrary_diagnostic_dictionary_is_ignored(app_logger: logging.Logger) 
 def test_private_details_never_become_diagnostic_fields(app_logger: logging.Logger) -> None:
     stream = StringIO()
     configure_logging(stream)
-    exc = DatabaseConnectionError(
-        DatabaseCode.CONNECTION_FAILED, params={"note": "private-param"}, detail="private-detail"
-    )
+    exc = DatabaseConnectionError(DatabaseCode.CONNECTION_FAILED, detail="private-detail")
+    exc.add_note("private-note")
     app_logger.error("database.open_failed", extra={"diagnostic": startup_diagnostic(exc)})
     assert "private" not in stream.getvalue()
     assert json.loads(stream.getvalue())["message"] == exc.message
