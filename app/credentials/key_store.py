@@ -22,6 +22,7 @@ from app.credentials.errors import (
     CredentialKeyringError,
     CredentialValidationError,
 )
+from app.runtime.paths import KEY_INDEX_FILENAME, KEY_PENDING_FILENAME
 
 _KEY_BYTES = 32
 _HEX = re.compile(r"[0-9a-f]{64}")
@@ -151,9 +152,9 @@ class SystemKeyStore:
         if not data_dir.is_absolute():
             raise CredentialValidationError(CredentialCode.DATA_DIR_INVALID)
 
-        self._index = data_dir / "credential-key-id"
+        self._index = data_dir / KEY_INDEX_FILENAME
 
-        self._pending = data_dir / "credential-key-id.pending"
+        self._pending = data_dir / KEY_PENDING_FILENAME
 
         self._backend_factory = backend_factory
 

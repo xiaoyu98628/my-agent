@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.bootstrap import build
+from app.config.errors import ConfigError
 from app.runtime import paths
 from app.runtime.codes import RuntimeCode
 from app.runtime.errors import DataDirError, HomeDirectoryError
@@ -73,6 +74,7 @@ def test_home_lookup_failure_preserves_runtime_cause(tmp_path: Path, monkeypatch
         (b"[invalid", TOMLDecodeError),
         (b'[logging]\nlevel = "TRACE"', ValidationError),
         (b'[database.sqlite]\npath = "../outside.db"', ValueError),
+        (b'[database.sqlite]\npath = "credential-key-id"', ConfigError),
     ],
 )
 def test_config_failure_preserves_cause(

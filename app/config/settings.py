@@ -1,8 +1,9 @@
 """一次读取整份 TOML，构造参数优先于配置文件和字段默认值。"""
 
 from pathlib import Path
+from typing import Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import (
     BaseSettings,
     InitSettingsSource,
@@ -17,7 +18,7 @@ from app.config.database import DatabaseSettings
 from app.config.errors import ConfigError
 from app.config.loader import read_config_file
 from app.config.logging import LoggingSettings
-from app.runtime.paths import default_config_file
+from app.runtime.paths import CONFIG_FILENAME, default_config_file, is_reserved_path
 
 
 class Settings(BaseSettings):
@@ -37,6 +38,19 @@ class Settings(BaseSettings):
     app: AppSettings = Field(default_factory=AppSettings)
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
+
+    @model_validator(mode="after")
+    def validate_sqlite_path(self) -> Self:
+        """自定义配置路径时，额外保护实际配置文件及其所在目录的密钥索引。"""
+        database = self.database
+        if database.driver != "sqlite" or self.config_file == database.data_dir / CONFIG_FILENAME:
+            return self
+
+        target = (database.data_dir / database.sqlite.path).resolve()
+        if is_reserved_path(target, self.config_file):
+            raise ConfigError(ConfigCode.SQLITE_FILE)
+
+        return self
 
     @classmethod
     def settings_customise_sources(

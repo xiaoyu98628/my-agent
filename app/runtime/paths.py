@@ -1,10 +1,14 @@
-"""确定应用数据目录和默认配置文件路径。"""
+"""确定应用数据目录和运行文件路径。"""
 
 import tomllib
 from pathlib import Path
 
 from app.runtime.codes import RuntimeCode
 from app.runtime.errors import DataDirError, HomeDirectoryError
+
+CONFIG_FILENAME = "config.toml"
+KEY_INDEX_FILENAME = "credential-key-id"
+KEY_PENDING_FILENAME = f"{KEY_INDEX_FILENAME}.pending"
 
 
 def data_dir() -> Path:
@@ -33,4 +37,34 @@ def data_dir() -> Path:
 
 def default_config_file() -> Path:
     """返回应用与迁移共用的默认配置文件路径。"""
-    return data_dir() / "config.toml"
+    return data_dir() / CONFIG_FILENAME
+
+
+def is_reserved_path(target: Path, config_file: Path) -> bool:
+    """检查已解析的目标路径是否占用配置、密钥索引或对应的锁文件。"""
+    root = config_file.parent.resolve()
+    names = (
+        config_file.name,
+        f"{config_file.name}.lock",
+        KEY_INDEX_FILENAME,
+        KEY_PENDING_FILENAME,
+        f"{KEY_INDEX_FILENAME}.lock",
+    )
+
+    # 只保留根目录下的名称，也不能把这些文件名用作目录。
+    if target.is_relative_to(root):
+        parts = target.relative_to(root).parts
+        if parts and any(parts[0].casefold() == name.casefold() for name in names):
+            return True
+
+    # 已有数据库还可能通过硬链接占用同一文件。
+    if target.exists():
+        for name in names:
+            try:
+                if target.samefile(root / name):
+                    return True
+            except FileNotFoundError:
+                # 索引和锁文件可能尚未创建，或已被其他进程移除。
+                continue
+
+    return False

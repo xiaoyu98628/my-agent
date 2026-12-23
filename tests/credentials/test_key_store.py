@@ -153,6 +153,7 @@ def test_existing_entry_never_overwritten(tmp_path: Path, store: SystemKeyStore,
     assert backend.entries == {_ENTRY: "occupied"}
     assert backend.writes == 0
     assert not (tmp_path / _INDEX).exists()
+    assert not (tmp_path / f"{_INDEX}.pending").exists()
 
 
 @pytest.mark.parametrize("stored", [None, "00" * 32, "无效"])

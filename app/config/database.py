@@ -16,14 +16,14 @@ class SQLiteSettings(ConfigModel):
     """保存 SQLite 文件位置和锁等待时间。"""
 
     path: Path = Path("my-agent.sqlite3")
-    timeout_seconds: float = Field(default=30, gt=0)
+    timeout_seconds: float = Field(default=30, gt=0, strict=True)
 
 
 class PostgreSQLSettings(ConfigModel):
     """保存 PostgreSQL 连接参数、唯一目标 schema 和连接池配置。"""
 
     host: str = Field(default="127.0.0.1", min_length=1)
-    port: int = Field(default=5432, ge=1, le=65535)
+    port: int = Field(default=5432, ge=1, le=65535, strict=True)
 
     database: str = Field(min_length=1)
     schema_name: str = Field(
@@ -34,10 +34,10 @@ class PostgreSQLSettings(ConfigModel):
     username: str = Field(min_length=1)
     password: SecretStr | None = Field(default=None, min_length=1)
 
-    connect_timeout_seconds: float = Field(default=10, gt=0)
-    pool_size: int = Field(default=5, ge=1)
-    max_overflow: int = Field(default=10, ge=0)
-    pool_pre_ping: bool = True
+    connect_timeout_seconds: float = Field(default=10, gt=0, strict=True)
+    pool_size: int = Field(default=5, ge=1, strict=True)
+    max_overflow: int = Field(default=10, ge=0, strict=True)
+    pool_pre_ping: bool = Field(default=True, strict=True)
 
     @field_validator("schema_name")
     @classmethod
@@ -64,6 +64,9 @@ def _sqlite_path(directory: Path, path: Path) -> Path:
 
     if not target.is_relative_to(root) or target == root or target.is_dir():
         raise ConfigError(ConfigCode.SQLITE_LOCATION)
+
+    if paths.is_reserved_path(target, root / paths.CONFIG_FILENAME):
+        raise ConfigError(ConfigCode.SQLITE_FILE)
 
     return target
 
