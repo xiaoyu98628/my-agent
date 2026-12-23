@@ -12,11 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.engine import SQLITE_BEGIN_IMMEDIATE
-from app.storage.errors import (
-    DatabaseError,
-    DatabaseMigrationError,
-    DatabaseSchemaError,
-)
+from app.storage.errors import DatabaseError, DatabaseMigrationError, DatabaseSchemaError
 from app.storage.schema import (
     MigrationHistory,
     has_only_empty_version_table,
@@ -32,17 +28,9 @@ _ALEMBIC_GUARD = Lock()
 
 def _prepare_postgresql(connection: Connection) -> None:
     # 等待锁的语句结束后，下一条查询必须能看见持锁者刚提交的版本。
-    connection.exec_driver_sql(
-        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-    )
-
-    connection.exec_driver_sql(
-        "SET LOCAL lock_timeout = '30s'",
-    )
-
-    connection.exec_driver_sql(
-        "SELECT pg_catalog.pg_advisory_xact_lock(1297695051, 1)",
-    )
+    connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    connection.exec_driver_sql("SET LOCAL lock_timeout = '30s'")
+    connection.exec_driver_sql("SELECT pg_catalog.pg_advisory_xact_lock(1297695051, 1)")
 
     # 迁移使用未限定表名，拒绝可能跨 schema 解析的配置。
     valid = connection.exec_driver_sql(
@@ -55,42 +43,28 @@ def _prepare_postgresql(connection: Connection) -> None:
     ).scalar_one()
 
     if not valid:
-        raise DatabaseSchemaError(
-            DatabaseCode.UNSAFE_SCHEMA,
-        )
+        raise DatabaseSchemaError(DatabaseCode.UNSAFE_SCHEMA)
 
 
-async def acquire_migration_connection(
-    session: AsyncSession,
-) -> AsyncConnection:
+async def acquire_migration_connection(session: AsyncSession) -> AsyncConnection:
     """在新事务的业务查询之前获得迁移锁，由调用方提交或回滚事务。"""
     dialect = session.get_bind().dialect.name
 
     if dialect == "sqlite":
         # 必须在首次取连接时指定，才能触发 BEGIN IMMEDIATE。
-        return await session.connection(
-            execution_options={
-                SQLITE_BEGIN_IMMEDIATE: True,
-            },
-        )
+        return await session.connection(execution_options={SQLITE_BEGIN_IMMEDIATE: True})
 
     if dialect != "postgresql":
-        raise DatabaseMigrationError(
-            DatabaseCode.UNSUPPORTED_DIALECT,
-        )
+        raise DatabaseMigrationError(DatabaseCode.UNSUPPORTED_DIALECT)
 
     connection = await session.connection()
-
     await connection.run_sync(_prepare_postgresql)
-
     return connection
 
 
 def _upgrade(connection: Connection, target: str) -> None:
     if not _ALEMBIC_GUARD.acquire(blocking=False):
-        raise DatabaseMigrationError(
-            DatabaseCode.MIGRATION_BUSY,
-        )
+        raise DatabaseMigrationError(DatabaseCode.MIGRATION_BUSY)
 
     try:
         config = Config()
@@ -104,20 +78,12 @@ def _upgrade(connection: Connection, target: str) -> None:
 
         command.upgrade(config, target)
 
-    except (
-        MemoryError,
-        DatabaseError,
-        DBAPIError,
-        DisconnectionError,
-        PoolTimeoutError,
-    ):
-        # 沿用 Database.transaction() 对数据库异常的分类。
+    except MemoryError, DatabaseError, DBAPIError, DisconnectionError, PoolTimeoutError:
+        # 内存不足直接传播，数据库异常交给 Database.transaction() 分类。
         raise
 
     except Exception as exc:
-        raise DatabaseMigrationError(
-            DatabaseCode.MIGRATION_FAILED,
-        ) from exc
+        raise DatabaseMigrationError(DatabaseCode.MIGRATION_FAILED) from exc
 
     finally:
         _ALEMBIC_GUARD.release()
@@ -127,10 +93,7 @@ def _ensure_schema(
     connection: Connection,
     history: MigrationHistory,
 ) -> None:
-    version = read_schema_version(
-        connection,
-        history,
-    )
+    version = read_schema_version(connection, history)
 
     if version.current == history.head:
         return
@@ -139,9 +102,7 @@ def _ensure_schema(
         is_empty = is_empty_sqlite_database if connection.dialect.name == "sqlite" else is_empty_postgresql_schema
 
         if not is_empty(connection) and not has_only_empty_version_table(connection):
-            raise DatabaseSchemaError(
-                DatabaseCode.UNVERSIONED_OBJECTS,
-            )
+            raise DatabaseSchemaError(DatabaseCode.UNVERSIONED_OBJECTS)
 
     _upgrade(connection, history.head)
 
@@ -151,16 +112,10 @@ def _ensure_schema(
     ).require_current()
 
 
-async def ensure_database_schema(
-    database: Database,
-) -> None:
+async def ensure_database_schema(database: Database) -> None:
     """在业务服务启动前准备数据库，失败时回滚本次迁移。"""
     history = await load_migration_history()
 
     async with database.transaction() as session:
         connection = await acquire_migration_connection(session)
-
-        await connection.run_sync(
-            _ensure_schema,
-            history,
-        )
+        await connection.run_sync(_ensure_schema, history)

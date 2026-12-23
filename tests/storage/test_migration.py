@@ -4,20 +4,22 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import event, inspect
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import DBAPIError, DisconnectionError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.config.database import DatabaseSettings, SQLiteSettings
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseMigrationError, DatabaseOperationError, DatabaseSchemaError
-from app.storage.migration import ensure_database_schema
+from app.storage.migration import acquire_migration_connection, ensure_database_schema
 from app.storage.model_registry import load_model_metadata
 from app.storage.schema import check_schema_version, load_migration_history
 from app.storage.session import create_session_factory
@@ -71,6 +73,15 @@ async def _seed_old_database(engine: AsyncEngine, config: Config) -> str:
 async def _assert_seed_preserved(engine: AsyncEngine) -> None:
     async with engine.connect() as connection:
         assert (await connection.exec_driver_sql("SELECT env_name FROM credentials")).scalar_one() == "TEST_ENV"
+
+
+async def test_unsupported_dialect_is_rejected_before_checkout() -> None:
+    session = Mock(spec=AsyncSession)
+    session.get_bind.return_value.dialect.name = "unsupported"
+    with pytest.raises(DatabaseMigrationError) as failure:
+        await acquire_migration_connection(session)
+    assert failure.value.error is DatabaseCode.UNSUPPORTED_DIALECT
+    session.connection.assert_not_called()
 
 
 @pytest.mark.parametrize("with_version_table", [False, True], ids=["empty", "empty-version-table"])
@@ -224,6 +235,10 @@ async def test_failed_upgrade_rolls_back_and_releases_locks(
         assert caught.value.error is DatabaseCode.MIGRATION_FAILED
         assert caught.value.__cause__ is script_error
         assert "private-script-marker" not in str(caught.value)
+    elif failure == "sql":
+        assert isinstance(caught.value, DatabaseOperationError)
+        assert caught.value.error is DatabaseCode.OPERATION_FAILED
+        assert isinstance(caught.value.__cause__, DBAPIError)
     elif failure == "postcheck":
         assert isinstance(caught.value, DatabaseSchemaError)
         assert caught.value.error is DatabaseCode.MISSING_REVISION
@@ -235,6 +250,27 @@ async def test_failed_upgrade_rolls_back_and_releases_locks(
         await ensure_database_schema(_database(second))
     await check_schema_version(_database(first))
     await _assert_seed_preserved(first)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [(PoolTimeoutError, DatabaseCode.POOL_TIMEOUT), (DisconnectionError, DatabaseCode.OPERATION_FAILED)],
+)
+async def test_upgrade_defers_driver_classification_to_transaction(
+    startup_engines: Engines, source: type[Exception], expected: DatabaseCode
+) -> None:
+    first, second = startup_engines
+    original = source("private-driver")
+    with patch.object(command, "upgrade", side_effect=original), pytest.raises(DatabaseOperationError) as failure:
+        await ensure_database_schema(_database(first))
+    assert failure.value.error is expected
+    assert failure.value.__cause__ is original
+    assert "private-driver" not in str(failure.value)
+
+    # 迁移失败必须同时释放进程内互斥锁和数据库事务锁。
+    async with asyncio.timeout(5):
+        await ensure_database_schema(_database(second))
+    await check_schema_version(_database(first))
 
 
 @pytest.mark.parametrize("with_version_table", [False, True], ids=["empty", "empty-version-table"])

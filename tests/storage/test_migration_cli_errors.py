@@ -1,11 +1,19 @@
-"""在隔离子进程中验证 Alembic 配置、连接和释放失败的输出以及连接池日志保护。"""
+"""验证 Alembic 原生异常传播、迁移失败后的事务状态和连接池日志保护。"""
 
 import json
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy.exc import OperationalError
+
+from app.runtime import paths
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SETUP = """
@@ -36,37 +44,115 @@ def _run(tmp_path: Path, *args: str, setup: str = "", entry: str = _CLI) -> subp
     )
 
 
-@pytest.mark.parametrize(
-    ("content", "args", "message"),
-    [
-        ('[app]\nprivate-field="private-value"', ["current"], "无法加载数据库配置"),
-        ('[app]\nprivate-field="private-value"', ["upgrade", "head", "--sql"], "无法加载数据库配置"),
-        ("[private-broken", ["current"], "无法加载数据库配置"),
-        ("", ["-x", "private-arg=private", "current"], "不接受 -x"),
-        (
-            '[database]\ndriver="postgresql"\n[database.postgresql]\nusername="demo"\ndatabase="demo"\nschema_name="demo"',
-            ["current"],
-            "无法连接数据库或取得迁移锁",
-        ),
-        ('[database.sqlite]\npath="../private-marker"', ["current"], "SQLite 路径必须相对于应用数据目录"),
-        (
-            '[database.sqlite]\npath="../private-marker"',
-            ["upgrade", "head", "--sql"],
-            "SQLite 路径必须相对于应用数据目录",
-        ),
-    ],
-)
-def test_cli_diagnostics_are_fixed(tmp_path: Path, content: str, args: list[str], message: str) -> None:
-    (tmp_path / "config.toml").write_text(content, encoding="utf-8")
-    result = _run(tmp_path, *args)
+def _assert_native_failure(result: subprocess.CompletedProcess[bytes], error: bytes) -> None:
+    # 核对异常类型和输出流，避免依赖完整报错文案和堆栈格式。
     assert result.returncode != 0
+    assert result.stdout == b""
+    assert error + b":" in result.stderr
+
+
+@pytest.mark.parametrize("args", [("current",), ("upgrade", "head", "--sql")], ids=["online", "offline"])
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [
+        ('[app]\nprivate-field="private-value"', b"ValidationError"),
+        ("[private-broken", b"TOMLDecodeError"),
+        ('[database.sqlite]\npath="../private-marker"', b"ConfigError"),
+    ],
+    ids=["unknown-field", "invalid-toml", "unsafe-path"],
+)
+def test_cli_invalid_config_stops_before_migration(
+    tmp_path: Path, content: str, args: tuple[str, ...], error: bytes
+) -> None:
+    directory = tmp_path / "state"
+    directory.mkdir()
+    (directory / "config.toml").write_text(content, encoding="utf-8")
+    result = _run(directory, *args)
+    _assert_native_failure(result, error)
+    assert b"private-value" not in result.stderr
+    assert not (directory / "my-agent.sqlite3").exists()
+    assert not (tmp_path / "private-marker").exists()
+
+
+def test_cli_connection_failure_does_not_print_password(tmp_path: Path) -> None:
+    (tmp_path / "config.toml").write_text(
+        '[database]\ndriver="postgresql"\n[database.postgresql]\n'
+        'username="demo"\ndatabase="demo"\nschema_name="demo"\npassword="private-password"',
+        encoding="utf-8",
+    )
+    result = _run(tmp_path, "current")
+    _assert_native_failure(result, b"ConnectionRefusedError")
+    assert b"private-password" not in result.stderr
+    assert not (tmp_path / "my-agent.sqlite3").exists()
+
+
+def test_cli_rejects_extra_arguments_without_echoing_them(tmp_path: Path) -> None:
+    result = _run(tmp_path, "-x", "private-arg=private", "current")
     output = result.stdout + result.stderr
-    assert message.encode() in output
+    assert result.returncode != 0
+    assert "不接受 -x".encode() in output
     assert b"private" not in output and b"Traceback" not in output
     assert not (tmp_path / "my-agent.sqlite3").exists()
 
 
-def test_cli_dispose_failure_is_a_command_error(tmp_path: Path) -> None:
+def test_cli_missing_driver_fails_before_creating_database(tmp_path: Path) -> None:
+    # 只在子进程中模拟 SQLite 异步驱动未安装。
+    result = _run(tmp_path, "current", setup='sys.modules["aiosqlite"] = None\n')
+    _assert_native_failure(result, b"ModuleNotFoundError")
+    assert b"aiosqlite" in result.stderr
+    assert not (tmp_path / "my-agent.sqlite3").exists()
+
+
+def test_version_query_failure_propagates_to_api_and_cli(project_config: Config) -> None:
+    # SQLite 允许视图引用不存在的表，实际读取版本时才报告底层表名。
+    directory = paths.data_dir()
+    directory.mkdir()
+    with closing(sqlite3.connect(directory / "my-agent.sqlite3")) as connection:
+        connection.execute("CREATE VIEW alembic_version AS SELECT version_num FROM private_source")
+
+    with pytest.raises(OperationalError) as failure:
+        command.current(project_config)
+    assert isinstance(failure.value.driver_exception, sqlite3.OperationalError)
+    assert "private_source" in str(failure.value.driver_exception)
+
+    result = _run(directory, "current")
+    _assert_native_failure(result, b"OperationalError")
+
+
+def test_cli_commit_failure_rolls_back_schema_and_version(project_config: Config) -> None:
+    # 只有最终提交才检查这个外键，让真实迁移先完成建表和版本写入。
+    directory = paths.data_dir()
+    directory.mkdir()
+    database = directory / "my-agent.sqlite3"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.executescript("""
+            CREATE TABLE allowed_versions (id VARCHAR(32) PRIMARY KEY);
+            CREATE TABLE alembic_version (
+                version_num VARCHAR(32) NOT NULL PRIMARY KEY
+                    REFERENCES allowed_versions(id) DEFERRABLE INITIALLY DEFERRED
+            );
+        """)
+
+    result = _run(directory, "upgrade", "head")
+    _assert_native_failure(result, b"IntegrityError")
+    assert b"FOREIGN KEY" in result.stderr
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchall() == []
+        tables = connection.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")
+        assert {row[0] for row in tables} == {"alembic_version", "allowed_versions"}
+
+        # 只放行最终版本，验证中间版本和建表操作在同一事务中提交。
+        head = ScriptDirectory.from_config(project_config).get_current_head()
+        assert head is not None
+        connection.execute("INSERT INTO allowed_versions VALUES (?)", (head,))
+        connection.commit()
+
+    retry = _run(directory, "upgrade", "head")
+    assert retry.returncode == 0, retry.stderr
+    command.current(project_config, check_heads=True)
+
+
+def test_cli_dispose_failure_propagates_after_successful_query(tmp_path: Path) -> None:
     setup = """
 dispose = AsyncEngine.dispose
 async def fail(engine):
@@ -75,10 +161,8 @@ async def fail(engine):
 AsyncEngine.dispose = fail
 """
     result = _run(tmp_path, "current", setup=setup)
-    assert result.returncode != 0
-    output = result.stdout + result.stderr
-    assert "释放数据库连接池失败".encode() in output
-    assert b"private-dispose" not in output and b"Traceback" not in output
+    _assert_native_failure(result, b"OSError")
+    assert (tmp_path / "my-agent.sqlite3").is_file()
 
 
 @pytest.mark.parametrize("stdio", [False, True], ids=["alembic", "stdio"])
