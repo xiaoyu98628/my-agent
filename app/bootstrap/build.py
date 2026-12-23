@@ -10,6 +10,7 @@ from app.config.settings import Settings
 from app.credentials.cipher import CredentialCipher
 from app.credentials.key_store import SystemKeyStore
 from app.credentials.service import CredentialService
+from app.model_provider.service import ProviderService
 from app.runtime.application import Application
 from app.runtime.paths import default_config_file
 from app.storage.database import Database, open_database
@@ -81,5 +82,6 @@ async def open_application(
         key_store = SystemKeyStore(data_dir=settings.config_file.parent)
         cipher = CredentialCipher(key_store)
         credentials = CredentialService(database, cipher, environment=environment)
+        providers = ProviderService(database, credentials)
 
-        yield Application(name=settings.app.name, credentials=credentials)
+        yield Application(name=settings.app.name, credentials=credentials, providers=providers)

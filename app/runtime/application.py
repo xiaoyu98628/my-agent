@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 
 from app.credentials.service import CredentialService
+from app.model_provider.service import ProviderService
 
 
 @dataclass(frozen=True, slots=True)
@@ -11,3 +12,4 @@ class Application:
 
     name: str
     credentials: CredentialService = field(repr=False)
+    providers: ProviderService = field(repr=False)
