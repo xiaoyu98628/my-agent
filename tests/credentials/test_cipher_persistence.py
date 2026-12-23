@@ -11,10 +11,11 @@ from sqlalchemy import select, update
 from app.bootstrap.build import open_application_database
 from app.config.database import DatabaseSettings
 from app.credentials.cipher import CredentialCipher
+from app.credentials.codes import CredentialCode
 from app.credentials.errors import (
     CredentialDecryptionError,
+    CredentialError,
     CredentialKeyNotFoundError,
-    CredentialUnsupportedFormatError,
 )
 from app.credentials.key_store import SystemKeyStore
 from app.credentials.persistence.models import Credential
@@ -113,6 +114,11 @@ async def test_reject_modified_database_record(database: Database, store: System
     async with database.transaction() as session:
         record = await CredentialRepository(session).get_for_use(target)
     assert record is not None
-    expected = CredentialUnsupportedFormatError if change == "version" else CredentialDecryptionError
-    with pytest.raises(expected):
+    with pytest.raises(CredentialError) as caught:
         await cipher.decrypt(record)
+    if change == "version":
+        assert type(caught.value) is CredentialError
+        assert caught.value.error is CredentialCode.UNSUPPORTED_FORMAT
+    else:
+        assert isinstance(caught.value, CredentialDecryptionError)
+        assert caught.value.error is CredentialCode.DECRYPTION_FAILED

@@ -25,11 +25,3 @@ class ConfigCode(ErrorCode):
 
     MISSING = "config.missing", ErrorKind.INVALID_ARGUMENT, "缺少必填配置项"
     EXTRA = "config.extra_forbidden", ErrorKind.INVALID_ARGUMENT, "存在未知配置项，请检查字段名和所属配置段"
-    INTEGER = "config.integer", ErrorKind.INVALID_ARGUMENT, "配置值必须是整数"
-    NUMBER = "config.number", ErrorKind.INVALID_ARGUMENT, "配置值必须是有限数字"
-    BOOLEAN = "config.boolean", ErrorKind.INVALID_ARGUMENT, "配置值必须是布尔值"
-    STRING = "config.string", ErrorKind.INVALID_ARGUMENT, "配置值必须是字符串"
-    TOO_SHORT = "config.too_short", ErrorKind.INVALID_ARGUMENT, "配置字符串过短"
-    FORMAT = "config.format", ErrorKind.INVALID_ARGUMENT, "配置字符串格式不符合要求"
-    RANGE = "config.range", ErrorKind.INVALID_ARGUMENT, "配置值超出允许范围"
-    TABLE = "config.table", ErrorKind.INVALID_ARGUMENT, "配置段必须是 TOML 表"

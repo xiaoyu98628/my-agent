@@ -3,27 +3,14 @@
 from secrets import token_bytes
 from uuid import UUID
 
-from cryptography.exceptions import (
-    InternalError,
-    InvalidTag,
-    UnsupportedAlgorithm,
-)
+from cryptography.exceptions import InternalError, InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import SecretStr
 
 from app.credentials.codes import CredentialCode
-from app.credentials.errors import (
-    CredentialDecryptionError,
-    CredentialEncryptionError,
-    CredentialUnsupportedFormatError,
-    CredentialValidationError,
-)
+from app.credentials.errors import CredentialDecryptionError, CredentialError, CredentialValidationError
 from app.credentials.key_store import SystemKeyStore
-from app.credentials.types import (
-    EncryptedSecret,
-    StoredCredential,
-    encode_credential_kind,
-)
+from app.credentials.types import EncryptedSecret, StoredCredential, encode_credential_kind
 
 _FORMAT_VERSION = 1
 _AAD_PREFIX = f"my-agent/credentials/v{_FORMAT_VERSION}\x00".encode("ascii")
@@ -76,7 +63,7 @@ def _encode_secret(secret: SecretStr) -> bytes:
 
 def _split_sealed(value: EncryptedSecret) -> tuple[bytes, bytes]:
     if value.format_version != _FORMAT_VERSION:
-        raise CredentialUnsupportedFormatError(CredentialCode.UNSUPPORTED_FORMAT)
+        raise CredentialError(CredentialCode.UNSUPPORTED_FORMAT)
 
     sealed = value.sealed_secret
 
@@ -93,13 +80,7 @@ class CredentialCipher:
     def __init__(self, key_store: SystemKeyStore) -> None:
         self._key_store = key_store
 
-    async def encrypt(
-        self,
-        *,
-        credential_id: UUID,
-        kind: str,
-        secret: SecretStr,
-    ) -> EncryptedSecret:
+    async def encrypt(self, *, credential_id: UUID, kind: str, secret: SecretStr) -> EncryptedSecret:
         """将明文绑定到指定凭据，保留原始文本及首尾空白。"""
         identity = _encode_identity(credential_id, kind)
         plaintext = _encode_secret(secret)
@@ -112,20 +93,12 @@ class CredentialCipher:
         try:
             nonce = token_bytes(_NONCE_BYTES)
 
-            ciphertext = AESGCM(key.material).encrypt(
-                nonce,
-                plaintext,
-                aad,
-            )
+            ciphertext = AESGCM(key.material).encrypt(nonce, plaintext, aad)
 
         except OSError, OverflowError, UnsupportedAlgorithm, InternalError:
-            raise CredentialEncryptionError(CredentialCode.ENCRYPTION_FAILED) from None
+            raise CredentialError(CredentialCode.ENCRYPTION_FAILED) from None
 
-        return EncryptedSecret(
-            key_id=key_id,
-            format_version=_FORMAT_VERSION,
-            sealed_secret=nonce + ciphertext,
-        )
+        return EncryptedSecret(key_id=key_id, format_version=_FORMAT_VERSION, sealed_secret=nonce + ciphertext)
 
     async def decrypt(self, credential: StoredCredential) -> SecretStr:
         """使用记录指定的主密钥解密，认证通过后返回受保护的文本。"""
@@ -137,10 +110,7 @@ class CredentialCipher:
         nonce, ciphertext = _split_sealed(value)
 
         try:
-            identity = _encode_identity(
-                credential.id,
-                credential.kind,
-            )
+            identity = _encode_identity(credential.id, credential.kind)
         except TypeError, CredentialValidationError:
             raise CredentialDecryptionError(CredentialCode.IDENTITY_INVALID) from None
 
@@ -150,19 +120,9 @@ class CredentialCipher:
         aad = _associated_data(identity, value.key_id)
 
         try:
-            plaintext = AESGCM(key.material).decrypt(
-                nonce,
-                ciphertext,
-                aad,
-            )
+            plaintext = AESGCM(key.material).decrypt(nonce, ciphertext, aad)
 
             return SecretStr(plaintext.decode("utf-8"))
 
-        except (
-            InvalidTag,
-            UnicodeDecodeError,
-            OverflowError,
-            UnsupportedAlgorithm,
-            InternalError,
-        ):
+        except InvalidTag, UnicodeDecodeError, OverflowError, UnsupportedAlgorithm, InternalError:
             raise CredentialDecryptionError(CredentialCode.DECRYPTION_FAILED) from None

@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from app.credentials.codes import CredentialCode
-from app.credentials.errors import CredentialConflictError
+from app.credentials.errors import CredentialError
 from app.stdio import server
 from app.stdio.codes import RpcCode, StdioCode
 from app.stdio.errors import MessageTooLargeError, StdioError
@@ -65,9 +65,10 @@ def test_dispatch_does_not_swallow_fatal_errors_or_cancellation(failure: type[Ba
     assert writer.getvalue() == b""
 
 
-def test_credential_error_keeps_diagnostics_private(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("code", [CredentialCode.CONFLICT, CredentialCode.NOT_FOUND])
+def test_credential_error_keeps_diagnostics_private(code: CredentialCode, caplog: pytest.LogCaptureFixture) -> None:
     # 在凭据接口接入前，直接在分发边界模拟业务异常和底层原因。
-    error = CredentialConflictError(CredentialCode.CONFLICT, detail="private-credential-marker")
+    error = CredentialError(code, detail="private-credential-marker")
     error.add_note("private-note-marker")
     error.__cause__ = ValueError("private-cause-marker")
     with patch.object(server, "_dispatch", side_effect=error):
@@ -76,7 +77,9 @@ def test_credential_error_keeps_diagnostics_private(caplog: pytest.LogCaptureFix
     response = json.loads(output)
     assert response["id"] == 1
     assert response["error"] == {"code": -32603, "message": "Internal error"}
-    assert any(getattr(record, "error_type", None) == "CredentialConflictError" for record in caplog.records)
+    [record] = [item for item in caplog.records if item.getMessage() == "stdio.request_failed"]
+    assert getattr(record, "error_type", None) == "CredentialError"
+    assert getattr(record, "diagnostic", None) is code
     for marker in ("private-credential-marker", "private-cause-marker", "private-note-marker"):
         assert marker not in str(response)
         assert marker not in caplog.text

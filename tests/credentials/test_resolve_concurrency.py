@@ -15,7 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bootstrap.build import open_application_database
 from app.config.database import DatabaseSettings
 from app.credentials.cipher import CredentialCipher
-from app.credentials.errors import CredentialConflictError, CredentialNotFoundError
+from app.credentials.codes import CredentialCode
+from app.credentials.errors import CredentialError
 from app.credentials.key_store import MasterKey, SystemKeyStore
 from app.credentials.persistence.repository import CredentialRepository
 from app.credentials.service import CredentialService
@@ -101,12 +102,14 @@ async def test_committed_change_rejects_inflight_secret(
 
         # 只有写事务成功提交后才允许解密继续，禁止返回旧值或自动改用新值。
         resume.set()
-        with pytest.raises(CredentialConflictError):
+        with pytest.raises(CredentialError) as failed:
             await pending
+        assert failed.value.error is CredentialCode.CONFLICT
 
     if change == "delete":
-        with pytest.raises(CredentialNotFoundError):
+        with pytest.raises(CredentialError) as failed:
             await reader.resolve(initial.id, expected_kind=_KIND)
+        assert failed.value.error is CredentialCode.NOT_FOUND
     else:
         expected = {"encrypted": _NEW, "env": _ENV_VALUE, "restore": _OLD}
         assert await reader.resolve(initial.id, expected_kind=_KIND) == expected[change]
@@ -172,16 +175,18 @@ async def test_env_reference_changed_after_read_is_rejected(
                         )
                         assert restored.env_name == initial.env_name and restored.updated_at > initial.updated_at
                 resume.set()
-                with pytest.raises(CredentialConflictError):
+                with pytest.raises(CredentialError) as failed:
                     await pending
+                assert failed.value.error is CredentialCode.CONFLICT
             finally:
                 if not pending.done():
                     pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
 
     if change == "delete":
-        with pytest.raises(CredentialNotFoundError):
+        with pytest.raises(CredentialError) as failed:
             await reader.resolve(initial.id, expected_kind=_KIND)
+        assert failed.value.error is CredentialCode.NOT_FOUND
     else:
         assert await reader.resolve(initial.id, expected_kind=_KIND) == (_NEW if change == "encrypted" else _ENV_VALUE)
 

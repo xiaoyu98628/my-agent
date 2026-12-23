@@ -12,7 +12,7 @@ from app.config.database import DatabaseSettings, SQLiteSettings
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.errors import (
-    DatabaseClosedError,
+    DatabaseError,
     DatabaseMigrationError,
     DatabaseOperationError,
     DatabaseSchemaError,
@@ -24,9 +24,10 @@ pytestmark = pytest.mark.asyncio
 
 
 async def _assert_closed(database: Database) -> None:
-    with pytest.raises(DatabaseClosedError):
+    with pytest.raises(DatabaseError) as failed:
         async with database.transaction():
             pytest.fail("退出应用上下文后不应再允许开启事务")
+    assert failed.value.error is DatabaseCode.CLOSED
 
 
 async def test_ready_database_is_usable_and_runtime_errors_propagate(startup_settings: DatabaseSettings) -> None:

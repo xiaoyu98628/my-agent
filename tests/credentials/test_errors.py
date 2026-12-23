@@ -11,18 +11,12 @@ from pydantic import SecretStr
 from app.credentials.cipher import CredentialCipher
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import (
-    CredentialConflictError,
     CredentialDecryptionError,
-    CredentialEncryptionError,
     CredentialEnvUnavailableError,
     CredentialError,
-    CredentialInUseError,
     CredentialKeyInvalidError,
     CredentialKeyNotFoundError,
     CredentialKeyringError,
-    CredentialKindMismatchError,
-    CredentialNotFoundError,
-    CredentialUnsupportedFormatError,
     CredentialValidationError,
 )
 from app.credentials.key_store import SystemKeyStore
@@ -32,30 +26,31 @@ from app.errors.base import AppError
 from app.storage.database import Database
 from app.storage.errors import DatabaseError
 
-_ERROR_TYPES = {
-    CredentialNotFoundError: CredentialCode.NOT_FOUND,
-    CredentialConflictError: CredentialCode.CONFLICT,
-    CredentialInUseError: CredentialCode.IN_USE,
-    CredentialKeyringError: CredentialCode.KEYRING_FAILED,
-    CredentialKeyNotFoundError: CredentialCode.KEY_MISSING,
-    CredentialKeyInvalidError: CredentialCode.KEY_INVALID,
-    CredentialUnsupportedFormatError: CredentialCode.UNSUPPORTED_FORMAT,
-    CredentialEncryptionError: CredentialCode.ENCRYPTION_FAILED,
-    CredentialDecryptionError: CredentialCode.DECRYPTION_FAILED,
-    CredentialEnvUnavailableError: CredentialCode.ENV_MISSING,
-    CredentialKindMismatchError: CredentialCode.KIND_MISMATCH,
-    CredentialValidationError: CredentialCode.KIND_INVALID,
-}
+_ERROR_TYPES = [
+    (CredentialError, CredentialCode.NOT_FOUND),
+    (CredentialError, CredentialCode.CONFLICT),
+    (CredentialError, CredentialCode.IN_USE),
+    (CredentialKeyringError, CredentialCode.KEYRING_FAILED),
+    (CredentialKeyNotFoundError, CredentialCode.KEY_MISSING),
+    (CredentialKeyInvalidError, CredentialCode.KEY_INVALID),
+    (CredentialError, CredentialCode.UNSUPPORTED_FORMAT),
+    (CredentialError, CredentialCode.ENCRYPTION_FAILED),
+    (CredentialDecryptionError, CredentialCode.DECRYPTION_FAILED),
+    (CredentialEnvUnavailableError, CredentialCode.ENV_MISSING),
+    (CredentialError, CredentialCode.KIND_MISMATCH),
+    (CredentialValidationError, CredentialCode.KIND_INVALID),
+]
 
 
-@pytest.mark.parametrize(("error_type", "code"), _ERROR_TYPES.items())
+@pytest.mark.parametrize(("error_type", "code"), _ERROR_TYPES)
 def test_credential_error_contract(error_type: type[CredentialError], code: CredentialCode) -> None:
     message = "测试用诊断信息"
     with pytest.raises(CredentialError) as caught:
         raise error_type(code, detail=message)
 
     error = caught.value
-    assert [kind for kind in _ERROR_TYPES if isinstance(error, kind)] == [error_type]
+    # 允许统一捕获，保留的专用异常之间仍应互相独立。
+    assert {cls for cls, _ in _ERROR_TYPES if isinstance(error, cls)} == {CredentialError, error_type}
     assert isinstance(error, AppError)
     assert isinstance(error, RuntimeError)
     assert isinstance(error, ValueError) == (error_type is CredentialValidationError)

@@ -26,10 +26,6 @@ class DatabaseMigrationError(DatabaseError):
     """无法启动或执行数据库迁移。"""
 
 
-class DatabaseClosedError(DatabaseError):
-    """数据库资源关闭后仍尝试开启事务。"""
-
-
 class DatabaseOperationError(DatabaseError):
     """数据库执行、连接池或事务操作失败。"""
 

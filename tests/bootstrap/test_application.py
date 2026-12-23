@@ -19,8 +19,9 @@ from app.credentials.key_store import SystemKeyStore
 from app.credentials.types import EnvReference
 from app.runtime.application import Application
 from app.runtime.codes import RuntimeCode
+from app.storage.codes import DatabaseCode
 from app.storage.database import Database
-from app.storage.errors import DatabaseClosedError
+from app.storage.errors import DatabaseError
 from tests.credentials.memory_keyring import MemoryKeyring
 
 _CONFIG = '[app]\nname = "local"\n'
@@ -69,8 +70,9 @@ async def test_change_environment_reference_without_reconfiguring(settings: Sett
     keyring_factory.assert_not_called()
     assert not await asyncio.to_thread((settings.config_file.parent / "credential-key-id").exists)
     assert await asyncio.to_thread(settings.config_file.read_text, encoding="utf-8") == _CONFIG
-    with pytest.raises(DatabaseClosedError):
+    with pytest.raises(DatabaseError) as failed:
         await app.credentials.get_info(original.id)
+    assert failed.value.error is DatabaseCode.CLOSED
 
 
 @pytest.mark.asyncio
@@ -130,9 +132,10 @@ async def test_assembly_failure_closes_database_and_preserves_error(
             pytest.fail("装配失败时不应交出应用")
     assert caught.value is error
     [database] = opened
-    with pytest.raises(DatabaseClosedError):
+    with pytest.raises(DatabaseError) as failed:
         async with database.transaction():
             pytest.fail("装配失败后数据库应已关闭")
+    assert failed.value.error is DatabaseCode.CLOSED
 
 
 @pytest.mark.asyncio
@@ -149,8 +152,9 @@ async def test_cancelling_active_application_closes_database(settings: Settings)
         app = await ready
         task.cancel()
     assert task.cancelled()
-    with pytest.raises(DatabaseClosedError):
+    with pytest.raises(DatabaseError) as failed:
         await app.credentials.get_info(uuid7())
+    assert failed.value.error is DatabaseCode.CLOSED
 
 
 @pytest.fixture
@@ -188,8 +192,9 @@ def test_process_entry_lifetime_and_exit_code(mode: str, expected_code: int, cap
         assert getattr(record, "error_type", None) == "LookupError"
         assert getattr(record, "diagnostic", None) is RuntimeCode.UNEXPECTED
         assert "private-entry-marker" not in caplog.text
-    with pytest.raises(DatabaseClosedError):
+    with pytest.raises(DatabaseError) as failed:
         asyncio.run(app.credentials.get_info(uuid7()))
+    assert failed.value.error is DatabaseCode.CLOSED
 
 
 @pytest.mark.usefixtures("isolated_process")
@@ -205,13 +210,14 @@ def test_async_entry_preserves_app_error_and_closes_database(caplog: pytest.LogC
     [record] = [item for item in caplog.records if item.name == "app.example"]
     assert record.levelno == logging.ERROR
     assert record.getMessage() == "example.application_failed"
-    assert getattr(record, "error_type", None) == "CredentialNotFoundError"
+    assert getattr(record, "error_type", None) == "CredentialError"
     assert getattr(record, "diagnostic", None) is CredentialCode.NOT_FOUND
     assert record.exc_info is None
 
     [app] = seen
-    with pytest.raises(DatabaseClosedError):
+    with pytest.raises(DatabaseError) as failed:
         asyncio.run(app.credentials.get_info(uuid7()))
+    assert failed.value.error is DatabaseCode.CLOSED
 
 
 @pytest.mark.usefixtures("isolated_process")
@@ -229,5 +235,6 @@ def test_process_propagates_control_flow_after_cleanup(signal: BaseException, ca
     assert caught.value is signal
     assert not any(item.name == "app.example" for item in caplog.records)
     [app] = seen
-    with pytest.raises(DatabaseClosedError):
+    with pytest.raises(DatabaseError) as failed:
         asyncio.run(app.credentials.get_info(uuid7()))
+    assert failed.value.error is DatabaseCode.CLOSED

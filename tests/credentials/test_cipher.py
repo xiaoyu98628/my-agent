@@ -17,11 +17,10 @@ from app.credentials.cipher import CredentialCipher
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import (
     CredentialDecryptionError,
-    CredentialEncryptionError,
+    CredentialError,
     CredentialKeyInvalidError,
     CredentialKeyNotFoundError,
     CredentialKeyringError,
-    CredentialUnsupportedFormatError,
     CredentialValidationError,
 )
 from app.credentials.key_store import SystemKeyStore
@@ -95,7 +94,7 @@ async def test_invalid_records_rejected_before_key_lookup(store: SystemKeyStore)
     with patch.object(store, "for_decryption") as get_key:
         with pytest.raises(TypeError, match="仅支持解密加密来源的凭据"):
             await service.decrypt(StoredCredential(_ID, _KIND, EnvReference("TEST_TOKEN")))
-        with pytest.raises(CredentialUnsupportedFormatError) as failure:
+        with pytest.raises(CredentialError) as failure:
             await service.decrypt(StoredCredential(_ID, _KIND, replace(value, format_version=2)))
         assert failure.value.error is CredentialCode.UNSUPPORTED_FORMAT
         with pytest.raises(CredentialDecryptionError) as failure:
@@ -182,11 +181,11 @@ async def test_crypto_errors_do_not_expose_sensitive_details(store: SystemKeySto
     marker = "private-marker"
     with (
         patch.object(cipher, "token_bytes", side_effect=OSError(marker)),
-        pytest.raises(CredentialEncryptionError) as rng,
+        pytest.raises(CredentialError) as rng,
     ):
         await service.encrypt(credential_id=_ID, kind=_KIND, secret=SecretStr(_TEXT))
     with patch.object(cipher, "AESGCM", side_effect=UnsupportedAlgorithm(marker)):
-        with pytest.raises(CredentialEncryptionError) as encryption:
+        with pytest.raises(CredentialError) as encryption:
             await service.encrypt(credential_id=_ID, kind=_KIND, secret=SecretStr(_TEXT))
         with pytest.raises(CredentialDecryptionError) as decryption:
             await service.decrypt(StoredCredential(_ID, _KIND, value))

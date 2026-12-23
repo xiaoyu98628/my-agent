@@ -24,9 +24,9 @@ from app.config.database import DatabaseSettings
 from app.storage.codes import DatabaseCode
 from app.storage.engine import DRIVER_ERRORS, create_database_engine
 from app.storage.errors import (
-    DatabaseClosedError,
     DatabaseConnectionError,
     DatabaseConstraintError,
+    DatabaseError,
     DatabaseOperationError,
     DatabaseSetupError,
 )
@@ -49,7 +49,7 @@ class Database:
     async def transaction(self) -> AsyncGenerator[AsyncSession]:
         """独立短事务，成功提交，异常回滚。PostgreSQL 进入时取连接，SQLite 按需取连接。"""
         if self._closed:
-            raise DatabaseClosedError(DatabaseCode.CLOSED)
+            raise DatabaseError(DatabaseCode.CLOSED)
 
         try:
             async with preserve_primary_error(self._sessions()) as session, preserve_primary_error(session.begin()):

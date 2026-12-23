@@ -58,22 +58,6 @@ _FIELDS["database", "path"] = "database.path"
 _VALIDATION = {
     "missing": ConfigCode.MISSING,
     "extra_forbidden": ConfigCode.EXTRA,
-    "int_type": ConfigCode.INTEGER,
-    "int_parsing": ConfigCode.INTEGER,
-    "int_from_float": ConfigCode.INTEGER,
-    "float_type": ConfigCode.NUMBER,
-    "float_parsing": ConfigCode.NUMBER,
-    "finite_number": ConfigCode.NUMBER,
-    "bool_type": ConfigCode.BOOLEAN,
-    "bool_parsing": ConfigCode.BOOLEAN,
-    "string_type": ConfigCode.STRING,
-    "string_too_short": ConfigCode.TOO_SHORT,
-    "string_pattern_mismatch": ConfigCode.FORMAT,
-    "greater_than": ConfigCode.RANGE,
-    "greater_than_equal": ConfigCode.RANGE,
-    "less_than_equal": ConfigCode.RANGE,
-    "path_type": ConfigCode.STRING,
-    "model_type": ConfigCode.TABLE,
 }
 
 
@@ -83,7 +67,6 @@ _SPECIAL = {
     ("database.postgresql.port", "less_than_equal"): ConfigCode.PORT,
     ("database.driver", "literal_error"): ConfigCode.DRIVER,
     ("logging.level", "literal_error"): ConfigCode.LOG_LEVEL,
-    ("database.postgresql.password", "too_short"): ConfigCode.TOO_SHORT,
 }
 
 

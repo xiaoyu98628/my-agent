@@ -14,12 +14,9 @@ from app.config.database import DatabaseSettings
 from app.credentials.cipher import CredentialCipher
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import (
-    CredentialConflictError,
     CredentialEnvUnavailableError,
-    CredentialInUseError,
+    CredentialError,
     CredentialKeyNotFoundError,
-    CredentialKindMismatchError,
-    CredentialNotFoundError,
     CredentialValidationError,
 )
 from app.credentials.key_store import MasterKey, SystemKeyStore
@@ -56,7 +53,7 @@ async def test_environment_is_resolved_on_demand(
     assert info.key_id is None and info.format_version is None
     assert info.created_at == info.updated_at and info.created_at.tzinfo is UTC
     assert await service.get_info(info.id) == info
-    with pytest.raises(CredentialKindMismatchError) as caught:
+    with pytest.raises(CredentialError) as caught:
         await service.resolve(info.id, expected_kind="password")
     assert caught.value.error is CredentialCode.KIND_MISMATCH
     with pytest.raises(CredentialEnvUnavailableError) as caught:
@@ -101,8 +98,9 @@ async def test_switch_source_and_preserve_shared_key(service: CredentialService,
 async def test_wrong_kind_rejected_before_decryption(service: CredentialService, backend: MemoryKeyring) -> None:
     info = await service.create(kind=_KIND, source=_SECRET)
     backend.entries.clear()
-    with pytest.raises(CredentialKindMismatchError):
+    with pytest.raises(CredentialError) as failed:
         await service.resolve(info.id, expected_kind="password")
+    assert failed.value.error is CredentialCode.KIND_MISMATCH
     with pytest.raises(CredentialKeyNotFoundError):
         await service.resolve(info.id, expected_kind=_KIND)
     assert await service.get_info(info.id) == info
@@ -113,25 +111,27 @@ async def test_stale_and_missing_records(service: CredentialService, backend: Me
     original = await service.create(kind=_KIND, source=_ENV)
     uid, version = original.id, original.updated_at
     current = await service.replace_source(uid, expected_updated_at=version, source=EnvReference("OTHER"))
-    with pytest.raises(CredentialConflictError) as stale:
+    with pytest.raises(CredentialError) as stale:
         await service.replace_source(uid, expected_updated_at=version, source=_SECRET)
     assert stale.value.error is CredentialCode.CONFLICT
-    with pytest.raises(CredentialConflictError):
+    with pytest.raises(CredentialError) as failed:
         await service.delete(uid, expected_updated_at=version)
+    assert failed.value.error is CredentialCode.CONFLICT
     assert await service.get_info(uid) == current
 
     await service.delete(uid, expected_updated_at=current.updated_at)
-    with pytest.raises(CredentialNotFoundError) as missing:
+    with pytest.raises(CredentialError) as missing:
         await service.get_info(uid)
     assert missing.value.error is CredentialCode.NOT_FOUND
-    with pytest.raises(CredentialNotFoundError) as missing:
+    with pytest.raises(CredentialError) as missing:
         await service.resolve(uid, expected_kind=_KIND)
     assert missing.value.error is CredentialCode.NOT_FOUND
-    with pytest.raises(CredentialConflictError) as stale:
+    with pytest.raises(CredentialError) as stale:
         await service.delete(uid, expected_updated_at=current.updated_at)
     assert stale.value.error is CredentialCode.CONFLICT
-    with pytest.raises(CredentialConflictError):
+    with pytest.raises(CredentialError) as failed:
         await service.replace_source(uid, expected_updated_at=current.updated_at, source=_SECRET)
+    assert failed.value.error is CredentialCode.CONFLICT
     assert backend.writes == 0
 
 
@@ -210,8 +210,9 @@ async def test_monotonic_version_on_clock_rollback(database: Database, service: 
         await CredentialRepository(session).add(credential_id=uid, kind=_KIND, value=_ENV, created_at=future)
     updated = await service.replace_source(uid, expected_updated_at=future, source=EnvReference("OTHER"))
     assert updated.updated_at == future + timedelta(microseconds=1)
-    with pytest.raises(CredentialConflictError):
+    with pytest.raises(CredentialError) as failed:
         await service.delete(uid, expected_updated_at=future)
+    assert failed.value.error is CredentialCode.CONFLICT
 
 
 async def test_failed_readback_rolls_back_writes(service: CredentialService) -> None:
@@ -222,8 +223,9 @@ async def test_failed_readback_rolls_back_writes(service: CredentialService) -> 
         pytest.raises(DatabaseOperationError),
     ):
         await service.create(kind=_KIND, source=_ENV)
-    with pytest.raises(CredentialNotFoundError):
+    with pytest.raises(CredentialError) as failed:
         await service.get_info(uid)
+    assert failed.value.error is CredentialCode.NOT_FOUND
 
     initial = await service.create(kind=_KIND, source=_ENV)
     with (
@@ -255,7 +257,7 @@ async def test_referenced_credential_cannot_be_deleted(
                     updated_at=info.updated_at,
                 )
             )
-        with pytest.raises(CredentialInUseError) as caught:
+        with pytest.raises(CredentialError) as caught:
             await service.delete(info.id, expected_updated_at=info.updated_at)
         assert caught.value.error is CredentialCode.IN_USE
         assert isinstance(caught.value.__cause__, DatabaseConstraintError)
@@ -303,8 +305,9 @@ async def test_concurrent_edit_while_waiting_for_key(startup_settings: DatabaseS
                     info.id, expected_updated_at=info.updated_at, source=EnvReference("NEWER")
                 )
                 resume.set()
-                with pytest.raises(CredentialConflictError):
+                with pytest.raises(CredentialError) as failed:
                     await pending
+                assert failed.value.error is CredentialCode.CONFLICT
             finally:
                 if not pending.done():
                     pending.cancel()

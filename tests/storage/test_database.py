@@ -18,9 +18,9 @@ from app.config.database import DatabaseSettings, PostgreSQLSettings
 from app.storage.codes import DatabaseCode
 from app.storage.database import open_database
 from app.storage.errors import (
-    DatabaseClosedError,
     DatabaseConnectionError,
     DatabaseConstraintError,
+    DatabaseError,
     DatabaseOperationError,
     DatabaseSetupError,
 )
@@ -57,7 +57,7 @@ async def test_database_lifetime(tmp_path: Path, disposed: list[AsyncEngine]) ->
             assert await second.scalar(text("SELECT id FROM notes")) == 1
 
     assert len(disposed) == 1
-    with pytest.raises(DatabaseClosedError, match="数据库资源已关闭") as failure:
+    with pytest.raises(DatabaseError, match="数据库资源已关闭") as failure:
         async with database.transaction():
             pytest.fail("资源关闭后不应重新打开连接池")
     assert failure.value.error is DatabaseCode.CLOSED

@@ -270,12 +270,13 @@ def test_debug_logs_are_separate_from_responses(tmp_path: Path) -> None:
         (b"private-marker\xff", "UnicodeDecodeError", "toml.encoding", None, None),
         (b'[logging]\nlevel = "TRACE"', "ValidationError", "config.log_level", "logging.level", 1),
         (b'[database]\npath="private-marker"', "ValidationError", "config.misplaced_sqlite_path", "database.path", 1),
-        (b"[database.sqlite]\npath=123456789", "ValidationError", "config.string", "database.sqlite.path", 1),
-        (b'[database]\nsqlite="private-marker"', "ValidationError", "config.table", "database.sqlite", 1),
+        (b"[database.sqlite]\npath=123456789", "ValidationError", "config.invalid", "database.sqlite.path", 1),
+        (b'[app]\nname=1\nprivate-marker="x"', "ValidationError", "config.invalid", "app.name", 2),
+        (b'[database]\nsqlite="private-marker"', "ValidationError", "config.invalid", "database.sqlite", 1),
         (
             b'[database.postgresql]\ndatabase="demo"\nusername="private-marker"\nschema_name="public"\npassword=""',
             "ValidationError",
-            "config.too_short",
+            "config.invalid",
             "database.postgresql.password",
             1,
         ),
@@ -326,6 +327,8 @@ def test_config_error_before_startup(
         assert "line" not in record and "column" not in record
     if code == "config.misplaced_sqlite_path":
         assert "[database.sqlite]" in record["message"]
+    if code == "config.invalid":
+        assert record["message"] == "配置项未通过校验"
 
 
 @pytest.mark.parametrize(
@@ -458,12 +461,12 @@ def test_business_diagnostics_are_only_logged_locally(tmp_path: Path) -> None:
     setup = """
 from app.stdio import server
 from app.credentials.codes import CredentialCode
-from app.credentials.errors import CredentialConflictError
+from app.credentials.errors import CredentialError
 
 original = server._dispatch
 def dispatch(method, params, app_name):
     if method == "private-method":
-        raise CredentialConflictError(
+        raise CredentialError(
             CredentialCode.CONFLICT, detail="private-detail"
         ) from RuntimeError("private-cause")
     return original(method, params, app_name)
@@ -483,7 +486,7 @@ server._dispatch = dispatch
     assert len(records) == 2
     for record in records:
         assert record["event"] == "stdio.request_failed"
-        assert record["error_type"] == "CredentialConflictError"
+        assert record["error_type"] == "CredentialError"
         assert record["error_code"] == "credential.conflict"
         assert record["error_kind"] == "conflict"
         assert record["message"] == "凭据已被修改或删除"
