@@ -82,6 +82,59 @@ def test_database_must_not_alias_index(tmp_path: Path, link: str) -> None:
     assert caught.value.error is ConfigCode.SQLITE_FILE
 
 
+def _symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (NotImplementedError, PermissionError) as exc:
+        pytest.skip(f"当前环境无法创建符号链接：{exc}")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "local.db",
+        "LOCAL.DB",
+        "credential-key-id",
+        "local.db/nested.db",
+        "LoCaL.Db/nested.db",
+        "credential-key-id/nested.db",
+    ],
+)
+def test_dangling_index_reserves_target_and_descendants(tmp_path: Path, name: str) -> None:
+    index = tmp_path / "credential-key-id"
+    _symlink(index, Path("local.db"))
+    settings = DatabaseSettings(data_dir=tmp_path, sqlite=SQLiteSettings(path=Path(name)))
+
+    with pytest.raises(ConfigError) as caught:
+        _ = settings.url
+
+    assert caught.value.error is ConfigCode.SQLITE_FILE
+    assert index.readlink() == Path("local.db")
+    assert not (tmp_path / "local.db").exists()
+
+
+@pytest.mark.parametrize("name", ["local.db.backup", "LOCAL.DB.backup"])
+def test_dangling_index_allows_unrelated_database(tmp_path: Path, name: str) -> None:
+    _symlink(tmp_path / "credential-key-id", Path("local.db"))
+    settings = DatabaseSettings(data_dir=tmp_path, sqlite=SQLiteSettings(path=Path(name)))
+
+    assert settings.url.database == str(tmp_path.resolve() / name)
+    assert not (tmp_path / name).exists()
+
+
+def test_dangling_custom_config_lock_reserves_database_path(tmp_path: Path) -> None:
+    target = tmp_path / "local.db"
+    _symlink(tmp_path / "custom.toml.lock", target)
+
+    with pytest.raises(ValidationError) as caught:
+        Settings(config_file=tmp_path / "custom.toml", database={"sqlite": {"path": target.name}})
+
+    assert startup_diagnostic(caught.value) == StartupDiagnostic(
+        ConfigCode.SQLITE_FILE, field="database.sqlite.path", error_count=1
+    )
+    assert not target.exists()
+
+
 @pytest.mark.parametrize(
     ("section", "key", "value"),
     [

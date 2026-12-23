@@ -57,6 +57,16 @@ def is_reserved_path(target: Path, config_file: Path) -> bool:
         if parts and any(parts[0].casefold() == name.casefold() for name in names):
             return True
 
+    # 保留文件可能是符号链接，即使数据库尚未创建，也要检查链接指向的路径。
+    for name in names:
+        reserved = root / name
+        if not reserved.is_symlink():
+            continue
+
+        linked = Path(str(reserved.resolve()).casefold())
+        if Path(str(target).casefold()).is_relative_to(linked):
+            return True
+
     # 已有数据库还可能通过硬链接占用同一文件。
     if target.exists():
         for name in names:
