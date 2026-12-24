@@ -10,6 +10,8 @@ from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialError
 from app.errors.base import AppError
 from app.errors.kinds import ErrorKind
+from app.inference.codes import InferenceCode
+from app.inference.errors import InferenceError
 from app.model_provider.codes import ModelCode, ProviderCode
 from app.model_provider.errors import ModelError, ModelValidationError, ProviderError
 from app.runtime.codes import RuntimeCode
@@ -22,7 +24,16 @@ from app.storage.errors import DatabaseConnectionError, DatabaseError
 
 def test_application_codes_are_unique_and_complete() -> None:
     seen: set[str] = set()
-    for enum in (RuntimeCode, ConfigCode, DatabaseCode, CredentialCode, ProviderCode, ModelCode, StdioCode):
+    for enum in (
+        RuntimeCode,
+        ConfigCode,
+        DatabaseCode,
+        CredentialCode,
+        ProviderCode,
+        ModelCode,
+        InferenceCode,
+        StdioCode,
+    ):
         # 枚举迭代会跳过别名，同一个错误码不能通过别名重复定义。
         for member in enum.__members__.values():
             assert re.fullmatch(r"[a-z][a-z0-9_]*[.][a-z][a-z0-9_]*", member.code)
@@ -38,6 +49,7 @@ def test_application_codes_are_unique_and_complete() -> None:
         (ConfigError, ValueError, DatabaseCode.SETUP_FAILED),
         (CredentialError, RuntimeError, DatabaseCode.OPERATION_FAILED),
         (ProviderError, RuntimeError, DatabaseCode.OPERATION_FAILED),
+        (InferenceError, RuntimeError, ModelCode.INVALID),
         (ModelError, RuntimeError, ProviderCode.NOT_FOUND),
         (ModelValidationError, ValueError, ProviderCode.INVALID),
         (DatabaseError, RuntimeError, RuntimeCode.HOME),

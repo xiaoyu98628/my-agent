@@ -27,6 +27,15 @@ dependencies = [
 
     # 加密与解密（提供密码学原语）
     "cryptography>=51.0.1",
+
+    # LangChain 消息、Chat Completions 适配和调用追踪控制
+    "langchain-core>=1.9.6",
+    "langchain-openai>=1.8.11",
+    "langsmith>=0.18.3",
+
+    # 模型请求的连接池和 SDK 异常
+    "httpx>=0.29.0",
+    "openai>=3.76.1",
 ]
 
 [project.scripts]

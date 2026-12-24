@@ -1,8 +1,11 @@
 """加载启动配置，装配并管理各入口共用的应用依赖。"""
 
+import asyncio
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Literal
+
+import httpx
 
 from app.config.database import DatabaseSettings
 from app.config.loader import ensure_config_file
@@ -10,6 +13,7 @@ from app.config.settings import Settings
 from app.credentials.cipher import CredentialCipher
 from app.credentials.key_store import SystemKeyStore
 from app.credentials.service import CredentialService
+from app.inference.client import ModelClient
 from app.model_provider.model_service import ModelService
 from app.model_provider.service import ProviderService
 from app.runtime.application import Application
@@ -77,7 +81,7 @@ async def open_application(
     *,
     environment: Mapping[str, str],
 ) -> AsyncGenerator[Application]:
-    """迁移完成后装配服务，装配失败或使用结束时释放数据库。"""
+    """迁移完成后装配服务，装配失败或使用结束时释放连接池和数据库。"""
     async with open_application_database(settings.database) as database:
         # 主密钥索引属于本机数据目录，与数据库类型和位置无关。
         key_store = SystemKeyStore(data_dir=settings.config_file.parent)
@@ -86,4 +90,14 @@ async def open_application(
         providers = ProviderService(database, credentials)
         models = ModelService(database, credentials)
 
-        yield Application(name=settings.app.name, credentials=credentials, providers=providers, models=models)
+        # TLS 初始化会读取证书文件。应用共享连接池，每次调用独立解析模型和凭据。
+        pool = await asyncio.to_thread(httpx.AsyncHTTPTransport, trust_env=False)
+
+        async with pool:
+            yield Application(
+                name=settings.app.name,
+                credentials=credentials,
+                providers=providers,
+                models=models,
+                inference=ModelClient(models, pool),
+            )
