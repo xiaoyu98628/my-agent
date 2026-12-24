@@ -6,7 +6,7 @@ from pathlib import Path
 
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import VARCHAR, inspect
+from sqlalchemy import VARCHAR, MetaData, inspect
 from sqlalchemy.engine import Connection
 
 from app.storage.codes import DatabaseCode
@@ -210,6 +210,30 @@ def has_only_empty_version_table(connection: Connection) -> bool:
         and inspector.get_pk_constraint("alembic_version", schema=schema)["constrained_columns"] == ["version_num"]
         and connection.exec_driver_sql(query).first() is None
     )
+
+
+def require_application_columns(
+    connection: Connection,
+    metadata: MetaData,
+) -> None:
+    """核对应用需要的表和列，允许附加列，不自动修复结构。"""
+    names = [table.name for table in metadata.tables.values()]
+
+    actual = inspect(connection).get_multi_columns(
+        filter_names=names,
+    )
+
+    for table in metadata.tables.values():
+        columns = actual.get((None, table.name), ())
+
+        available = {column["name"] for column in columns}
+
+        required = set(table.columns.keys())
+
+        if not required.issubset(available):
+            raise DatabaseSchemaError(
+                DatabaseCode.INCOMPLETE_SCHEMA,
+            )
 
 
 async def check_schema_version(database: Database) -> None:

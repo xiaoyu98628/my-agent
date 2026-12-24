@@ -29,6 +29,24 @@ def is_request_id(value: object) -> TypeGuard[RequestId]:
     return value is None or type(value) in (str, int)
 
 
+class _DuplicateFieldError(ValueError):
+    """同一 JSON 对象不允许出现重复字段。"""
+
+
+def _unique_fields(
+    pairs: list[tuple[str, object]],
+) -> dict[str, object]:
+    fields: dict[str, object] = {}
+
+    for name, value in pairs:
+        if name in fields:
+            raise _DuplicateFieldError
+
+        fields[name] = value
+
+    return fields
+
+
 def _reject_constant(_value: str) -> Never:
     raise ValueError("非法 JSON 数值")
 
@@ -47,9 +65,14 @@ def decode_request(line: bytes) -> Request | RpcCode:
     try:
         data = json.loads(
             line.decode("utf-8"),
+            object_pairs_hook=_unique_fields,
             parse_constant=_reject_constant,
             parse_float=_finite_float,
         )
+
+    except _DuplicateFieldError:
+        return RpcCode.INVALID_REQUEST
+
     except ValueError, RecursionError:
         return RpcCode.PARSE_ERROR
 

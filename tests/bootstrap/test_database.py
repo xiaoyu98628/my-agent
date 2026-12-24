@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import MetaData, text
 
 from app.bootstrap import build, model_registry
 from app.config.database import DatabaseSettings, SQLiteSettings
@@ -108,7 +108,8 @@ async def test_cancelling_startup_releases_database(startup_settings: DatabaseSe
     started = asyncio.Event()
     opened: list[Database] = []
 
-    async def pause(database: Database) -> None:
+    async def pause(database: Database, *, metadata: MetaData) -> None:
+        assert metadata.tables
         opened.append(database)
         started.set()
         await asyncio.Event().wait()
@@ -124,3 +125,34 @@ async def test_cancelling_startup_releases_database(startup_settings: DatabaseSe
             task.cancel()
     assert task.cancelled()
     await _assert_closed(opened[0])
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    ["DROP TABLE workspaces", "ALTER TABLE workspaces RENAME COLUMN name TO old_name"],
+    ids=["table", "column"],
+)
+async def test_current_revision_requires_application_columns(startup_settings: DatabaseSettings, ddl: str) -> None:
+    # 只在独立的临时库或随机 schema 中模拟版本号没变、表结构已损坏的情况。
+    async with build.open_application_database(startup_settings) as database:
+        async with database.transaction() as session:
+            await session.execute(text(ddl))
+        await check_schema_version(database)
+
+    with pytest.raises(build.StartupError) as caught:
+        async with build.open_application_database(startup_settings):
+            pytest.fail("启动检查没有发现必要表或列缺失")
+    assert caught.value.stage == "database_schema"
+    cause = caught.value.__cause__
+    assert isinstance(cause, DatabaseSchemaError)
+    assert cause.error is DatabaseCode.INCOMPLETE_SCHEMA
+
+
+async def test_extra_column_survives_startup(startup_settings: DatabaseSettings) -> None:
+    async with build.open_application_database(startup_settings) as database:
+        async with database.transaction() as session:
+            await session.execute(text("ALTER TABLE workspaces ADD COLUMN extra_note TEXT"))
+
+    async with build.open_application_database(startup_settings) as reopened:
+        async with reopened.transaction() as session:
+            await session.execute(text("SELECT extra_note FROM workspaces"))

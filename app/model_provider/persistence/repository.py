@@ -1,7 +1,5 @@
 """在当前事务内读写供应商，返回与 ORM 会话无关的配置快照。"""
 
-from collections.abc import Generator
-from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from uuid import UUID
@@ -14,19 +12,8 @@ from app.model_provider.persistence.models import Provider
 from app.model_provider.types import ProviderInfo, ProviderInput, ProviderPage
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
+from app.storage.orm.reading import reading_rows
 from app.storage.versioning import MAX_REVISION
-
-
-@contextmanager
-def _read_provider_rows() -> Generator[None]:
-    """将 ORM 读取标识、时间等字段时的解码异常限制在存储层。"""
-    try:
-        yield
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise DatabaseOperationError(
-            DatabaseCode.OPERATION_FAILED,
-            detail="供应商存储配置无效",
-        ) from exc
 
 
 def provider_info(row: Provider) -> ProviderInfo:
@@ -72,14 +59,14 @@ class ProviderRepository:
             .returning(Provider)
         )
 
-        with _read_provider_rows():
+        with reading_rows("供应商"):
             row = (await self._session.scalars(stmt)).one()
 
         return provider_info(row)
 
     async def get(self, provider_id: UUID) -> ProviderInfo | None:
         """按主键查询供应商，不加载凭据。"""
-        with _read_provider_rows():
+        with reading_rows("供应商"):
             row = await self._session.get(Provider, provider_id)
 
         return provider_info(row) if row is not None else None
@@ -100,7 +87,7 @@ class ProviderRepository:
             .limit(limit)
         )
 
-        with _read_provider_rows():
+        with reading_rows("供应商"):
             rows = (await self._session.execute(stmt)).all()
 
         items = tuple(provider_info(row) for row, _ in rows)
@@ -135,7 +122,7 @@ class ProviderRepository:
             .returning(Provider)
         )
 
-        with _read_provider_rows():
+        with reading_rows("供应商"):
             row = await self._session.scalar(stmt)
 
         return provider_info(row) if row is not None else None

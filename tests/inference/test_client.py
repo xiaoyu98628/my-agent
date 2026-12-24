@@ -21,6 +21,7 @@ from app.config.settings import Settings
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialError
 from app.credentials.types import EnvReference
+from app.inference.chat_completions import model_warning_policy
 from app.inference.chat_transport import ChatTransport
 from app.inference.client import ModelClient
 from app.inference.codes import InferenceCode
@@ -804,15 +805,98 @@ async def test_interrupted_post_still_consumes_send_attempt(app: Application, in
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_block_response_is_not_plain_text(app: Application, streaming: bool) -> None:
-    message: dict[str, object] = {"role": "assistant", "content": [{"type": "text", "text": "test"}]}
+async def test_block_response_is_not_plain_text(
+    app: Application, streaming: bool, recwarn: pytest.WarningsRecorder
+) -> None:
+    message: dict[str, object] = {"role": "assistant", "content": [{"type": "text", "text": "private-block"}]}
     response = _stream(_event(delta=message, reason="stop")) if streaming else _reply(message=message)
     client = ModelClient(app.models, httpx.MockTransport(lambda request: response))
     model_id = await _model(app)
-    with pytest.raises(InferenceError) as failed:
+    with model_warning_policy(), pytest.raises(InferenceError) as failed:
         if streaming:
             async with client.stream(model_id, [HumanMessage("test")]) as chunks:
                 _ = [part async for part in chunks]
         else:
             await client.ainvoke(model_id, [HumanMessage("test")])
     assert failed.value.error is InferenceCode.RESPONSE
+    assert not any("private-block" in str(item.message) for item in recwarn)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_http_rejected_before_credential_resolution(app: Application, streaming: bool) -> None:
+    model_id = await _model(app, auth=True)
+    provider = await app.providers.get((await app.models.get(model_id)).config.provider_id)
+    await app.providers.update(
+        provider.id,
+        config=replace(provider.config, base_url="http://example.test/v1"),
+        expected_revision=provider.revision,
+    )
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        pytest.fail("携带密钥的 HTTP 请求不得到达传输层")
+
+    client = ModelClient(app.models, httpx.MockTransport(unexpected))
+    with patch.object(app.credentials, "resolve", wraps=app.credentials.resolve) as resolve:
+        with pytest.raises(InferenceError) as caught:
+            if streaming:
+                async with client.stream(model_id, [HumanMessage("test")]) as chunks:
+                    _ = [part async for part in chunks]
+            else:
+                await client.ainvoke(model_id, [HumanMessage("test")])
+        assert caught.value.error is InferenceCode.INVALID
+        resolve.assert_not_awaited()
+
+
+async def test_http_anonymous_request_has_no_authorization_header(app: Application) -> None:
+    model_id = await _model(app)
+    provider = await app.providers.get((await app.models.get(model_id)).config.provider_id)
+    await app.providers.update(
+        provider.id,
+        config=replace(provider.config, base_url="http://example.test/v1"),
+        expected_revision=provider.revision,
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.scheme == "http"
+        assert "authorization" not in request.headers
+        return _reply()
+
+    client = ModelClient(app.models, httpx.MockTransport(respond))
+    reply = await client.ainvoke(model_id, [HumanMessage("test")])
+    assert reply.content == "好"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("count", [-1, "private-usage-marker"], ids=["negative", "malformed"])
+async def test_invalid_usage_is_rejected_without_logging_response(
+    app: Application, streaming: bool, count: int | str, recwarn: pytest.WarningsRecorder
+) -> None:
+    usage = {**_USAGE, "prompt_tokens": count}
+    if streaming:
+        data = {**_BASE, "object": "chat.completion.chunk", "choices": [], "usage": usage}
+        tail = f"data: {json.dumps(data)}\n\n".encode()
+        response = _stream(_event("ok"), _event(reason="stop"), tail)
+    else:
+        response = httpx.Response(200, json={**_reply().json(), "usage": usage})
+
+    client = ModelClient(app.models, httpx.MockTransport(lambda request: response))
+    model_id = await _model(app)
+    with model_warning_policy(), pytest.raises(InferenceError) as caught:
+        if streaming:
+            async with client.stream(model_id, [HumanMessage("test")]) as chunks:
+                _ = [part async for part in chunks]
+        else:
+            await client.ainvoke(model_id, [HumanMessage("test")])
+    assert caught.value.error is InferenceCode.RESPONSE
+    assert not any("private-usage-marker" in str(item.message) for item in recwarn)
+
+
+@pytest.mark.parametrize("missing", list(_USAGE))
+async def test_missing_usage_field_does_not_invent_counts(app: Application, missing: str) -> None:
+    usage = {key: count for key, count in _USAGE.items() if key != missing}
+    response = httpx.Response(200, json={**_reply().json(), "usage": usage})
+    client = ModelClient(app.models, httpx.MockTransport(lambda request: response))
+    reply = await client.ainvoke(await _model(app), [HumanMessage("test")])
+    assert reply.content == "好"
+    assert reply.usage_metadata is None
+    assert all(reply.response_metadata["token_usage"][key] == count for key, count in usage.items())

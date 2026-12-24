@@ -152,6 +152,7 @@ def create_database_engine(
             )
 
         Path(url.database).parent.mkdir(
+            mode=0o700,
             parents=True,
             exist_ok=True,
         )

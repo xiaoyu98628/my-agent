@@ -48,14 +48,33 @@ async def wait_for_cleanup[T](
         try:
             # wait 只取消等待动作，避免把宿主的取消再次传递给正在清理的任务。
             await asyncio.wait((future,))
+
         except asyncio.CancelledError as exc:
             if cancellation is None:
                 cancellation = exc
 
-    if cancellation is not None and primary is None:
-        if not future.cancelled() and (error := future.exception()) is not None:
-            cancellation.add_note(f"清理失败（{type(error).__name__}）")
+    # 有原始异常且清理成功时，由外层继续传播原异常。
+    pending = primary if primary is not None else cancellation
 
-        raise cancellation
+    if pending is None:
+        return future.result()
+
+    if future.cancelled():
+        pending.add_note("清理任务被取消")
+        raise pending
+
+    error = future.exception()
+
+    if error is not None:
+        if not isinstance(error, Exception) or isinstance(error, MemoryError):
+            raise error
+
+        if error is not pending:
+            pending.add_note(f"清理失败（{type(error).__name__}）")
+
+        raise pending
+
+    if primary is None:
+        raise pending
 
     return future.result()

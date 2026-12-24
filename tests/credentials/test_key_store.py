@@ -1,6 +1,7 @@
 """通过内存密钥库和临时数据目录验证主密钥的初始化、读取、故障保护和并发行为。"""
 
 import asyncio
+import os
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -55,6 +56,8 @@ def test_lazy_creation_and_reopen(tmp_path: Path, backend: MemoryKeyring) -> Non
     generate.assert_called_once_with(32)
     assert key.material == _MATERIAL
     assert backend.entries == {_ENTRY: _MATERIAL.hex()}
+    if os.name == "posix":
+        assert directory.stat().st_mode & 0o077 == 0
     assert (directory / _INDEX).read_bytes() == _KEY_ID.encode("ascii")
 
     reopened = SystemKeyStore(directory, backend_factory=factory)

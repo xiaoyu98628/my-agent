@@ -14,10 +14,12 @@ from app.credentials.types import (
     EncryptedSecret,
     EnvReference,
     StoredCredential,
+    check_encrypted_metadata,
     encode_credential_kind,
 )
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
+from app.storage.orm.reading import reading_rows
 from app.storage.versioning import MAX_REVISION
 
 # 创建、查询和替换共用同一份元信息列清单，避免 RETURNING 带回密文。
@@ -68,6 +70,29 @@ def _check_stored_kind(kind: str) -> None:
         ) from exc
 
 
+def _check_source_metadata(info: CredentialInfo) -> None:
+    """校验凭据来源与存储字段是否一致，不额外读取密文。"""
+    try:
+        match info.source, info.env_name, info.key_id, info.format_version:
+            case "env", str(name), None, None:
+                EnvReference(name)
+
+            case "encrypted", None, str(key), int(version):
+                check_encrypted_metadata(key, version)
+
+            case _:
+                raise DatabaseOperationError(
+                    DatabaseCode.OPERATION_FAILED,
+                    detail="凭据来源与存储字段不一致",
+                )
+
+    except CredentialValidationError as exc:
+        raise DatabaseOperationError(
+            DatabaseCode.OPERATION_FAILED,
+            detail="凭据存储数据无效",
+        ) from exc
+
+
 class CredentialRepository:
     """绑定当前业务操作的 Session，提交和回滚由调用方负责。"""
 
@@ -97,15 +122,19 @@ class CredentialRepository:
             .returning(*_INFO_COLUMNS)
         )
 
-        row = (await self._session.execute(stmt)).mappings().one()
+        with reading_rows("凭据"):
+            row = (await self._session.execute(stmt)).mappings().one()
 
         return CredentialInfo(**row)
 
     async def get_info(self, credential_id: UUID) -> CredentialInfo | None:
         """按标识读取元信息，不加载密文。"""
-        stmt = select(*_INFO_COLUMNS).where(Credential.id == credential_id)
+        stmt = select(*_INFO_COLUMNS).where(
+            Credential.id == credential_id,
+        )
 
-        row = (await self._session.execute(stmt)).mappings().one_or_none()
+        with reading_rows("凭据"):
+            row = (await self._session.execute(stmt)).mappings().one_or_none()
 
         if row is None:
             return None
@@ -113,6 +142,7 @@ class CredentialRepository:
         info = CredentialInfo(**row)
 
         _check_stored_kind(info.kind)
+        _check_source_metadata(info)
 
         return info
 
@@ -128,7 +158,8 @@ class CredentialRepository:
             Credential.revision,
         ).where(Credential.id == credential_id)
 
-        row = (await self._session.execute(stmt)).one_or_none()
+        with reading_rows("凭据"):
+            row = (await self._session.execute(stmt)).one_or_none()
 
         if row is None:
             return None
@@ -192,7 +223,8 @@ class CredentialRepository:
             .returning(*_INFO_COLUMNS)
         )
 
-        row = (await self._session.execute(stmt)).mappings().one_or_none()
+        with reading_rows("凭据"):
+            row = (await self._session.execute(stmt)).mappings().one_or_none()
 
         return CredentialInfo(**row) if row is not None else None
 

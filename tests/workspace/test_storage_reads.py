@@ -1,4 +1,4 @@
-"""验证坏 JSON 在详情、当前页和下一页的错误边界。"""
+"""验证工作区和分组读取损坏字段时的错误边界与分页隔离。"""
 
 from pathlib import Path
 
@@ -75,3 +75,35 @@ async def test_invalid_directory_shape_is_rejected_on_its_own_page(database: Dat
     with pytest.raises(DatabaseOperationError) as failure:
         await service.list_workspaces(offset=page.next_offset)
     assert failure.value.error is DatabaseCode.OPERATION_FAILED
+
+
+async def test_invalid_stored_group_name(database: Database) -> None:
+    service = WorkspaceService(database)
+    await service.create_group("正常")
+    async with database.transaction() as session:
+        await session.execute(text("UPDATE workspace_groups SET name = :name"), {"name": "\t"})
+
+    with pytest.raises(DatabaseOperationError) as caught:
+        await service.list_groups()
+    assert caught.value.error is DatabaseCode.OPERATION_FAILED
+
+
+@pytest.mark.parametrize("group", [True, False], ids=["group", "workspace"])
+async def test_sqlite_timestamp_decode_failure(tmp_path: Path, group: bool) -> None:
+    async with open_application_database(DatabaseSettings(data_dir=tmp_path)) as database:
+        service = WorkspaceService(database)
+        await service.create_group("分组")
+        workspace = await service.create(WorkspaceInput(name="工作区"))
+        async with database.transaction() as session:
+            if group:
+                await session.execute(text("UPDATE workspace_groups SET updated_at = 'invalid-time'"))
+            else:
+                await session.execute(text("UPDATE workspaces SET created_at = X'FF'"))
+
+        with pytest.raises(DatabaseOperationError) as caught:
+            if group:
+                await service.list_groups()
+            else:
+                await service.get(workspace.id)
+        assert caught.value.error is DatabaseCode.OPERATION_FAILED
+        assert "invalid-time" not in str(caught.value)

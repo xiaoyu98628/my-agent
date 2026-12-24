@@ -1,5 +1,7 @@
 """验证配置初始化、文件保护和配置来源。"""
 
+import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from importlib.resources import files
 from pathlib import Path
@@ -78,3 +80,17 @@ def test_concurrent_initialization(tmp_path: Path) -> None:
 
     assert all(item == results[0] for item in results)
     assert path.read_bytes() == files("app.config").joinpath("deploy", "config.toml").read_bytes()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="仅验证 POSIX 文件权限")
+def test_private_first_run_preserves_existing_permissions(tmp_path: Path) -> None:
+    path = tmp_path / "state" / "config.toml"
+    ensure_config_file(path)
+    assert stat.S_IMODE(path.parent.stat().st_mode) & 0o077 == 0
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    path.parent.chmod(0o750)
+    path.chmod(0o640)
+    ensure_config_file(path)
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o750
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640

@@ -4,6 +4,7 @@ from threading import Lock
 
 from alembic import command
 from alembic.config import Config
+from sqlalchemy import MetaData
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError, DisconnectionError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -20,6 +21,7 @@ from app.storage.schema import (
     is_empty_sqlite_database,
     load_migration_history,
     read_schema_version,
+    require_application_columns,
 )
 
 # Alembic 的环境代理由进程共享，避免不同库的升级命令在同一进程内交错。
@@ -112,10 +114,24 @@ def _ensure_schema(
     ).require_current()
 
 
-async def ensure_database_schema(database: Database) -> None:
+async def ensure_database_schema(
+    database: Database,
+    *,
+    metadata: MetaData | None = None,
+) -> None:
     """在业务服务启动前准备数据库，失败时回滚本次迁移。"""
     history = await load_migration_history()
 
     async with database.transaction() as session:
         connection = await acquire_migration_connection(session)
-        await connection.run_sync(_ensure_schema, history)
+
+        await connection.run_sync(
+            _ensure_schema,
+            history,
+        )
+
+        if metadata is not None:
+            await connection.run_sync(
+                require_application_columns,
+                metadata,
+            )

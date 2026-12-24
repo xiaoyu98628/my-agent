@@ -1,5 +1,6 @@
 """把运行配置映射到 LangChain 的 Chat Completions 客户端。"""
 
+import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext
 
@@ -18,6 +19,15 @@ from app.model_provider.parameters import ModelParameters
 from app.runtime.resources import preserve_primary_error
 
 type Authorize = Callable[[PreparedRuntime], Awaitable[AuthorizedRuntime]]
+
+
+_STATUS_CODES = {
+    400: InferenceCode.INVALID,
+    401: InferenceCode.AUTH,
+    403: InferenceCode.DENIED,
+    422: InferenceCode.INVALID,
+    429: InferenceCode.LIMIT,
+}
 
 
 def validate(prepared: PreparedRuntime, *, streaming: bool) -> None:
@@ -91,26 +101,36 @@ def _build(prepared: PreparedRuntime, http: httpx.AsyncClient) -> ChatOpenAI:
 
 @contextmanager
 def _sdk_call() -> Generator[None]:
-    # 响应解析可能带出原始报文，异常转换只包住 SDK，不包住调用方的消费逻辑。
+    """转换 SDK 异常，避免原始响应内容进入公开错误。"""
     try:
         with tracing_context(enabled=False):
             yield
+
+    except UserWarning as exc:
+        if not str(exc).startswith("Pydantic serializer warnings:"):
+            raise
+
+        raise InferenceError(InferenceCode.RESPONSE) from None
+
     except openai.APITimeoutError, httpx.TimeoutException, TimeoutError:
         raise InferenceError(InferenceCode.TIMEOUT) from None
-    except openai.AuthenticationError:
-        raise InferenceError(InferenceCode.AUTH) from None
-    except openai.PermissionDeniedError:
-        raise InferenceError(InferenceCode.DENIED) from None
-    except openai.RateLimitError:
-        raise InferenceError(InferenceCode.LIMIT) from None
-    except openai.BadRequestError, openai.UnprocessableEntityError:
-        raise InferenceError(InferenceCode.INVALID) from None
+
+    except openai.APIStatusError as exc:
+        code = _STATUS_CODES.get(
+            exc.status_code,
+            InferenceCode.UNAVAILABLE,
+        )
+        raise InferenceError(code) from None
+
     except IncompleteStreamError:
         raise InferenceError(InferenceCode.INCOMPLETE) from None
+
     except ModelRefusalError:
         raise InferenceError(InferenceCode.REFUSED) from None
+
     except openai.OpenAIError, httpx.HTTPError:
         raise InferenceError(InferenceCode.UNAVAILABLE) from None
+
     except ValueError, KeyError, TypeError, IndexError, AttributeError:
         raise InferenceError(InferenceCode.RESPONSE) from None
 
@@ -132,6 +152,24 @@ async def _open_chat(
         transport.bind(runtime)
 
         yield chat
+
+
+def _check_usage(message: AIMessage) -> None:
+    """校验 SDK 归一化后的 Token 用量，允许供应商不提供统计。"""
+    usage = message.usage_metadata
+
+    if usage is None:
+        return
+
+    counts = (
+        usage["input_tokens"],
+        usage["output_tokens"],
+        usage["total_tokens"],
+    )
+
+    for count in counts:
+        if type(count) is not int or count < 0:
+            raise InferenceError(InferenceCode.RESPONSE)
 
 
 def _check_response(message: AIMessage, *, had_text: bool = False) -> bool:
@@ -158,6 +196,8 @@ def _check_response(message: AIMessage, *, had_text: bool = False) -> bool:
 
     if not isinstance(message.content, str):
         raise InferenceError(InferenceCode.RESPONSE)
+
+    _check_usage(message)
 
     if reason is None and isinstance(message, AIMessageChunk):
         return False
@@ -187,6 +227,22 @@ async def ainvoke(
 
         if not _check_response(reply):
             raise InferenceError(InferenceCode.INCOMPLETE)
+
+        # SDK 可能为缺失的用量字段补零或计算总数。
+        # 保留响应元数据中的统计信息，字段不完整时不提供汇总用量。
+        raw = reply.response_metadata.get("token_usage")
+
+        if isinstance(raw, dict):
+            fields = (
+                "prompt_tokens",
+                "completion_tokens",
+                "total_tokens",
+            )
+
+            if any(raw.get(name) is None for name in fields):
+                return reply.model_copy(
+                    update={"usage_metadata": None},
+                )
 
         return reply
 
@@ -249,3 +305,17 @@ def astream(
     validate(prepared, streaming=True)
 
     return _stream(prepared, pool, messages, authorize)
+
+
+@contextmanager
+def model_warning_policy() -> Generator[None]:
+    """在独立进程的事件循环外安装模型响应警告策略。"""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "error",
+            # SDK 序列化任意异常字段时都可能带出原始值，不能只过滤正文。
+            message=r"(?s)^Pydantic serializer warnings:.*PydanticSerializationUnexpectedValue",
+            category=UserWarning,
+            module=r"^pydantic\.main$",
+        )
+        yield

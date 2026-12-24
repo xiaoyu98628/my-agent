@@ -2,10 +2,11 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from uuid import uuid7
 
 import pytest
-from sqlalchemy import event, func, insert, select, update
+from sqlalchemy import event, func, insert, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import undefer
@@ -353,3 +354,30 @@ async def test_two_writers_cannot_replace_the_same_snapshot(startup_settings: Da
             repo = CredentialRepository(session)
             assert await repo.get_info(snapshot.id) == winner
             assert await repo.get_for_use(snapshot.id) == (StoredCredential(snapshot.id, snapshot.kind, expected), 2)
+
+
+@pytest.mark.parametrize("value", [_ENV, _SECRET], ids=["env", "encrypted"])
+async def test_metadata_rejects_invalid_source_name(database: Database, value: CredentialValue) -> None:
+    info = await _create(database, value)
+    column = Credential.env_name if isinstance(value, EnvReference) else Credential.key_id
+    async with database.transaction() as session:
+        await session.execute(update(Credential).where(Credential.id == info.id).values({column: "\tprivate-marker"}))
+
+    with pytest.raises(DatabaseOperationError) as caught:
+        async with database.transaction() as session:
+            await CredentialRepository(session).get_info(info.id)
+    assert caught.value.error is DatabaseCode.OPERATION_FAILED
+    assert isinstance(caught.value.__cause__, CredentialValidationError)
+    assert "private-marker" not in str(caught.value)
+
+
+async def test_sqlite_invalid_metadata_timestamp(tmp_path: Path) -> None:
+    async with open_application_database(DatabaseSettings(data_dir=tmp_path)) as database:
+        info = await _create(database)
+        async with database.transaction() as session:
+            await session.execute(text("UPDATE credentials SET created_at = 'invalid-time'"))
+        with pytest.raises(DatabaseOperationError) as caught:
+            async with database.transaction() as session:
+                await CredentialRepository(session).get_info(info.id)
+        assert caught.value.error is DatabaseCode.OPERATION_FAILED
+        assert "invalid-time" not in str(caught.value)

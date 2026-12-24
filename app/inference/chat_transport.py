@@ -13,13 +13,22 @@ from app.model_provider.model_types import AuthorizedRuntime, PreparedRuntime
 class ChatTransport(httpx.AsyncBaseTransport):
     """借用应用连接池。绑定本次授权之前禁止发送，包括匿名请求。"""
 
-    def __init__(self, pool: httpx.AsyncBaseTransport, prepared: PreparedRuntime) -> None:
+    def __init__(
+        self,
+        pool: httpx.AsyncBaseTransport,
+        prepared: PreparedRuntime,
+    ) -> None:
         self._pool = pool
         self._prepared = prepared
+
         try:
             self._url = httpx.URL(prepared.provider.config.base_url.rstrip("/") + "/chat/completions")
         except httpx.InvalidURL:
             raise InferenceError(InferenceCode.INVALID) from None
+
+        # 携带密钥的请求必须在读取凭据前确认使用加密传输。
+        if prepared.provider.config.auth_type == "api_key" and self._url.scheme != "https":
+            raise InferenceError(InferenceCode.INVALID)
 
         self._sent = False
         self._runtime: AuthorizedRuntime | None = None

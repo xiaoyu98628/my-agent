@@ -58,6 +58,22 @@ class EnvReference:
             raise CredentialValidationError(CredentialCode.ENV_NAME_INVALID)
 
 
+def check_encrypted_metadata(
+    key_id: str,
+    format_version: int,
+) -> None:
+    """校验无需读取密文即可确认的密钥标识和格式版本。"""
+    _encode_name(
+        key_id,
+        CredentialCode.KEY_NAME_INVALID,
+    )
+
+    if type(format_version) is not int or not 1 <= format_version <= 2_147_483_647:
+        raise CredentialValidationError(
+            CredentialCode.VERSION_INVALID,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class EncryptedSecret:
     """保存已加密的凭据及其解密所需的密钥标识和格式版本。"""
@@ -67,16 +83,15 @@ class EncryptedSecret:
     sealed_secret: bytes = field(repr=False)
 
     def __post_init__(self) -> None:
-        _encode_name(
+        check_encrypted_metadata(
             self.key_id,
-            CredentialCode.KEY_NAME_INVALID,
+            self.format_version,
         )
 
-        if type(self.format_version) is not int or not 1 <= self.format_version <= 2_147_483_647:
-            raise CredentialValidationError(CredentialCode.VERSION_INVALID)
-
         if not isinstance(self.sealed_secret, bytes) or not self.sealed_secret:
-            raise CredentialValidationError(CredentialCode.SEALED_INVALID)
+            raise CredentialValidationError(
+                CredentialCode.SEALED_INVALID,
+            )
 
 
 type CredentialInput = EnvReference | SecretStr

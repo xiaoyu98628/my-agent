@@ -1,7 +1,5 @@
 """在当前事务内读写模型配置，负责 JSON 转换和可选模型筛选。"""
 
-from collections.abc import Generator
-from contextlib import contextmanager
 from datetime import datetime
 from uuid import UUID
 
@@ -18,6 +16,7 @@ from app.model_provider.persistence.repository import provider_info
 from app.model_provider.types import ProviderInfo
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
+from app.storage.orm.reading import reading_rows
 from app.storage.versioning import MAX_REVISION
 
 
@@ -36,18 +35,6 @@ def _fields(config: ModelInput) -> dict[str, object]:
         # 区分未提供的参数与显式清空的参数，保留 0、空数组和 null。
         "default_parameters": params.model_dump(mode="json", exclude_unset=True) if params is not None else None,
     }
-
-
-@contextmanager
-def _read_model_rows() -> Generator[None]:
-    """仅在 ORM 读取结果时转换 JSON 等字段的解码错误。"""
-    try:
-        yield
-    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
-        raise DatabaseOperationError(
-            DatabaseCode.OPERATION_FAILED,
-            detail="模型存储配置无效",
-        ) from exc
 
 
 def _info(row: Model) -> ModelInfo:
@@ -93,14 +80,14 @@ class ModelRepository:
         """创建模型并返回写入后的快照。"""
         stmt = insert(Model).values(id=model_id, created_at=now, updated_at=now, **_fields(config)).returning(Model)
 
-        with _read_model_rows():
+        with reading_rows("模型"):
             row = (await self._session.scalars(stmt)).one()
 
         return _info(row)
 
     async def get(self, model_id: UUID) -> ModelInfo | None:
         """按主键查询，包含已停用的模型。"""
-        with _read_model_rows():
+        with reading_rows("模型"):
             row = await self._session.get(Model, model_id)
 
         return _info(row) if row is not None else None
@@ -112,7 +99,7 @@ class ModelRepository:
         """一次读取模型及其供应商，不查询凭据内容。"""
         stmt = select(Model, Provider).outerjoin(Provider, Provider.id == Model.provider_id).where(Model.id == model_id)
 
-        with _read_model_rows():
+        with reading_rows("模型"):
             row = (await self._session.execute(stmt)).one_or_none()
 
         if row is None:
@@ -175,7 +162,7 @@ class ModelRepository:
         page = ids.order_by(Model.id).limit(limit + 1).subquery()
         stmt = select(Model, func.count().over()).join(page, page.c.id == Model.id).order_by(Model.id).limit(limit)
 
-        with _read_model_rows():
+        with reading_rows("模型"):
             rows = (await self._session.execute(stmt)).all()
 
         items = tuple(_info(row) for row, _ in rows)
@@ -241,7 +228,7 @@ class ModelRepository:
             .returning(Model)
         )
 
-        with _read_model_rows():
+        with reading_rows("模型"):
             row = await self._session.scalar(stmt)
 
         return _info(row) if row is not None else None

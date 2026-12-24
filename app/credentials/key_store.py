@@ -192,6 +192,7 @@ class SystemKeyStore:
     def _current(self) -> MasterKey:
         try:
             self._index.parent.mkdir(
+                mode=0o700,
                 parents=True,
                 exist_ok=True,
             )

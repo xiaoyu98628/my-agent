@@ -66,7 +66,7 @@ async def open_application_database(
 ) -> AsyncGenerator[Database]:
     """在交出数据库前完成连接检查和自动迁移，退出时释放连接池。"""
     # 数据库已是最新版本时会跳过迁移，仍需加载全部模型以识别外键引用。
-    load_model_metadata()
+    metadata = load_model_metadata()
 
     async with AsyncExitStack() as stack:
         try:
@@ -75,7 +75,10 @@ async def open_application_database(
             raise StartupError("database_open") from exc
 
         try:
-            await ensure_database_schema(database)
+            await ensure_database_schema(
+                database,
+                metadata=metadata,
+            )
         except DatabaseError as exc:
             raise StartupError("database_schema") from exc
 

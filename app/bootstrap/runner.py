@@ -15,6 +15,7 @@ from app.bootstrap.diagnostics import startup_diagnostic
 from app.bootstrap.logging import configure_logging
 from app.config.settings import Settings
 from app.errors.base import AppError
+from app.inference.chat_completions import model_warning_policy
 from app.runtime.codes import RuntimeCode
 from app.runtime.resources import wait_for_cleanup
 
@@ -104,7 +105,8 @@ def run_process(
         settings = load_startup_settings()
         app_logger.setLevel(settings.logging.level)
 
-        return asyncio.run(_run_entry(settings, entry, environment))
+        with model_warning_policy():
+            return asyncio.run(_run_entry(settings, entry, environment))
 
     except KeyboardInterrupt:
         return 130

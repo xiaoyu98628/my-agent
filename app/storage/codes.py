@@ -40,6 +40,11 @@ class DatabaseCode(ErrorCode):
     NONLINEAR_HISTORY = "database.nonlinear_history", ErrorKind.INTERNAL, "应用迁移历史必须为单条线性版本链"
     SCRIPT_LOAD_FAILED = "database.script_load_failed", ErrorKind.INTERNAL, "无法加载应用的迁移脚本"
 
+    INCOMPLETE_SCHEMA = (
+        "database.incomplete_schema",
+        ErrorKind.FAILED_PRECONDITION,
+        "缺少应用所需的数据表或列，请检查数据库结构",
+    )
     MISSING_REVISION = (
         "database.missing_revision",
         ErrorKind.FAILED_PRECONDITION,

@@ -55,7 +55,7 @@ class ModelClient:
         *,
         overrides: ModelParameters | None = None,
     ) -> AIMessage:
-        """等待完整回复，保留供应商实际返回的用量。"""
+        """等待完整回复，仅为字段齐全的用量提供汇总统计。"""
         texts = _text_messages(messages)
         prepared = await self._models.prepare(model_id, overrides=overrides)
 
@@ -74,7 +74,10 @@ class ModelClient:
         *,
         overrides: ModelParameters | None = None,
     ) -> AsyncGenerator[AsyncIterator[AIMessageChunk]]:
-        """仅自然读完表示成功。提前退出上下文会关闭响应，不会补发请求。"""
+        """自然读完表示成功，提前退出会关闭响应，不会补发请求。
+
+        分片用量由 SDK 归一化，不能用于费用结算。
+        """
         texts = _text_messages(messages)
         prepared = await self._models.prepare(model_id, overrides=overrides)
 

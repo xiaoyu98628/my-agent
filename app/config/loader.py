@@ -30,7 +30,11 @@ def ensure_config_file(path: Path) -> None:
     if path.exists() or path.is_symlink():
         return
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(
+        mode=0o700,
+        parents=True,
+        exist_ok=True,
+    )
 
     with FileLock(f"{path}.lock", timeout=10):
         if path.exists() or path.is_symlink():
@@ -40,7 +44,10 @@ def ensure_config_file(path: Path) -> None:
 
         with TemporaryDirectory(dir=path.parent) as directory:
             temporary = Path(directory) / path.name
+
+            # 在私有临时目录中设置好权限，再发布配置。
             temporary.write_bytes(template.read_bytes())
+            temporary.chmod(0o600)
 
             # 仅当目标不存在时创建，避免覆盖其他程序刚写入的配置。
             try:

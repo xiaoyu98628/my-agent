@@ -1,6 +1,7 @@
 """验证 SQLite 引擎、PostgreSQL 连接参数及显式启用的 PostgreSQL 测试连接。"""
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -63,6 +64,8 @@ async def engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
 async def test_sqlite_opens_lazily(engine: AsyncEngine, tmp_path: Path) -> None:
     target = tmp_path / "nested" / "agent.sqlite3"
     assert target.parent.is_dir()
+    if os.name == "posix":
+        assert target.parent.stat().st_mode & 0o077 == 0
     assert not target.exists()
 
     async with engine.connect() as connection:

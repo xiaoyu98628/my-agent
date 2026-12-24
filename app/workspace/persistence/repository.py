@@ -1,7 +1,5 @@
 """在调用方的事务中维护工作区和分组，所有版本递增均由数据库完成。"""
 
-from collections.abc import Generator
-from contextlib import contextmanager
 from datetime import datetime
 from uuid import UUID
 
@@ -11,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.storage.codes import DatabaseCode
 from app.storage.engine import SQLITE_BEGIN_IMMEDIATE
 from app.storage.errors import DatabaseOperationError
+from app.storage.orm.reading import reading_rows
 from app.storage.versioning import MAX_REVISION
 from app.workspace.codes import WorkspaceCode
 from app.workspace.errors import WorkspaceValidationError
@@ -21,10 +20,20 @@ from app.workspace.types import (
     WorkspaceInput,
     WorkspacePage,
     WorkspaceView,
+    check_name,
 )
 
 
 def _group(row: WorkspaceGroup) -> GroupInfo:
+    try:
+        check_name(row.name)
+
+    except WorkspaceValidationError as exc:
+        raise DatabaseOperationError(
+            DatabaseCode.OPERATION_FAILED,
+            detail="工作区分组存储数据无效",
+        ) from exc
+
     return GroupInfo(
         id=row.id,
         name=row.name,
@@ -41,20 +50,6 @@ def _fields(config: WorkspaceInput) -> dict[str, object]:
         "root_path": config.root_path,
         "additional_paths": list(config.additional_paths),
     }
-
-
-@contextmanager
-def _read_workspace_rows() -> Generator[None]:
-    """仅转换加载工作区记录时的解码错误，不包围参数校验和业务操作。"""
-    try:
-        yield
-
-    except ValueError as exc:
-        # JSON 中的超长整数可能让解码器直接抛出 ValueError。
-        raise DatabaseOperationError(
-            DatabaseCode.OPERATION_FAILED,
-            detail="工作区存储配置无效",
-        ) from exc
 
 
 def _workspace(row: Workspace) -> WorkspaceInfo:
@@ -112,7 +107,8 @@ class WorkspaceRepository:
             .returning(WorkspaceGroup)
         )
 
-        row = (await self._session.scalars(stmt)).one()
+        with reading_rows("工作区分组"):
+            row = (await self._session.scalars(stmt)).one()
 
         return _group(row)
 
@@ -128,7 +124,8 @@ class WorkspaceRepository:
         if after_id is not None:
             stmt = stmt.where(WorkspaceGroup.id > after_id)
 
-        rows = await self._session.scalars(stmt)
+        with reading_rows("工作区分组"):
+            rows = (await self._session.scalars(stmt)).all()
 
         return tuple(_group(row) for row in rows)
 
@@ -156,7 +153,8 @@ class WorkspaceRepository:
             .returning(WorkspaceGroup)
         )
 
-        row = await self._session.scalar(stmt)
+        with reading_rows("工作区分组"):
+            row = await self._session.scalar(stmt)
 
         return _group(row) if row is not None else None
 
@@ -238,13 +236,14 @@ class WorkspaceRepository:
             .returning(Workspace)
         )
 
-        row = (await self._session.scalars(stmt)).one()
+        with reading_rows("工作区"):
+            row = (await self._session.scalars(stmt)).one()
 
         return _workspace(row)
 
     async def get(self, workspace_id: UUID) -> WorkspaceInfo | None:
         """按 ID 查询，包含回收站中的记录。"""
-        with _read_workspace_rows():
+        with reading_rows("工作区"):
             row = await self._session.get(Workspace, workspace_id)
 
         return _workspace(row) if row is not None else None
@@ -290,7 +289,7 @@ class WorkspaceRepository:
             .limit(limit)
         )
 
-        with _read_workspace_rows():
+        with reading_rows("工作区"):
             rows = (await self._session.execute(stmt)).all()
 
         if not rows:
@@ -331,6 +330,7 @@ class WorkspaceRepository:
             .returning(Workspace)
         )
 
-        row = await self._session.scalar(stmt)
+        with reading_rows("工作区"):
+            row = await self._session.scalar(stmt)
 
         return _workspace(row) if row is not None else None
