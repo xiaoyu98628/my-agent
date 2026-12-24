@@ -1,5 +1,6 @@
 """验证 stdio 的消息处理、错误恢复和大小边界。"""
 
+import asyncio
 import json
 from asyncio import CancelledError
 from collections.abc import Buffer
@@ -10,19 +11,25 @@ import pytest
 
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialError
-from app.stdio import server
 from app.stdio.codes import RpcCode, StdioCode
 from app.stdio.errors import MessageTooLargeError, StdioError
+from app.stdio.router import Router
 from app.stdio.server import serve
+from app.stdio.transport import StreamTransport
 
 _INFO = b'{"jsonrpc":"2.0","id":1,"method":"system.info"}\n'
 _LIMIT = 1024 * 1024
 
 
+def _run(reader: BytesIO, writer: BytesIO, *, app_name: str) -> None:
+    router = Router(app_name=app_name)
+    asyncio.run(serve(StreamTransport(reader, writer), handler=router.dispatch))
+
+
 def _exchange(data: bytes) -> bytes:
     reader = BytesIO(data)
     writer = BytesIO()
-    serve(reader, writer, app_name="测试助手")
+    _run(reader, writer, app_name="测试助手")
     assert not reader.closed and not writer.closed
     return writer.getvalue()
 
@@ -37,6 +44,9 @@ def test_rpc_codes_have_unique_numbers_and_fixed_public_messages() -> None:
         -32601: "Method not found",
         -32602: "Invalid params",
         -32603: "Internal error",
+        -32001: "Server busy",
+        -32002: "Request cancelled",
+        -32003: "Request timed out",
     }
 
 
@@ -59,8 +69,8 @@ def test_no_response() -> None:
 @pytest.mark.parametrize("failure", [MemoryError, CancelledError, KeyboardInterrupt])
 def test_dispatch_does_not_swallow_fatal_errors_or_cancellation(failure: type[BaseException]) -> None:
     writer = BytesIO()
-    with patch.object(server, "_dispatch", side_effect=failure), pytest.raises(failure):
-        serve(BytesIO(_INFO), writer, app_name="test")
+    with patch.object(Router, "dispatch", side_effect=failure), pytest.raises(failure):
+        _run(BytesIO(_INFO), writer, app_name="test")
 
     assert writer.getvalue() == b""
 
@@ -71,7 +81,7 @@ def test_credential_error_keeps_diagnostics_private(code: CredentialCode, caplog
     error = CredentialError(code, detail="private-credential-marker")
     error.add_note("private-note-marker")
     error.__cause__ = ValueError("private-cause-marker")
-    with patch.object(server, "_dispatch", side_effect=error):
+    with patch.object(Router, "dispatch", side_effect=error):
         output = _exchange(_INFO)
 
     response = json.loads(output)
@@ -91,6 +101,8 @@ def test_credential_error_keeps_diagnostics_private(code: CredentialCode, caplog
         (b"\xff", -32700, None),
         (b"bad-json", -32700, None),
         (b"NaN", -32700, None),
+        (b'{"jsonrpc":"2.0","method":"system.info","params":{"x":-Infinity}}', -32700, None),
+        (b'{"jsonrpc":"2.0","method":"system.info","params":{"x":1e999}}', -32700, None),
         (b"[]", -32600, None),
         (b'{"jsonrpc":"2.0","id":true,"method":"system.info"}', -32600, None),
         (b'{"jsonrpc":"2.0","id":2,"method":"unknown"}', -32601, 2),
@@ -116,7 +128,7 @@ def test_line_limit() -> None:
     reader = BytesIO(b" " + line + _INFO)
     writer = BytesIO()
     with pytest.raises(MessageTooLargeError) as failure:
-        serve(reader, writer, app_name="test")
+        _run(reader, writer, app_name="test")
     assert isinstance(failure.value, ValueError)
     assert isinstance(failure.value, StdioError)
     assert failure.value.error is StdioCode.LINE_TOO_LARGE
@@ -133,14 +145,14 @@ def test_flush_each_response() -> None:
             self.flush_count += 1
 
     writer = Output()
-    serve(BytesIO(_INFO * 2), writer, app_name="test")
+    _run(BytesIO(_INFO * 2), writer, app_name="test")
     assert writer.flush_count == 2
 
 
 @pytest.mark.parametrize("value", [object(), float("nan"), float("inf"), float("-inf")])
 def test_encoding_failure_isolated_before_first_write(value: object, caplog: pytest.LogCaptureFixture) -> None:
     request = b'{"jsonrpc":"2.0","id":0,"method":"system.info"}\n'
-    with patch.object(server, "_dispatch", side_effect=[{"private-marker": value}, {"name": "ok"}]):
+    with patch.object(Router, "dispatch", side_effect=[{"private-marker": value}, {"name": "ok"}]):
         output = _exchange(request + _INFO)
     error, reply = map(json.loads, output.splitlines())
     assert error == {"jsonrpc": "2.0", "id": 0, "error": {"code": -32603, "message": "Internal error"}}
@@ -152,7 +164,7 @@ def test_encoding_failure_isolated_before_first_write(value: object, caplog: pyt
 
 def test_notification_result_is_never_encoded(caplog: pytest.LogCaptureFixture) -> None:
     notice = b'{"jsonrpc":"2.0","method":"system.info"}\n'
-    with patch.object(server, "_dispatch", side_effect=[{"unused": object()}, {"name": "ok"}]) as dispatch:
+    with patch.object(Router, "dispatch", side_effect=[{"unused": object()}, {"name": "ok"}]) as dispatch:
         output = _exchange(notice + _INFO)
     assert dispatch.call_count == 2
     assert json.loads(output) == {"jsonrpc": "2.0", "id": 1, "result": {"name": "ok"}}
@@ -165,7 +177,7 @@ def test_short_writes_are_completed() -> None:
             return super().write(memoryview(data)[:3])
 
     writer = Output()
-    serve(BytesIO(_INFO * 2), writer, app_name="test")
+    _run(BytesIO(_INFO * 2), writer, app_name="test")
     assert [json.loads(line)["result"]["name"] for line in writer.getvalue().splitlines()] == ["test", "test"]
 
 
@@ -174,7 +186,7 @@ def test_invalid_write_count_stops_instead_of_restarting_response(reported: int 
     reader = BytesIO(_INFO * 2)
     writer = BytesIO()
     with patch.object(writer, "write", return_value=reported) as write, pytest.raises(StdioError) as caught:
-        serve(reader, writer, app_name="test")
+        _run(reader, writer, app_name="test")
     assert caught.value.error is StdioCode.WRITE_FAILED
     write.assert_called_once()
     assert reader.read() == _INFO
@@ -199,7 +211,7 @@ def test_transport_failure_keeps_cause(operation: str, exception: type[OSError |
     stream = reader if operation == "readline" else writer
     fault = exception("private-marker")
     with patch.object(stream, operation, side_effect=fault) as fail, pytest.raises(StdioError) as caught:
-        serve(reader, writer, app_name="test")
+        _run(reader, writer, app_name="test")
     assert caught.value.error is code
     assert caught.value.__cause__ is fault
     assert "private-marker" not in str(caught.value)
@@ -221,7 +233,7 @@ def test_partial_output_cannot_be_followed_by_an_error_response() -> None:
         return original(data[:4])
 
     with patch.object(writer, "write", side_effect=fail_after_prefix) as write, pytest.raises(StdioError) as caught:
-        serve(reader, writer, app_name="test")
+        _run(reader, writer, app_name="test")
     assert caught.value.error is StdioCode.OUTPUT_CLOSED
     assert writer.getvalue() == b'{"js'
     assert write.call_count == 2

@@ -169,7 +169,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 dispose = AsyncEngine.dispose
 
-def fail_request(*args, **kwargs):
+async def fail_request(*args, **kwargs):
     raise LookupError("private-service-marker")
 
 async def fail_cleanup(engine):
@@ -200,7 +200,7 @@ from app.stdio import server
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
 
-def fail(*args, **kwargs):
+async def fail(*args, **kwargs):
     raise DatabaseOperationError(
         DatabaseCode.OPERATION_FAILED, detail="private-detail"
     ) from ValueError("private-cause")
@@ -227,7 +227,7 @@ def test_runtime_timeout_is_not_a_startup_file_error(tmp_path: Path) -> None:
     setup = """
 from app.stdio import server
 
-def fail(*args, **kwargs):
+async def fail(*args, **kwargs):
     raise TimeoutError("private-timeout")
 
 server.serve = fail
@@ -259,7 +259,7 @@ def test_debug_logs_are_separate_from_responses(tmp_path: Path) -> None:
     assert result.returncode == 0
     assert json.loads(result.stdout) == {"jsonrpc": "2.0", "id": 1, "result": {"name": "my-agent"}}
     logs = [json.loads(line) for line in result.stderr.splitlines()]
-    assert [item["event"] for item in logs] == ["stdio.started", "stdio.eof"]
+    assert [item["event"] for item in logs] == ["stdio.started", "stdio.stopped"]
     assert all(item["level"] == "DEBUG" and item["logger"] == "app.stdio" for item in logs)
 
 
@@ -363,18 +363,19 @@ build.default_config_file = fail
 
 def test_dispatch_failures_are_isolated(tmp_path: Path) -> None:
     setup = """
-from app.stdio import server
+from app.stdio.router import Router
 
-dispatch = server._dispatch
+dispatch = Router.dispatch
 
-def fail_selected(method, params, app_name):
+async def fail_selected(self, request):
+    method = request.method
     if method == "fail.request":
         raise OSError("private-request-marker")
     if method == "fail.notification":
         raise RuntimeError("private-notification-marker")
-    return dispatch(method, params, app_name)
+    return await dispatch(self, request)
 
-server._dispatch = fail_selected
+Router.dispatch = fail_selected
 """
     request = b'{"jsonrpc":"2.0","method":"fail.request","id":0}\n'
     notification = b'{"jsonrpc":"2.0","method":"fail.notification"}\n'
@@ -459,18 +460,19 @@ def test_broken_pipe(tmp_path: Path) -> None:
 
 def test_business_diagnostics_are_only_logged_locally(tmp_path: Path) -> None:
     setup = """
-from app.stdio import server
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialError
+from app.stdio.router import Router
 
-original = server._dispatch
-def dispatch(method, params, app_name):
+original = Router.dispatch
+async def dispatch(self, request):
+    method = request.method
     if method == "private-method":
         raise CredentialError(
             CredentialCode.CONFLICT, detail="private-detail"
         ) from RuntimeError("private-cause")
-    return original(method, params, app_name)
-server._dispatch = dispatch
+    return await original(self, request)
+Router.dispatch = dispatch
 """
     request = b'{"jsonrpc":"2.0","id":null,"method":"private-method","params":{"x":"private-request"}}\n'
     notice = b'{"jsonrpc":"2.0","method":"private-method"}\n'
@@ -512,16 +514,17 @@ class Broken(BytesIO):
 def fail_redirect(*args):
     raise PermissionError("private-redirect-marker")
 
+from app.stdio.transport import StreamTransport
 serve = server.serve
-def fail(reader, writer, *, app_name):
+async def fail(transport, *, handler):
     if "{operation}" == "read":
-        reader = Broken()
+        transport = StreamTransport(Broken(), BytesIO())
     else:
-        writer = Broken()
+        transport = StreamTransport(BytesIO({_INFO!r}), Broken())
     if {redirect_fails}:
         import os
         os.dup2 = fail_redirect
-    serve(reader, writer, app_name=app_name)
+    await serve(transport, handler=handler)
 
 server.serve = fail
 """
@@ -562,3 +565,123 @@ AsyncEngine.dispose = fail_cleanup
     assert record["error_type"] == "DatabaseOperationError"
     assert record["error_code"] == "database.dispose_failed"
     assert record["error_kind"] == "internal"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 标准流和退出信号")
+@pytest.mark.parametrize("stop", ["cancel", "shutdown", "sigterm", "sigint"])
+async def test_slow_rpc_cleanup_precedes_dependencies(tmp_path: Path, startup_command: list[str], stop: str) -> None:
+    # 仅为测试注入慢方法。确认子任务的 finally 还能访问数据库，随后应用才释放连接池。
+    setup = """
+from app.stdio.router import Router
+from app.stdio import server
+from app.bootstrap import runner
+from app.stdio.scheduler import Limits
+
+original_entry = runner._run_entry
+async def track(settings, entry, environment):
+    async def wrapped(app):
+        global application
+        application = app
+        return await entry(app)
+    return await original_entry(settings, wrapped, environment)
+
+runner._run_entry = track
+original = Router.dispatch
+async def delayed(self, request):
+    if request.method != "test.wait":
+        return await original(self, request)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await application.providers.list_providers()
+        assert not (directory / "disposed").exists()
+        (directory / "handler-closed").touch()
+
+Router.dispatch = delayed
+serve = server.serve
+async def short_grace(transport, *, handler):
+    await serve(transport, handler=handler, limits=Limits(drain_timeout=0.05))
+
+server.serve = short_grace
+"""
+    command = startup_command.copy()
+    command[3] = command[3].replace('runpy.run_path("main.py"', setup + '\nrunpy.run_path("main.py"')
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=_ROOT,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(15):
+            assert process.stdin and process.stdout and process.stderr
+            process.stdin.write(b'{"jsonrpc":"2.0","method":"test.wait","id":"slow"}\n' + _INFO)
+            await process.stdin.drain()
+            assert json.loads(await process.stdout.readline())["id"] == 1
+            if stop.startswith("sig"):
+                process.send_signal(signal.SIGINT if stop == "sigint" else signal.SIGTERM)
+            else:
+                if stop == "cancel":
+                    process.stdin.write(b'{"jsonrpc":"2.0","method":"request.cancel","params":{"id":"slow"}}\n')
+                process.stdin.write(b'{"jsonrpc":"2.0","method":"system.shutdown","id":9}\n' + _INFO)
+                await process.stdin.drain()
+                cancelled = json.loads(await process.stdout.readline())
+                assert cancelled["id"] == "slow" and cancelled["error"]["code"] == -32002
+                assert json.loads(await process.stdout.readline()) == {"jsonrpc": "2.0", "id": 9, "result": {}}
+
+            # 不关闭 stdin，子进程必须独立退出。
+            await process.wait()
+            assert await process.stderr.read() == b""
+            assert await process.stdout.read() == b""
+            assert process.returncode == {"sigint": 130, "sigterm": 143}.get(stop, 0)
+            assert await asyncio.to_thread((tmp_path / "handler-closed").exists)
+            assert await asyncio.to_thread((tmp_path / "disposed").read_bytes) == b"1"
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="仅向独立 POSIX 子进程发送退出信号")
+@pytest.mark.parametrize(("signum", "exit_code"), [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
+@pytest.mark.parametrize("stage", ["http", "database"])
+def test_signal_during_dependency_cleanup(
+    tmp_path: Path,
+    signum: int,
+    exit_code: int,
+    stage: str,
+) -> None:
+    # stdin 已正常结束。让第一次退出信号精确落在连接池的异步清理中。
+    setup = f"""
+import asyncio
+import os
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+close_pool = build.httpx.AsyncHTTPTransport.__aexit__
+dispose = AsyncEngine.dispose
+
+async def interrupt_at(stage):
+    if stage == {stage!r}:
+        os.kill(os.getpid(), {int(signum)})
+        await asyncio.sleep(0.01)
+
+async def track_close(pool, *args):
+    await interrupt_at("http")
+    await close_pool(pool, *args)
+    (directory / "pool-closed").touch()
+
+async def track_dispose(engine):
+    await interrupt_at("database")
+    await dispose(engine)
+    (directory / "disposed").touch()
+
+build.httpx.AsyncHTTPTransport.__aexit__ = track_close
+AsyncEngine.dispose = track_dispose
+"""
+    result = subprocess.run(_command(tmp_path, setup=setup), cwd=_ROOT, input=b"", capture_output=True, timeout=15)
+    assert result.returncode == exit_code
+    assert result.stdout == result.stderr == b""
+    assert (tmp_path / "pool-closed").exists()
+    assert (tmp_path / "disposed").exists()

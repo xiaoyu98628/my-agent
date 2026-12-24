@@ -28,6 +28,11 @@ class RpcCode(Enum):
     INVALID_PARAMS = -32602, "Invalid params"
     INTERNAL_ERROR = -32603, "Internal error"
 
+    # 本项目约定的服务端错误，不依赖客户端使用某种语言或 SDK。
+    BUSY = -32001, "Server busy"
+    CANCELLED = -32002, "Request cancelled"
+    TIMEOUT = -32003, "Request timed out"
+
     def __init__(self, code: int, message: str) -> None:
         self.code = code
         self.message = message

@@ -4,10 +4,14 @@ import logging
 import os
 import sys
 
+from app.bootstrap.application import Application
 from app.bootstrap.runner import run_process
+from app.errors.base import AppError
 from app.stdio.codes import StdioCode
 from app.stdio.errors import StdioError
+from app.stdio.router import Router
 from app.stdio.server import serve
+from app.stdio.transport import open_stdio
 
 _logger = logging.getLogger("app.stdio")
 
@@ -21,30 +25,33 @@ def _discard_output() -> None:
         _logger.warning("stdio.redirect_failed", extra={"error_type": type(exc).__name__})
 
 
-def _serve(app_name: str) -> int:
-    _logger.debug("stdio.started")
+def _report_error(exc: AppError) -> bool:
+    if not isinstance(exc, StdioError):
+        return False
 
-    try:
-        serve(sys.stdin.buffer, sys.stdout.buffer, app_name=app_name)
-    except StdioError as exc:
-        if exc.error in (StdioCode.OUTPUT_CLOSED, StdioCode.WRITE_FAILED):
-            _discard_output()
+    if exc.error in (StdioCode.OUTPUT_CLOSED, StdioCode.WRITE_FAILED):
+        _discard_output()
 
-        # 保留原有事件名，用错误码区分读取和写入失败。
-        event = "stdio.io_failed" if exc.error in (StdioCode.READ_FAILED, StdioCode.WRITE_FAILED) else exc.code
-        cause = exc.__cause__ if exc.__cause__ is not None else exc
+    event = "stdio.io_failed" if exc.error in (StdioCode.READ_FAILED, StdioCode.WRITE_FAILED) else exc.code
+    cause = exc.__cause__ if exc.__cause__ is not None else exc
+    _logger.error(event, extra={"error_type": type(cause).__name__, "diagnostic": exc.error})
+    return True
 
-        _logger.error(event, extra={"error_type": type(cause).__name__, "diagnostic": exc.error})
 
-        return 1
+async def _serve(app: Application) -> int:
+    router = Router(app_name=app.name)
 
-    _logger.debug("stdio.eof")
+    async with open_stdio(sys.stdin.buffer, sys.stdout.buffer) as transport:
+        _logger.debug("stdio.started")
+        await serve(transport, handler=router.dispatch)
+
+    _logger.debug("stdio.stopped")
     return 0
 
 
 def main() -> int:
     """以当前用户的进程环境启动本地 stdio 服务。"""
-    return run_process("stdio", lambda app: _serve(app.name), environment=os.environ)
+    return run_process("stdio", _serve, environment=os.environ, report_error=_report_error)
 
 
 if __name__ == "__main__":

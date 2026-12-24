@@ -1,220 +1,132 @@
-"""逐行处理 JSON-RPC 请求，隔离单次请求失败与标准流故障。"""
+"""独占连接的读写顺序，处理控制消息并监督有限的请求任务。"""
 
-import json
+import asyncio
 import logging
-from typing import BinaryIO, Never
 
-from app.errors.base import AppError
-from app.stdio.codes import RpcCode, StdioCode
-from app.stdio.errors import MessageTooLargeError, StdioError
+from app.runtime.resources import wait_for_cleanup
+from app.stdio.codes import RpcCode
+from app.stdio.protocol import Request, RequestId, Result, decode_request, encode_response, is_request_id
+from app.stdio.router import Handler
+from app.stdio.scheduler import Limits, Scheduler
+from app.stdio.transport import Transport
 
 _logger = logging.getLogger(__name__)
 
-_MAX_LINE_BYTES = 1024 * 1024
 
-type RequestId = str | int | None
-type Response = dict[str, object]
+class _Connection:
+    def __init__(self, transport: Transport, handler: Handler, limits: Limits) -> None:
+        self._transport = transport
+        self._scheduler = Scheduler(handler, limits)
+        self._drain_timeout = limits.drain_timeout
 
+    async def _send(self, request_id: RequestId, result: Result) -> None:
+        await self._transport.write_line(encode_response(request_id, result))
 
-def _reject_constant(_value: str) -> Never:
-    raise ValueError("非法 JSON 数值")
+    async def _flush_ready(self, reading: asyncio.Task[bytes] | None = None) -> None:
+        for request_id, result in self._scheduler.take_ready():
+            # 等待上一次写入时也可能断连。读取失败后不再开始新的写入，正常 EOF 仍可发送。
+            if reading is not None and reading.done():
+                reading.result()
 
+            await self._send(request_id, result)
 
-def _error(
-    error: RpcCode,
-    request_id: RequestId = None,
-) -> Response:
-    return {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "error": {
-            "code": error.code,
-            "message": error.message,
-        },
-    }
+    async def _next_line(self) -> bytes:
+        # 输入可能长时间保持打开，已完成的任务必须能唤醒服务循环。
+        reading = asyncio.create_task(self._transport.read_line(), name="stdio.read")
 
+        try:
+            while not reading.done():
+                await asyncio.wait(
+                    (reading, *self._scheduler.tasks),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                await self._flush_ready(reading)
 
-def _dispatch(
-    method: str,
-    params: object,
-    app_name: str,
-) -> dict[str, object] | RpcCode:
-    if method != "system.info":
-        return RpcCode.METHOD_NOT_FOUND
+            return reading.result()
 
-    if params != {}:
-        return RpcCode.INVALID_PARAMS
+        except BaseException as exc:
+            reading.cancel()
+            await wait_for_cleanup(asyncio.gather(reading, return_exceptions=True), primary=exc)
+            raise
 
-    return {
-        "name": app_name,
-    }
+    async def _accept(self, request: Request) -> bool:
+        scheduler = self._scheduler
 
+        if not request.notification and scheduler.contains(request.request_id):
+            # 不把重复请求的错误归给仍在执行的原调用。
+            await self._send(None, RpcCode.INVALID_REQUEST)
+            return False
 
-def _handle(
-    line: bytes,
-    app_name: str,
-) -> Response | None:
-    try:
-        request = json.loads(
-            line.decode("utf-8"),
-            parse_constant=_reject_constant,
-        )
-    except ValueError, RecursionError:
-        return _error(RpcCode.PARSE_ERROR)
+        if request.method == "request.cancel":
+            params = request.params
 
-    if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
-        return _error(RpcCode.INVALID_REQUEST)
+            if not request.notification:
+                await self._send(request.request_id, RpcCode.INVALID_REQUEST)
+            elif isinstance(params, dict) and params.keys() == {"id"} and is_request_id(params["id"]):
+                scheduler.cancel(params["id"])
 
-    method = request.get("method")
-    request_id = request.get("id")
+            return False
 
-    if not isinstance(method, str) or isinstance(request_id, bool):
-        return _error(RpcCode.INVALID_REQUEST)
+        if request.method == "system.shutdown":
+            if request.params == {}:
+                return True
 
-    if request_id is not None and not isinstance(request_id, str | int):
-        return _error(RpcCode.INVALID_REQUEST)
+            if not request.notification:
+                await self._send(request.request_id, RpcCode.INVALID_PARAMS)
 
-    try:
-        result = _dispatch(
-            method,
-            request.get("params", {}),
-            app_name,
-        )
+            return False
 
-    except MemoryError:
-        raise
+        if not scheduler.start(request):
+            if request.notification:
+                _logger.warning("stdio.notification_busy")
+            else:
+                await self._send(request.request_id, RpcCode.BUSY)
 
-    except Exception as exc:
-        # 已知应用错误保留内部错误码。
-        # 当前方法没有允许公开的业务错误。
-        code = exc.error if isinstance(exc, AppError) else StdioCode.REQUEST_FAILED
+        return False
 
-        _logger.error(
-            "stdio.request_failed",
-            extra={
-                "error_type": type(exc).__name__,
-                "diagnostic": code,
-            },
-        )
+    async def _drain(self) -> None:
+        # 正常 EOF 可能来自客户端关闭写端后等待结果，先给既有调用完成的机会。
+        loop = asyncio.get_running_loop()
+        timer = loop.call_later(self._drain_timeout, self._scheduler.cancel_all)
 
-        result = RpcCode.INTERNAL_ERROR
+        try:
+            while tasks := self._scheduler.tasks:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                await self._flush_ready()
+        finally:
+            timer.cancel()
 
-    # 只按 id 是否存在判断通知。
-    # 显式 null、0 和空字符串均需要响应。
-    if "id" not in request:
-        return None
+    async def run(self) -> None:
+        shutdown: Request | None = None
 
-    if isinstance(result, RpcCode):
-        return _error(
-            result,
-            request_id,
-        )
+        try:
+            while line := await self._next_line():
+                if not line.strip():
+                    continue
 
-    return {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "result": result,
-    }
+                request = decode_request(line)
 
+                if isinstance(request, RpcCode):
+                    await self._send(None, request)
+                elif await self._accept(request):
+                    shutdown = request
+                    break
 
-def _encode(response: Response) -> bytes:
-    payload = json.dumps(
-        response,
-        allow_nan=False,
-        separators=(",", ":"),
-    )
+                # 给立即完成的处理器一个运行机会，避免同一批短请求被误判为重复。
+                await asyncio.sleep(0)
+                await self._flush_ready()
 
-    return (payload + "\n").encode("utf-8")
+            await self._drain()
+
+            if shutdown is not None and not shutdown.notification:
+                await self._send(shutdown.request_id, {})
+
+        except BaseException as exc:
+            # 正常退出已由 _drain 收完全部任务，异常退出才需要主动取消。
+            await self._scheduler.close(primary=exc)
+            raise
 
 
-def _encode_response(response: Response) -> bytes:
-    # 必须在写入任何字节前完成编码，
-    # 避免把错误响应拼到半条消息后面。
-    try:
-        return _encode(response)
-
-    except (
-        TypeError,
-        ValueError,
-        OverflowError,
-        RecursionError,
-    ) as exc:
-        _logger.error(
-            "stdio.encode_failed",
-            extra={
-                "error_type": type(exc).__name__,
-                "diagnostic": StdioCode.ENCODE_FAILED,
-            },
-        )
-
-        request_id = response["id"]
-
-        if request_id is not None and not isinstance(request_id, str | int):
-            request_id = None
-
-        return _encode(
-            _error(
-                RpcCode.INTERNAL_ERROR,
-                request_id,
-            )
-        )
-
-
-def _read_line(reader: BinaryIO) -> bytes:
-    try:
-        line = reader.readline(_MAX_LINE_BYTES + 1)
-
-    except (OSError, ValueError) as exc:
-        raise StdioError(StdioCode.READ_FAILED) from exc
-
-    if len(line) > _MAX_LINE_BYTES:
-        raise MessageTooLargeError
-
-    return line
-
-
-def _write_response(
-    writer: BinaryIO,
-    payload: bytes,
-) -> None:
-    try:
-        remaining = memoryview(payload)
-
-        while remaining:
-            written = writer.write(remaining)
-
-            if written is None or not 0 < written <= len(remaining):
-                raise StdioError(StdioCode.WRITE_FAILED)
-
-            remaining = remaining[written:]
-
-        writer.flush()
-
-    except BrokenPipeError as exc:
-        raise StdioError(StdioCode.OUTPUT_CLOSED) from exc
-
-    except (OSError, ValueError) as exc:
-        raise StdioError(StdioCode.WRITE_FAILED) from exc
-
-
-def serve(
-    reader: BinaryIO,
-    writer: BinaryIO,
-    *,
-    app_name: str,
-) -> None:
-    """使用阻塞式二进制流，EOF 正常返回，传输失败抛出 StdioError。流由调用方关闭。"""
-    while line := _read_line(reader):
-        if not line.strip():
-            continue
-
-        response = _handle(
-            line,
-            app_name,
-        )
-
-        if response is not None:
-            _write_response(
-                writer,
-                _encode_response(response),
-            )
+async def serve(transport: Transport, *, handler: Handler, limits: Limits | None = None) -> None:
+    """运行一条连接，EOF 或合法关闭消息正常返回，传输错误交给进程入口。"""
+    await _Connection(transport, handler, limits or Limits()).run()

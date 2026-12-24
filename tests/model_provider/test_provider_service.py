@@ -9,10 +9,10 @@ from uuid import UUID, uuid7
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import event, text, update
+from sqlalchemy import Update, event, text, update
 from sqlalchemy.engine import Connection
 
-from app.bootstrap.build import open_application
+from app.bootstrap.build import open_application, open_application_database
 from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
@@ -37,11 +37,15 @@ _DRAFT = ProviderInput(name="测试连接", base_url="https://gateway.example.te
 _ENV = EnvReference("DEMO_TOKEN")
 
 
-@pytest.fixture
-def credentials(database: Database, tmp_path: Path) -> CredentialService:
+def _make_credentials(database: Database, tmp_path: Path) -> CredentialService:
     backend = MemoryKeyring()
     store = SystemKeyStore(tmp_path, backend_factory=lambda: backend)
     return CredentialService(database, CredentialCipher(store), environment={})
+
+
+@pytest.fixture
+def credentials(database: Database, tmp_path: Path) -> CredentialService:
+    return _make_credentials(database, tmp_path)
 
 
 @pytest.fixture
@@ -246,18 +250,48 @@ async def test_cancel_after_update_rolls_back(database: Database, providers: Pro
     async with database.transaction() as session:
         engine = (await session.connection()).sync_engine
 
-    def cancel_after_write(_conn: Connection, _cursor: object, sql: str, *_args: object) -> None:
-        if sql.lower().strip().startswith("update model_providers"):
+    # SQL 已执行，事务尚未提交。在游标处理之外取消，验证业务事务本身会回滚。
+    def cancel_after_update(_conn: Connection, statement: object, *_args: object) -> None:
+        if isinstance(statement, Update):
             raise asyncio.CancelledError
 
-    event.listen(engine, "after_cursor_execute", cancel_after_write)
+    event.listen(engine, "after_execute", cancel_after_update)
     try:
         with pytest.raises(asyncio.CancelledError):
             await providers.update(row.id, expected_revision=row.revision, config=replace(row.config, name="取消"))
     finally:
-        event.remove(engine, "after_cursor_execute", cancel_after_write)
+        event.remove(engine, "after_execute", cancel_after_update)
 
     assert await providers.get(row.id) == row
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_cursor_execution_preserves_committed_provider(
+    startup_settings: DatabaseSettings, tmp_path: Path
+) -> None:
+    # 游标回调中取消可能使连接失效。使用能独立提交的隔离库，避免依赖同一连接上的临时表。
+    def cancel_after_write(_conn: Connection, _cursor: object, sql: str, *_args: object) -> None:
+        if sql.lower().strip().startswith("update model_providers"):
+            raise asyncio.CancelledError
+
+    async with open_application_database(startup_settings) as database:
+        providers = ProviderService(database, _make_credentials(database, tmp_path))
+        row = await providers.create(_DRAFT)
+        async with database.transaction() as session:
+            engine = (await session.connection()).sync_engine
+
+        event.listen(engine, "after_cursor_execute", cancel_after_write)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await providers.update(row.id, expected_revision=row.revision, config=replace(row.config, name="取消"))
+        finally:
+            event.remove(engine, "after_cursor_execute", cancel_after_write)
+
+        assert await providers.get(row.id) == row
+
+    async with open_database(startup_settings) as observer:
+        reopened = ProviderService(observer, _make_credentials(observer, tmp_path))
+        assert await reopened.get(row.id) == row
 
 
 @pytest.mark.asyncio
