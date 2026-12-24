@@ -16,11 +16,12 @@ from app.credentials.persistence.models import Credential
 from app.model_provider.persistence.models import Model, Provider
 from app.storage.database import Database
 from app.storage.orm.base import Base
+from app.workspace.persistence.models import Workspace, WorkspaceGroup
 
-_TABLES = ("credentials", "model_providers", "models")
+_TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "models")
 
 
-@pytest.mark.parametrize("first", ["registry", "provider", "credentials"])
+@pytest.mark.parametrize("first", ["registry", "provider", "credentials", "workspace"])
 def test_registry_loads_all_tables_in_a_fresh_interpreter(tmp_path: Path, first: str) -> None:
     # pytest 收集测试时已经导入业务模型，需要新进程来检验注册入口的独立性。
     script = """
@@ -34,6 +35,10 @@ if sys.argv[2] == "provider":
 elif sys.argv[2] == "credentials":
     from app.credentials.service import CredentialService
     assert "app.model_provider.persistence.models" not in sys.modules
+elif sys.argv[2] == "workspace":
+    from app.workspace.service import WorkspaceService
+    assert "app.model_provider.persistence.models" not in sys.modules
+    assert "app.credentials.persistence.models" not in sys.modules
 from app.storage.model_registry import load_model_metadata
 metadata = load_model_metadata()
 assert metadata is Base.metadata
@@ -57,9 +62,15 @@ assert fk.ondelete == "RESTRICT"
 def test_registry_returns_the_original_mapped_tables() -> None:
     metadata = registry.load_model_metadata()
     assert metadata is Base.registry.metadata is Base.metadata
-    for model, name in zip((Credential, Provider, Model), _TABLES, strict=True):
+    for model, name in zip((Credential, WorkspaceGroup, Provider, Workspace, Model), _TABLES, strict=True):
         assert inspect(model).local_table is metadata.tables[name]
-    assert {mapper.class_ for mapper in Base.registry.mappers} == {Credential, Provider, Model}
+    assert {mapper.class_ for mapper in Base.registry.mappers} == {
+        Credential,
+        Provider,
+        Model,
+        Workspace,
+        WorkspaceGroup,
+    }
 
 
 @pytest.mark.parametrize("table_name", _TABLES)
@@ -75,8 +86,10 @@ def test_registered_table_and_all_columns_have_comments(table_name: str) -> None
     ("models", "message"),
     [
         ((), "不能为空"),
-        ((Provider, Model), "credentials"),
-        ((Credential, Provider), "models"),
+        ((Provider, Model, WorkspaceGroup, Workspace), "credentials"),
+        ((Credential, Provider, WorkspaceGroup, Workspace), "models"),
+        ((Credential, Provider, Model, Workspace), "workspace_groups"),
+        ((Credential, Provider, Model, WorkspaceGroup), "workspaces"),
         ((Base,), "Base.registry"),
     ],
 )
@@ -146,6 +159,7 @@ def _check_schema(connection: Connection) -> None:
     for name, column, parent in (
         ("model_providers", "credential_id", "credentials"),
         ("models", "provider_id", "model_providers"),
+        ("workspaces", "group_id", "workspace_groups"),
     ):
         (foreign_key,) = schema.get_foreign_keys(name)
         assert foreign_key["constrained_columns"] == [column]

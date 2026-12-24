@@ -22,6 +22,7 @@ from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseError
 from app.storage.migration import ensure_database_schema
 from app.storage.model_registry import load_model_metadata
+from app.workspace.service import WorkspaceService
 
 type StartupStage = Literal["data_dir", "config", "database_open", "database_schema"]
 
@@ -99,5 +100,6 @@ async def open_application(
                 credentials=credentials,
                 providers=providers,
                 models=models,
+                workspaces=WorkspaceService(database),
                 inference=ModelClient(models, pool),
             )

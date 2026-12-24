@@ -5,11 +5,14 @@ from sqlalchemy import MetaData, Table, inspect
 from app.credentials.persistence.models import Credential
 from app.model_provider.persistence.models import Model, Provider
 from app.storage.orm.base import Base
+from app.workspace.persistence.models import Workspace, WorkspaceGroup
 
 _ORM_MODELS: tuple[type[Base], ...] = (
     Credential,
     Provider,
     Model,
+    WorkspaceGroup,
+    Workspace,
 )
 
 

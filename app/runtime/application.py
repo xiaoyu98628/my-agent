@@ -6,6 +6,7 @@ from app.credentials.service import CredentialService
 from app.inference.client import ModelClient
 from app.model_provider.model_service import ModelService
 from app.model_provider.service import ProviderService
+from app.workspace.service import WorkspaceService
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,3 +18,4 @@ class Application:
     providers: ProviderService = field(repr=False)
     models: ModelService = field(repr=False)
     inference: ModelClient = field(repr=False)
+    workspaces: WorkspaceService = field(repr=False)

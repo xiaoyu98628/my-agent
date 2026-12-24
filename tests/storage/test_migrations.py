@@ -23,7 +23,7 @@ from app.storage.engine import create_database_engine
 from app.storage.migrations.revisions import split_by_table
 from app.storage.model_registry import load_model_metadata
 
-_TABLES = ("credentials", "model_providers", "models")
+_TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "models")
 
 _REVISION = """
 from alembic import op
@@ -87,7 +87,7 @@ def _assert_initial_chain(config: Config, scripts: list[Script]) -> None:
         assert source.count("op.create_table(") == source.count("op.drop_table(") == 1
         assert "UTCDateTime" not in source
         assert "app.storage" not in source
-        assert source.count("sa.DateTime(timezone=True)") == 2
+        assert source.count("sa.DateTime(timezone=True)") == (5 if table == "workspaces" else 2)
         parent = script.revision
     assert ScriptDirectory.from_config(config).get_heads() == [parent]
 
@@ -391,6 +391,7 @@ def test_split_revisions_render_sql_for_both_backends(initial_config: Config) ->
         assert "uq_models_provider_id_remote_model_id" in sql
         assert "ck_credentials_source_fields" in sql
         assert sql.count("ON DELETE RESTRICT") == 2
+        assert sql.count("ON DELETE SET NULL") == 1
         if dialect == "postgresql":
             assert "id UUID" in sql
             assert "TIMESTAMP WITH TIME ZONE" in sql

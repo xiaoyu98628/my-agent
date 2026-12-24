@@ -22,6 +22,7 @@ from app.runtime.codes import RuntimeCode
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.errors import DatabaseError
+from app.workspace.types import WorkspaceInput
 from tests.credentials.memory_keyring import MemoryKeyring
 
 _CONFIG = '[app]\nname = "local"\n'
@@ -238,3 +239,11 @@ def test_process_propagates_control_flow_after_cleanup(signal: BaseException, ca
     with pytest.raises(DatabaseError) as failed:
         asyncio.run(app.credentials.get_info(uuid7()))
     assert failed.value.error is DatabaseCode.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_workspaces_across_restarts(settings: Settings) -> None:
+    async with build.open_application(settings, environment={}) as app:
+        saved = await app.workspaces.create(WorkspaceInput(name="日常助手"))
+    async with build.open_application(settings, environment={}) as reopened:
+        assert await reopened.workspaces.get(saved.id) == saved

@@ -13,8 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from app.runtime import paths
 from app.storage.model_registry import load_model_metadata
 
-# 初始版本重新生成时编号会变化，逐步建表的顺序由外键依赖决定。
-_INITIAL_TABLES = ("credentials", "model_providers", "models")
+# 历史版本按实际追加的顺序回放，与从空库一次生成时的元数据排序不同。
+_INITIAL_TABLES = ("credentials", "model_providers", "models", "workspace_groups", "workspaces")
 
 
 def _history(directory: ScriptDirectory) -> list[Script]:
@@ -63,9 +63,10 @@ def _verify_schema(connection: Connection) -> None:
             for column in columns:
                 assert column.get("comment") == table.c[column["name"]].comment
 
-    for child, column, parent in (
-        ("model_providers", "credential_id", "credentials"),
-        ("models", "provider_id", "model_providers"),
+    for child, column, parent, on_delete in (
+        ("model_providers", "credential_id", "credentials", "RESTRICT"),
+        ("models", "provider_id", "model_providers", "RESTRICT"),
+        ("workspaces", "group_id", "workspace_groups", "SET NULL"),
     ):
         (key,) = inspector.get_foreign_keys(child)
         # 凭据删除依赖驱动报告的约束名称与 ORM 中的声明一致。
@@ -74,7 +75,7 @@ def _verify_schema(connection: Connection) -> None:
         assert key["constrained_columns"] == [column]
         assert key["referred_table"] == parent
         assert key["referred_columns"] == ["id"]
-        assert key.get("options", {}).get("ondelete") == "RESTRICT"
+        assert key.get("options", {}).get("ondelete") == on_delete
 
 
 def _assert_step(connection: Connection, count: int, revision: str | None) -> None:
@@ -144,6 +145,26 @@ def _populate_initial_tables(connection: Connection, config: Config) -> None:
 async def populated_connection(project_config: Config, migration_connection: AsyncConnection) -> AsyncConnection:
     await migration_connection.run_sync(_populate_initial_tables, project_config)
     return migration_connection
+
+
+@pytest.mark.asyncio
+async def test_workspace_revisions_preserve_existing_model(
+    project_config: Config, populated_connection: AsyncConnection
+) -> None:
+    def replay(connection: Connection) -> None:
+        project_config.attributes["connection"] = connection
+        command.upgrade(project_config, "+2")
+        assert inspect(connection).has_table("workspaces")
+        command.downgrade(project_config, "-2")
+        assert not inspect(connection).has_table("workspaces")
+        assert not inspect(connection).has_table("workspace_groups")
+        assert connection.exec_driver_sql(
+            """SELECT c.env_name, p.name, m.remote_model_id FROM models m
+               JOIN model_providers p ON m.provider_id = p.id
+               JOIN credentials c ON p.credential_id = c.id"""
+        ).one() == ("DEMO_TOKEN", "测试连接", "demo-chat")
+
+    await populated_connection.run_sync(replay)
 
 
 @pytest.mark.asyncio
