@@ -1,6 +1,10 @@
 """验证工作区输入约束、目录别名和数量边界。"""
 
+import errno
+import os
+import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -42,6 +46,22 @@ def test_directory_case_follows_filesystem(tmp_path: Path) -> None:
         assert duplicate.value.error is WorkspaceCode.PATH
     else:
         assert normalize_directories(config).additional_paths == (str(lower.resolve()),)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="仅 macOS 使用 F_GETPATH 读取目录的实际名称")
+def test_directory_lookup_failure_closes_descriptor(tmp_path: Path) -> None:
+    import fcntl
+
+    failure = OSError(errno.EIO, "模拟路径读取失败")
+    with patch.object(fcntl, "fcntl", side_effect=failure) as lookup:
+        with pytest.raises(WorkspaceValidationError) as invalid:
+            normalize_directories(WorkspaceInput(name="项目", root_path=str(tmp_path)))
+
+    assert invalid.value.error is WorkspaceCode.PATH
+    assert invalid.value.__cause__ is failure
+    with pytest.raises(OSError) as closed:
+        os.fstat(lookup.call_args.args[0])
+    assert closed.value.errno == errno.EBADF
 
 
 def test_additional_paths_need_root_and_allow_up_to_fifteen(tmp_path: Path) -> None:

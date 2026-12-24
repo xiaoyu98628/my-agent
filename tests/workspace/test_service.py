@@ -1,5 +1,6 @@
 """验证分组、目录快照、版本冲突和工作区的生命周期。"""
 
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -160,6 +161,40 @@ async def test_shared_extra_and_duplicate_root_update(database: Database, tmp_pa
         )
     assert duplicate.value.error is WorkspaceCode.ROOT_IN_USE
     assert await service.get(project.id) == project
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="验证 macOS 主目录实际大小写与唯一约束")
+async def test_macos_root_case_across_workspaces(database: Database, tmp_path: Path) -> None:
+    service = WorkspaceService(database)
+    root = tmp_path / "Projects" / "MyAgent"
+    alias = tmp_path / "PROJECTS" / "myagent"
+    root.mkdir(parents=True)
+    alias.mkdir(parents=True, exist_ok=True)
+    first = await service.create(WorkspaceInput(name="项目", root_path=str(alias)))
+    config = WorkspaceInput(name="另一个项目", root_path=str(root))
+
+    # 大小写敏感的卷上，两个不同目录可以分别作为主目录。
+    if not root.samefile(alias):
+        second = await service.create(config)
+        assert second.config.root_path != first.config.root_path
+        return
+
+    assert first.config.root_path == str(root.resolve())
+    with pytest.raises(WorkspaceError) as duplicate:
+        await service.create(config)
+    assert duplicate.value.error is WorkspaceCode.ROOT_IN_USE
+
+    other = await service.create(WorkspaceInput(name="参考", root_path=str(tmp_path), additional_paths=(str(alias),)))
+    assert other.config.additional_paths == (first.config.root_path,)
+    with pytest.raises(WorkspaceError) as conflict:
+        await service.update(other.id, config=config, expected_updated_at=other.updated_at)
+    assert conflict.value.error is WorkspaceCode.ROOT_IN_USE
+    assert await service.get(other.id) == other
+
+    await service.change_state(first.id, action="delete", expected_updated_at=first.updated_at)
+    with pytest.raises(WorkspaceError) as occupied:
+        await service.create(WorkspaceInput(name="新项目", root_path=str(tmp_path / "projects" / "MYAGENT")))
+    assert occupied.value.error is WorkspaceCode.ROOT_IN_USE
 
 
 async def test_move_between_groups_and_remove_membership(database: Database) -> None:
