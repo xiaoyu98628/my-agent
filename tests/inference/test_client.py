@@ -458,7 +458,7 @@ async def test_rotated_credential_and_resolution_error(app: Application) -> None
     for source in ("NEXT_TOKEN", "MISSING_TOKEN"):
         await client.ainvoke(model_id, [HumanMessage("hi")])
         credential = await app.credentials.replace_source(
-            credential.id, expected_updated_at=credential.updated_at, source=EnvReference(source)
+            credential.id, expected_revision=credential.revision, source=EnvReference(source)
         )
     with pytest.raises(CredentialError) as exc:
         await client.ainvoke(model_id, [HumanMessage("hi")])

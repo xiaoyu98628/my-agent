@@ -5,8 +5,9 @@ from datetime import UTC, datetime, timedelta, timezone
 from uuid import uuid7
 
 import pytest
-from sqlalchemy import event, func, insert, select
+from sqlalchemy import event, func, insert, select, update
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import undefer
 
 from app.bootstrap.build import open_application_database
@@ -15,8 +16,16 @@ from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialValidationError
 from app.credentials.persistence.models import Credential
 from app.credentials.persistence.repository import CredentialRepository
-from app.credentials.types import CredentialInfo, CredentialValue, EncryptedSecret, EnvReference, StoredCredential
+from app.credentials.types import (
+    MAX_REVISION,
+    CredentialInfo,
+    CredentialValue,
+    EncryptedSecret,
+    EnvReference,
+    StoredCredential,
+)
 from app.model_provider.persistence.models import Provider
+from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseConstraintError, DatabaseOperationError
 
@@ -32,10 +41,7 @@ async def _create(database: Database, value: CredentialValue = _ENV, *, created_
     key = uuid7()
     async with database.transaction() as session:
         repo = CredentialRepository(session)
-        await repo.add(credential_id=key, kind="api_key", value=value, created_at=created_at)
-        snapshot = await repo.get_info(key)
-        assert snapshot is not None
-        return snapshot
+        return await repo.add(key, kind="api_key", value=value, now=created_at)
 
 
 @pytest.mark.parametrize("value", [_ENV, _SECRET], ids=["env", "encrypted"])
@@ -43,21 +49,43 @@ async def test_read_contract(database: Database, value: CredentialValue) -> None
     info = await _create(database, value)
     assert info.updated_at.tzinfo is UTC and info.created_at.tzinfo is UTC
     if value == _ENV:
-        assert info == CredentialInfo(info.id, "api_key", "env", _ENV.env_name, None, None, _NOW, _NOW)
+        assert info == CredentialInfo(info.id, "api_key", "env", _ENV.env_name, None, None, _NOW, _NOW, 1)
     else:
-        assert info == CredentialInfo(info.id, "api_key", "encrypted", None, "demo-key", 1, _NOW, _NOW)
+        assert info == CredentialInfo(info.id, "api_key", "encrypted", None, "demo-key", 1, _NOW, _NOW, 1)
 
     async with database.transaction() as session:
         repo = CredentialRepository(session)
         missing = uuid7()
         assert await repo.get_info(missing) is None
         assert await repo.get_for_use(missing) is None
-        assert await repo.get_for_use_with_version(missing) is None
-        assert await repo.get_for_use(info.id) == StoredCredential(info.id, "api_key", value)
-        assert await repo.get_for_use_with_version(info.id) == (
-            StoredCredential(info.id, info.kind, value),
-            info.updated_at,
-        )
+        assert await repo.get_info(info.id) == info
+        assert await repo.get_for_use(info.id) == (StoredCredential(info.id, "api_key", value), 1)
+
+
+async def test_writes_return_metadata_without_selecting_ciphertext(database: Database) -> None:
+    async with database.transaction() as session:
+        repo = CredentialRepository(session)
+        connection = await session.connection()
+        statements: list[str] = []
+
+        def track(_conn: Connection, _cursor: object, statement: str, *_args: object) -> None:
+            if "credentials" in statement.lower():
+                statements.append(statement.lower())
+
+        event.listen(connection.sync_connection, "before_cursor_execute", track)
+        try:
+            first = await repo.add(uuid7(), kind="api_key", value=_SECRET, now=_NOW)
+            second = await repo.replace_source(first, value=_ENV, now=_LATER)
+        finally:
+            event.remove(connection.sync_connection, "before_cursor_execute", track)
+
+        assert second is not None and (first.revision, second.revision) == (1, 2)
+        assert len(statements) == 2
+        for statement in statements:
+            # 写入值必须包含密文字段，但返回给调用方的列不能包含它。
+            write, _, columns = statement.partition("returning")
+            assert "sealed_secret" in write
+            assert "revision" in columns and "sealed_secret" not in columns and "*" not in columns
 
 
 async def test_info_excludes_ciphertext_even_after_explicit_load(database: Database) -> None:
@@ -88,9 +116,26 @@ async def test_invalid_kind_is_rejected_before_insert(database: Database, kind: 
     async with database.transaction() as session:
         repo = CredentialRepository(session)
         key = uuid7()
-        with pytest.raises(ValueError):
-            await repo.add(credential_id=key, kind=kind, value=_SECRET, created_at=_NOW)
+        with pytest.raises(CredentialValidationError) as caught:
+            await repo.add(credential_id=key, kind=kind, value=_SECRET, now=_NOW)
+        assert caught.value.error is CredentialCode.KIND_INVALID
         assert await repo.get_info(key) is None
+
+
+async def test_invalid_stored_kind_rejected_when_reading_metadata(database: Database) -> None:
+    info = await _create(database)
+    async with database.transaction() as session:
+        # 数据库 trim 默认保留制表符，模拟绕过业务校验写入的旧数据。
+        await session.execute(update(Credential).where(Credential.id == info.id).values(kind="\tprivate-marker"))
+
+    with pytest.raises(DatabaseOperationError) as caught:
+        async with database.transaction() as session:
+            await CredentialRepository(session).get_info(info.id)
+
+    assert caught.value.error is DatabaseCode.OPERATION_FAILED
+    assert isinstance(caught.value.__cause__, CredentialValidationError)
+    assert caught.value.__cause__.error is CredentialCode.KIND_INVALID
+    assert "private-marker" not in str(caught.value)
 
 
 async def test_malformed_storage_is_not_treated_as_missing(database: Database) -> None:
@@ -116,41 +161,50 @@ async def test_replace_source_and_reject_stale_writes(database: Database) -> Non
     key = first.id
     async with database.transaction() as session:
         repo = CredentialRepository(session)
-        assert await repo.replace_source(first, value=_SECRET, updated_at=_LATER)
-        assert await repo.get_for_use(key) == StoredCredential(key, "api_key", _SECRET)
+        second = await repo.replace_source(first, value=_SECRET, now=_LATER)
+        assert second == CredentialInfo(key, "api_key", "encrypted", None, "demo-key", 1, _NOW, _LATER, 2)
+        assert await repo.get_for_use(key) == (StoredCredential(key, "api_key", _SECRET), 2)
 
     async with database.transaction() as session:
         repo = CredentialRepository(session)
         last = _LATER + timedelta(seconds=1)
-        assert not await repo.replace_source(first, value=_ENV, updated_at=last)
-        assert not await repo.delete(first)
-        second = await repo.get_info(key)
-        assert second == CredentialInfo(key, "api_key", "encrypted", None, "demo-key", 1, _NOW, _LATER)
-        assert await repo.replace_source(second, value=_ENV, updated_at=last)
-        third = await repo.get_info(key)
-        assert third == CredentialInfo(key, "api_key", "env", _ENV.env_name, None, None, _NOW, last)
-        assert await repo.get_for_use(key) == StoredCredential(key, "api_key", _ENV)
-        assert await repo.delete(third)
-        assert not await repo.delete(third)
-        assert not await repo.replace_source(third, value=_SECRET, updated_at=last + timedelta(seconds=1))
+        assert await repo.replace_source(first, value=_ENV, now=last) is None
+        assert not await repo.delete(key, expected_revision=first.revision)
+        assert await repo.get_info(key) == second
+        third = await repo.replace_source(second, value=_ENV, now=last)
+        assert third == CredentialInfo(key, "api_key", "env", _ENV.env_name, None, None, _NOW, last, 3)
+        assert await repo.get_info(key) == third
+        assert await repo.get_for_use(key) == (StoredCredential(key, "api_key", _ENV), 3)
+        assert await repo.delete(key, expected_revision=third.revision)
+        assert not await repo.delete(key, expected_revision=third.revision)
+        assert await repo.replace_source(third, value=_SECRET, now=last + timedelta(seconds=1)) is None
         assert await repo.get_info(key) is None
 
 
-async def test_whole_second_and_next_microsecond_are_distinct(database: Database) -> None:
+@pytest.mark.parametrize("delta", [0, 1, -1])
+async def test_revision_controls_writes_independently_of_time(database: Database, delta: int) -> None:
     snapshot = await _create(database, created_at=_NOW.replace(microsecond=0))
-    changed = snapshot.updated_at + timedelta(microseconds=1)
+    changed = snapshot.updated_at + timedelta(microseconds=delta)
     async with database.transaction() as session:
         repo = CredentialRepository(session)
-        assert await repo.replace_source(snapshot, value=_SECRET, updated_at=changed)
-        assert not await repo.delete(snapshot)
-        assert not await repo.replace_source(snapshot, value=_ENV, updated_at=_LATER)
-        after = await repo.get_info(snapshot.id)
-        assert after is not None and after.updated_at == changed
-        assert await repo.get_for_use(snapshot.id) == StoredCredential(snapshot.id, snapshot.kind, _SECRET)
-        assert await repo.get_for_use_with_version(snapshot.id) == (
-            StoredCredential(snapshot.id, snapshot.kind, _SECRET),
-            changed,
-        )
+        saved = await repo.replace_source(snapshot, value=_SECRET, now=changed)
+        assert saved is not None and saved.updated_at == changed and saved.revision == 2
+        assert not await repo.delete(snapshot.id, expected_revision=snapshot.revision)
+        assert await repo.replace_source(snapshot, value=_ENV, now=_LATER) is None
+        assert await repo.get_info(snapshot.id) == saved
+        assert await repo.get_for_use(snapshot.id) == (StoredCredential(snapshot.id, snapshot.kind, _SECRET), 2)
+
+
+async def test_repository_never_increments_past_bigint_limit(database: Database) -> None:
+    first = await _create(database)
+    async with database.transaction() as session:
+        await session.execute(update(Credential).where(Credential.id == first.id).values(revision=MAX_REVISION))
+        repo = CredentialRepository(session)
+        last = await repo.get_info(first.id)
+        assert last is not None and last.revision == MAX_REVISION
+        assert await repo.replace_source(last, value=_SECRET, now=_LATER) is None
+        assert await repo.get_info(first.id) == last
+        assert await repo.delete(first.id, expected_revision=last.revision)
 
 
 async def _create_with_database_timestamp(database: Database) -> CredentialInfo:
@@ -179,13 +233,13 @@ async def test_replace_source_with_database_timestamp(database: Database) -> Non
     changed = snapshot.updated_at + timedelta(microseconds=1)
     async with database.transaction() as session:
         repo = CredentialRepository(session)
-        assert await repo.replace_source(snapshot, value=EnvReference("NEW_ENV"), updated_at=changed)
+        assert await repo.replace_source(snapshot, value=EnvReference("NEW_ENV"), now=changed)
 
     async with database.transaction() as session:
         repo = CredentialRepository(session)
-        # 相差一微秒也必须拒绝旧快照，不能把并发检查放宽为按秒比较。
-        assert not await repo.delete(snapshot)
-        assert not await repo.replace_source(snapshot, value=_SECRET, updated_at=changed + timedelta(microseconds=1))
+        # 数据库生成的整秒时间不影响版本校验。
+        assert not await repo.delete(snapshot.id, expected_revision=snapshot.revision)
+        assert await repo.replace_source(snapshot, value=_SECRET, now=changed + timedelta(microseconds=1)) is None
         after = await repo.get_info(snapshot.id)
         assert after is not None and after.env_name == "NEW_ENV" and after.updated_at == changed
 
@@ -193,29 +247,28 @@ async def test_replace_source_with_database_timestamp(database: Database) -> Non
 async def test_delete_with_database_timestamp(database: Database) -> None:
     snapshot = await _create_with_database_timestamp(database)
     async with database.transaction() as session:
-        assert await CredentialRepository(session).delete(snapshot)
+        assert await CredentialRepository(session).delete(snapshot.id, expected_revision=snapshot.revision)
 
     async with database.transaction() as session:
         assert await CredentialRepository(session).get_info(snapshot.id) is None
 
 
 @pytest.mark.parametrize(
-    "invalid",
+    ("invalid", "error"),
     [
-        _NOW,
-        _NOW - timedelta(seconds=1),
-        _LATER.replace(tzinfo=None),
-        datetime.fromisoformat("9999-12-31T23:59:59-01:00"),
+        (_LATER.replace(tzinfo=None), ValueError),
+        (datetime.fromisoformat("9999-12-31T23:59:59-01:00"), OverflowError),
     ],
 )
-async def test_invalid_write_time(database: Database, invalid: datetime) -> None:
+async def test_invalid_write_time(database: Database, invalid: datetime, error: type[Exception]) -> None:
     current = await _create(database)
+    # 写入时间交给 UTCDateTime 校验，绑定参数失败时不能改变数据或版本。
+    with pytest.raises(StatementError) as caught:
+        async with database.transaction() as session:
+            await CredentialRepository(session).replace_source(current, value=_SECRET, now=invalid)
+    assert isinstance(caught.value.orig, error)
     async with database.transaction() as session:
-        repo = CredentialRepository(session)
-        with pytest.raises(CredentialValidationError) as caught:
-            await repo.replace_source(current, value=_SECRET, updated_at=invalid)
-        assert caught.value.error is CredentialCode.UPDATE_TIME_INVALID
-        assert await repo.get_info(current.id) == current
+        assert await CredentialRepository(session).get_info(current.id) == current
 
 
 async def test_writes_roll_back_with_the_callers_transaction(database: Database) -> None:
@@ -225,16 +278,16 @@ async def test_writes_roll_back_with_the_callers_transaction(database: Database)
     with pytest.raises(RuntimeError, match="abort"):
         async with database.transaction() as session:
             repo = CredentialRepository(session)
-            await repo.add(credential_id=new_id, kind="api_key", value=_ENV, created_at=_NOW)
-            assert await repo.replace_source(first, value=EncryptedSecret("next", 2, b"mock"), updated_at=_LATER)
-            assert await repo.delete(second)
+            await repo.add(credential_id=new_id, kind="api_key", value=_ENV, now=_NOW)
+            assert await repo.replace_source(first, value=EncryptedSecret("next", 2, b"mock"), now=_LATER)
+            assert await repo.delete(second.id, expected_revision=second.revision)
             raise RuntimeError("abort")
 
     async with database.transaction() as session:
         repo = CredentialRepository(session)
         assert await repo.get_info(new_id) is None
         assert await repo.get_info(first.id) == first
-        assert await repo.get_for_use(first.id) == StoredCredential(first.id, first.kind, _SECRET)
+        assert await repo.get_for_use(first.id) == (StoredCredential(first.id, first.kind, _SECRET), 1)
         assert await repo.get_info(second.id) == second
 
 
@@ -242,7 +295,7 @@ async def test_duplicate_and_referenced_credentials_preserve_original(database: 
     key = uuid7()
     async with database.transaction() as session:
         repo = CredentialRepository(session)
-        await repo.add(credential_id=key, kind="api_key", value=_ENV, created_at=_NOW)
+        await repo.add(credential_id=key, kind="api_key", value=_ENV, now=_NOW)
         current = await repo.get_info(key)
         assert current is not None
         session.add(
@@ -261,11 +314,11 @@ async def test_duplicate_and_referenced_credentials_preserve_original(database: 
 
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
-            await CredentialRepository(session).delete(current)
+            await CredentialRepository(session).delete(current.id, expected_revision=current.revision)
 
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
-            await CredentialRepository(session).add(credential_id=key, kind="api_key", value=_SECRET, created_at=_NOW)
+            await CredentialRepository(session).add(credential_id=key, kind="api_key", value=_SECRET, now=_NOW)
 
     async with database.transaction() as session:
         assert await CredentialRepository(session).get_info(key) == current
@@ -281,19 +334,22 @@ async def test_two_writers_cannot_replace_the_same_snapshot(startup_settings: Da
         snapshot = await _create(first)
         barrier = asyncio.Barrier(2)
 
-        async def replace(db: Database, value: CredentialValue) -> bool:
+        async def replace(db: Database, value: CredentialValue) -> CredentialInfo | None:
             async with db.transaction() as session:
                 await session.connection()
                 await barrier.wait()
-                return await CredentialRepository(session).replace_source(snapshot, value=value, updated_at=_LATER)
+                return await CredentialRepository(session).replace_source(snapshot, value=value, now=_LATER)
 
         other = EnvReference("DEMO_ALTERNATE")
         async with asyncio.TaskGroup() as tasks:
             a = tasks.create_task(replace(first, _SECRET))
             b = tasks.create_task(replace(second, other))
 
-        assert a.result() != b.result()
+        assert (a.result() is None) != (b.result() is None)
+        winner = a.result() or b.result()
+        assert winner is not None and winner.revision == 2
         expected = _SECRET if a.result() else other
         async with first.transaction() as session:
-            saved = await CredentialRepository(session).get_for_use(snapshot.id)
-            assert saved == StoredCredential(snapshot.id, snapshot.kind, expected)
+            repo = CredentialRepository(session)
+            assert await repo.get_info(snapshot.id) == winner
+            assert await repo.get_for_use(snapshot.id) == (StoredCredential(snapshot.id, snapshot.kind, expected), 2)

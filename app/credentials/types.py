@@ -5,8 +5,24 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from pydantic import SecretStr
+
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialValidationError
+
+MAX_REVISION = 2**63 - 1
+
+
+def check_id(value: UUID) -> None:
+    """在访问数据库前校验凭据标识。"""
+    if not isinstance(value, UUID):
+        raise CredentialValidationError(CredentialCode.ID_INVALID)
+
+
+def check_revision(value: int) -> None:
+    """只接受 BIGINT 能表示的正整数，拒绝 bool 和隐式类型转换。"""
+    if type(value) is not int or not 1 <= value <= MAX_REVISION:
+        raise CredentialValidationError(CredentialCode.REVISION_INVALID)
 
 
 def _encode_name(value: str, code: CredentialCode) -> bytes:
@@ -64,12 +80,13 @@ class EncryptedSecret:
             raise CredentialValidationError(CredentialCode.SEALED_INVALID)
 
 
+type CredentialInput = EnvReference | SecretStr
 type CredentialValue = EnvReference | EncryptedSecret
 
 
 @dataclass(frozen=True, slots=True)
 class CredentialInfo:
-    """供配置管理使用的凭据元信息快照，不包含密文。"""
+    """不含密文的凭据快照，修改和删除时使用 revision 校验版本。"""
 
     id: UUID
     kind: str
@@ -79,6 +96,7 @@ class CredentialInfo:
     format_version: int | None
     created_at: datetime
     updated_at: datetime
+    revision: int
 
 
 @dataclass(frozen=True, slots=True)

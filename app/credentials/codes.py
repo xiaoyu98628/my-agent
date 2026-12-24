@@ -14,6 +14,8 @@ class CredentialCode(ErrorCode):
     ENV_MISSING = "credential.env_missing", ErrorKind.FAILED_PRECONDITION, "凭据对应的环境变量未设置"
     ENV_EMPTY = "credential.env_empty", ErrorKind.FAILED_PRECONDITION, "凭据对应的环境变量为空"
 
+    ID_INVALID = "credential.id_invalid", ErrorKind.INVALID_ARGUMENT, "凭据标识必须是 UUID"
+    REVISION_INVALID = "credential.revision_invalid", ErrorKind.INVALID_ARGUMENT, "凭据版本必须为正的 64 位整数"
     KIND_INVALID = "credential.kind_invalid", ErrorKind.INVALID_ARGUMENT, "凭据类型无效"
     ENV_NAME_INVALID = "credential.env_name_invalid", ErrorKind.INVALID_ARGUMENT, "环境变量名无效"
     KEY_NAME_INVALID = "credential.key_name_invalid", ErrorKind.INVALID_ARGUMENT, "密文记录的密钥标识无效"
@@ -24,9 +26,6 @@ class CredentialCode(ErrorCode):
     SECRET_TOO_LONG = "credential.secret_too_long", ErrorKind.INVALID_ARGUMENT, "凭据明文过长"
     SECRET_ENCODING = "credential.secret_encoding", ErrorKind.INVALID_ARGUMENT, "凭据明文无法编码为 UTF-8"
 
-    SNAPSHOT_NAIVE = "credential.snapshot_naive", ErrorKind.INVALID_ARGUMENT, "凭据快照时间必须带时区"
-    SNAPSHOT_RANGE = "credential.snapshot_range", ErrorKind.INVALID_ARGUMENT, "凭据快照时间超出 UTC 可表示范围"
-    UPDATE_TIME_INVALID = "credential.update_time_invalid", ErrorKind.INVALID_ARGUMENT, "更新时间必须带时区且晚于原时间"
     DATA_DIR_INVALID = "credential.data_dir_invalid", ErrorKind.INVALID_ARGUMENT, "应用数据目录必须是绝对路径"
 
     KEYRING_UNSUPPORTED = "credential.keyring_unsupported", ErrorKind.UNSUPPORTED, "当前平台没有受支持的系统密钥库"

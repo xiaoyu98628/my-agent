@@ -1,12 +1,14 @@
 """验证凭据服务的生命周期、运行时解析、事务边界、并发更新和引用保护。"""
 
 import asyncio
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime
 from unittest.mock import PropertyMock, patch
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 import pytest
 from pydantic import SecretStr
+from sqlalchemy import event, select, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
 from app.bootstrap.build import open_application_database
@@ -17,12 +19,14 @@ from app.credentials.errors import (
     CredentialEnvUnavailableError,
     CredentialError,
     CredentialKeyNotFoundError,
+    CredentialKeyringError,
     CredentialValidationError,
 )
 from app.credentials.key_store import MasterKey, SystemKeyStore
+from app.credentials.persistence.models import Credential
 from app.credentials.persistence.repository import CredentialRepository
 from app.credentials.service import CredentialService
-from app.credentials.types import EnvReference
+from app.credentials.types import MAX_REVISION, CredentialInput, EnvReference
 from app.model_provider.persistence.models import Provider
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database
@@ -73,26 +77,35 @@ async def test_environment_is_resolved_on_demand(
 async def test_switch_source_and_preserve_shared_key(service: CredentialService, backend: MemoryKeyring) -> None:
     original = await service.create(kind=_KIND, source=_ENV)
     other = await service.create(kind=_KIND, source=_SECRET)
-    # 调用方可以使用其他时区表示同一个快照时间。
-    local = original.updated_at.astimezone(timezone(timedelta(hours=8)))
-    encrypted = await service.replace_source(original.id, expected_updated_at=local, source=_SECRET)
+    assert original.revision == other.revision == 1
+    encrypted = await service.replace_source(original.id, expected_revision=original.revision, source=_SECRET)
     assert encrypted.id == original.id and encrypted.kind == original.kind
-    assert encrypted.created_at == original.created_at and encrypted.updated_at > original.updated_at
+    assert encrypted.created_at == original.created_at and encrypted.revision == 2
     assert encrypted.source == "encrypted" and encrypted.env_name is None
     assert encrypted.key_id is not None and encrypted.key_id == other.key_id
     assert encrypted == await service.get_info(original.id)
     assert "private-marker" not in repr(encrypted)
     assert await service.resolve(original.id, expected_kind=_KIND) == _SECRET
 
-    changed = await service.replace_source(original.id, expected_updated_at=encrypted.updated_at, source=_ENV)
+    changed = await service.replace_source(original.id, expected_revision=encrypted.revision, source=_ENV)
     assert changed.source == "env" and changed.env_name == _ENV.env_name
     assert changed.key_id is None and changed.format_version is None
-    assert changed.updated_at > encrypted.updated_at
+    assert changed.revision == 3
     with pytest.raises(CredentialEnvUnavailableError):
         await service.resolve(original.id, expected_kind=_KIND)
-    await service.delete(original.id, expected_updated_at=changed.updated_at)
+    await service.delete(original.id, expected_revision=changed.revision)
     assert await service.resolve(other.id, expected_kind=_KIND) == _SECRET
     assert backend.writes == 1
+
+
+@pytest.mark.parametrize("kind", ["", " api_key", "private-marker\x00key", "private-marker\ud800"])
+async def test_invalid_expected_kind_rejected_before_lookup(service: CredentialService, kind: str) -> None:
+    with patch.object(Database, "transaction") as transaction, pytest.raises(CredentialValidationError) as caught:
+        await service.resolve(uuid7(), expected_kind=kind)
+
+    transaction.assert_not_called()
+    assert caught.value.error is CredentialCode.KIND_INVALID
+    assert "private-marker" not in str(caught.value)
 
 
 async def test_wrong_kind_rejected_before_decryption(service: CredentialService, backend: MemoryKeyring) -> None:
@@ -107,19 +120,57 @@ async def test_wrong_kind_rejected_before_decryption(service: CredentialService,
     assert backend.writes == 1
 
 
+@pytest.mark.parametrize("source", [_ENV, _SECRET], ids=["env", "encrypted"])
+async def test_resolve_rejects_invalid_stored_kind(
+    database: Database, service: CredentialService, source: CredentialInput
+) -> None:
+    info = await service.create(kind=_KIND, source=source)
+    async with database.transaction() as session:
+        await session.execute(update(Credential).where(Credential.id == info.id).values(kind="\tprivate-marker"))
+
+    # 记录本身损坏与调用方要求的类型不匹配是两种不同的错误。
+    with patch.object(CredentialCipher, "decrypt") as decrypt, pytest.raises(DatabaseOperationError) as caught:
+        await service.resolve(info.id, expected_kind=_KIND)
+
+    decrypt.assert_not_awaited()
+    assert caught.value.error is DatabaseCode.OPERATION_FAILED
+    assert isinstance(caught.value.__cause__, CredentialValidationError)
+    assert caught.value.__cause__.error is CredentialCode.KIND_INVALID
+    assert "private-marker" not in str(caught.value)
+
+
+@pytest.mark.parametrize("source", [EnvReference("OTHER"), _SECRET], ids=["env", "encrypted"])
+async def test_invalid_stored_kind_prevents_source_replacement(
+    database: Database, service: CredentialService, source: CredentialInput
+) -> None:
+    info = await service.create(kind=_KIND, source=_ENV)
+    async with database.transaction() as session:
+        await session.execute(update(Credential).where(Credential.id == info.id).values(kind="\tapi_key"))
+
+    with patch.object(CredentialCipher, "encrypt") as encrypt, pytest.raises(DatabaseOperationError) as caught:
+        await service.replace_source(info.id, expected_revision=info.revision, source=source)
+
+    encrypt.assert_not_awaited()
+    assert caught.value.error is DatabaseCode.OPERATION_FAILED
+    # get_info 也会拒绝该记录，直接核对数据库中的来源和版本。
+    async with database.transaction() as session:
+        stmt = select(Credential.source, Credential.env_name, Credential.revision).where(Credential.id == info.id)
+        assert (await session.execute(stmt)).one() == ("env", _ENV.env_name, info.revision)
+
+
 async def test_stale_and_missing_records(service: CredentialService, backend: MemoryKeyring) -> None:
     original = await service.create(kind=_KIND, source=_ENV)
-    uid, version = original.id, original.updated_at
-    current = await service.replace_source(uid, expected_updated_at=version, source=EnvReference("OTHER"))
+    uid, revision = original.id, original.revision
+    current = await service.replace_source(uid, expected_revision=revision, source=EnvReference("OTHER"))
     with pytest.raises(CredentialError) as stale:
-        await service.replace_source(uid, expected_updated_at=version, source=_SECRET)
+        await service.replace_source(uid, expected_revision=revision, source=_SECRET)
     assert stale.value.error is CredentialCode.CONFLICT
     with pytest.raises(CredentialError) as failed:
-        await service.delete(uid, expected_updated_at=version)
+        await service.delete(uid, expected_revision=revision)
     assert failed.value.error is CredentialCode.CONFLICT
     assert await service.get_info(uid) == current
 
-    await service.delete(uid, expected_updated_at=current.updated_at)
+    await service.delete(uid, expected_revision=current.revision)
     with pytest.raises(CredentialError) as missing:
         await service.get_info(uid)
     assert missing.value.error is CredentialCode.NOT_FOUND
@@ -127,53 +178,65 @@ async def test_stale_and_missing_records(service: CredentialService, backend: Me
         await service.resolve(uid, expected_kind=_KIND)
     assert missing.value.error is CredentialCode.NOT_FOUND
     with pytest.raises(CredentialError) as stale:
-        await service.delete(uid, expected_updated_at=current.updated_at)
+        await service.delete(uid, expected_revision=current.revision)
     assert stale.value.error is CredentialCode.CONFLICT
     with pytest.raises(CredentialError) as failed:
-        await service.replace_source(uid, expected_updated_at=current.updated_at, source=_SECRET)
+        await service.replace_source(uid, expected_revision=current.revision, source=_SECRET)
     assert failed.value.error is CredentialCode.CONFLICT
     assert backend.writes == 0
 
 
-async def test_naive_snapshot_rejected(service: CredentialService) -> None:
-    info = await service.create(kind=_KIND, source=_ENV)
-    naive = info.updated_at.replace(tzinfo=None)
-    with pytest.raises(CredentialValidationError) as caught:
-        await service.delete(info.id, expected_updated_at=naive)
-    assert caught.value.error is CredentialCode.SNAPSHOT_NAIVE
-    with pytest.raises(CredentialValidationError) as caught:
-        await service.replace_source(info.id, expected_updated_at=naive, source=_SECRET)
-    assert caught.value.error is CredentialCode.SNAPSHOT_NAIVE
-    assert await service.get_info(info.id) == info
+@pytest.mark.parametrize("value", [False, True, 0, -1, 1.0, "1", None, 2**63, datetime(2026, 1, 1, tzinfo=UTC)])
+async def test_invalid_revision_rejected_before_io(service: CredentialService, value: int) -> None:
+    uid = uuid7()
+    with patch.object(Database, "transaction") as transaction, patch.object(CredentialCipher, "encrypt") as encrypt:
+        with pytest.raises(CredentialValidationError) as delete:
+            await service.delete(uid, expected_revision=value)
+        with pytest.raises(CredentialValidationError) as replace:
+            await service.replace_source(uid, expected_revision=value, source=_SECRET)
+
+        assert delete.value.error is replace.value.error is CredentialCode.REVISION_INVALID
+        transaction.assert_not_called()
+        encrypt.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", ["delete", "replace_source"])
-@pytest.mark.parametrize(
-    "stamp",
-    ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"],
-    ids=["below-utc-min", "above-utc-max"],
-)
-async def test_unrepresentable_snapshot_time(
-    service: CredentialService, database: Database, operation: str, stamp: str
+@pytest.mark.parametrize("uid", [None, 1, "00000000-0000-0000-0000-000000000001"])
+async def test_invalid_id_rejected_before_io(service: CredentialService, uid: UUID) -> None:
+    with patch.object(Database, "transaction") as transaction:
+        with pytest.raises(CredentialValidationError) as read:
+            await service.get_info(uid)
+        with pytest.raises(CredentialValidationError) as resolve:
+            await service.resolve(uid, expected_kind=_KIND)
+        with pytest.raises(CredentialValidationError) as replace:
+            await service.replace_source(uid, expected_revision=1, source=_SECRET)
+        with pytest.raises(CredentialValidationError) as delete:
+            await service.delete(uid, expected_revision=1)
+
+        for failure in (read, resolve, replace, delete):
+            assert failure.value.error is CredentialCode.ID_INVALID
+        transaction.assert_not_called()
+
+
+async def test_last_revision_allows_resolve_and_delete_but_no_replacement(
+    database: Database, service: CredentialService, store: SystemKeyStore
 ) -> None:
     info = await service.create(kind=_KIND, source=_ENV)
-    expected = datetime.fromisoformat(stamp)
+    async with database.transaction() as session:
+        await session.execute(update(Credential).where(Credential.id == info.id).values(revision=2**63 - 2))
 
-    # 本地时间合法，但换算到 UTC 时会越界，应在开启事务前拒绝。
-    with (
-        patch.object(Database, "transaction", wraps=database.transaction) as transaction,
-        pytest.raises(ValueError) as caught,
-    ):
-        if operation == "delete":
-            await service.delete(info.id, expected_updated_at=expected)
-        else:
-            await service.replace_source(info.id, expected_updated_at=expected, source=EnvReference("OTHER"))
-
-    assert isinstance(caught.value, CredentialValidationError)
-    assert caught.value.error is CredentialCode.SNAPSHOT_RANGE
-    assert isinstance(caught.value.__cause__, OverflowError)
-    transaction.assert_not_called()
-    assert await service.get_info(info.id) == info
+    last = await service.replace_source(info.id, expected_revision=2**63 - 2, source=_SECRET)
+    assert last.revision == MAX_REVISION == 2**63 - 1
+    assert last.format_version == 1
+    with patch.object(store, "for_encryption") as key, pytest.raises(CredentialError) as caught:
+        await service.replace_source(info.id, expected_revision=last.revision, source=_SECRET)
+    assert caught.value.error is CredentialCode.CONFLICT
+    key.assert_not_called()
+    assert await service.get_info(info.id) == last
+    assert await service.resolve(info.id, expected_kind=_KIND) == _SECRET
+    await service.delete(info.id, expected_revision=last.revision)
+    with pytest.raises(CredentialError) as missing:
+        await service.get_info(info.id)
+    assert missing.value.error is CredentialCode.NOT_FOUND
 
 
 async def test_cancelled_decryption_leaves_connection_available(
@@ -203,24 +266,50 @@ async def test_cancelled_decryption_leaves_connection_available(
         assert await service.resolve(info.id, expected_kind=_KIND) == _SECRET
 
 
-async def test_monotonic_version_on_clock_rollback(database: Database, service: CredentialService) -> None:
-    uid = uuid7()
-    future = datetime(2099, 1, 1, tzinfo=UTC)
-    async with database.transaction() as session:
-        await CredentialRepository(session).add(credential_id=uid, kind=_KIND, value=_ENV, created_at=future)
-    updated = await service.replace_source(uid, expected_updated_at=future, source=EnvReference("OTHER"))
-    assert updated.updated_at == future + timedelta(microseconds=1)
+@pytest.mark.parametrize("cancelled", [False, True], ids=["locked", "cancelled"])
+async def test_interrupted_replacement_preserves_secret_and_allows_retry(
+    service: CredentialService, store: SystemKeyStore, cancelled: bool
+) -> None:
+    initial = await service.create(kind=_KIND, source=_SECRET)
+    replacement = SecretStr("test-replacement")
+    failure = asyncio.CancelledError() if cancelled else CredentialKeyringError(CredentialCode.KEYRING_LOCKED)
+
+    # 预检查已通过，但获取加密密钥时失败。此时不应消耗版本或覆盖原密文。
+    with patch.object(store, "for_encryption", side_effect=failure), pytest.raises(type(failure)) as caught:
+        await service.replace_source(initial.id, expected_revision=initial.revision, source=replacement)
+    assert caught.value is failure
+    assert await service.get_info(initial.id) == initial
+    assert await service.resolve(initial.id, expected_kind=_KIND) == _SECRET
+
+    saved = await service.replace_source(initial.id, expected_revision=initial.revision, source=replacement)
+    assert saved.revision == initial.revision + 1
+    assert await service.resolve(initial.id, expected_kind=_KIND) == replacement
+
+
+async def test_revision_advances_even_when_clock_moves_back(service: CredentialService) -> None:
+    initial = await service.create(kind=_KIND, source=_ENV)
+    earlier = datetime(2000, 1, 1, tzinfo=UTC)
+    with patch("app.credentials.service.datetime") as clock:
+        clock.now.return_value = earlier
+        updated = await service.replace_source(initial.id, expected_revision=initial.revision, source=_ENV)
+
+    assert updated.created_at == initial.created_at
+    assert updated.updated_at == earlier < initial.updated_at
+    assert updated.revision == initial.revision + 1
     with pytest.raises(CredentialError) as failed:
-        await service.delete(uid, expected_updated_at=future)
+        await service.delete(initial.id, expected_revision=initial.revision)
     assert failed.value.error is CredentialCode.CONFLICT
+    assert await service.get_info(initial.id) == updated
 
 
-async def test_failed_readback_rolls_back_writes(service: CredentialService) -> None:
+async def test_failed_returning_mapping_rolls_back_writes(service: CredentialService) -> None:
+    # RETURNING 已执行写入，构造返回对象失败时仍应回滚整个事务。
     uid = uuid7()
+    path = "app.credentials.persistence.repository.CredentialInfo"
     with (
         patch("app.credentials.service.uuid7", return_value=uid),
-        patch.object(CredentialRepository, "get_info", return_value=None),
-        pytest.raises(DatabaseOperationError),
+        patch(path, side_effect=RuntimeError("读取失败")),
+        pytest.raises(RuntimeError, match="读取失败"),
     ):
         await service.create(kind=_KIND, source=_ENV)
     with pytest.raises(CredentialError) as failed:
@@ -229,11 +318,52 @@ async def test_failed_readback_rolls_back_writes(service: CredentialService) -> 
 
     initial = await service.create(kind=_KIND, source=_ENV)
     with (
-        patch.object(CredentialRepository, "get_info", side_effect=[initial, None]),
-        pytest.raises(DatabaseOperationError),
+        patch(path, side_effect=[initial, RuntimeError("读取失败")]),
+        pytest.raises(RuntimeError, match="读取失败"),
     ):
-        await service.replace_source(initial.id, expected_updated_at=initial.updated_at, source=EnvReference("OTHER"))
+        await service.replace_source(initial.id, expected_revision=initial.revision, source=EnvReference("OTHER"))
     assert await service.get_info(initial.id) == initial
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["current", "stale"])
+async def test_delete_uses_one_conditional_statement(
+    database: Database, service: CredentialService, stale: bool
+) -> None:
+    initial = await service.create(kind=_KIND, source=_ENV)
+    current = await service.replace_source(initial.id, expected_revision=initial.revision, source=_SECRET)
+    async with database.transaction() as session:
+        engine = (await session.connection()).sync_engine
+
+    statements: list[str] = []
+
+    def observe(_conn: Connection, _cursor: object, statement: str, *_args: object) -> None:
+        # 只检查凭据表上的业务语句，不收集绑定参数。
+        if "credentials" in statement.lower():
+            statements.append(" ".join(statement.lower().split()))
+
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        if stale:
+            with pytest.raises(CredentialError) as failed:
+                await service.delete(initial.id, expected_revision=initial.revision)
+            assert failed.value.error is CredentialCode.CONFLICT
+        else:
+            await service.delete(current.id, expected_revision=current.revision)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+
+    (statement,) = statements
+    assert statement.startswith("delete ")
+    predicate = statement.partition(" where ")[2].partition(" returning ")[0]
+    assert "revision" in predicate and "updated_at" not in predicate
+    assert "sealed_secret" not in statement
+
+    if stale:
+        assert await service.get_info(initial.id) == current
+    else:
+        with pytest.raises(CredentialError) as missing:
+            await service.get_info(current.id)
+        assert missing.value.error is CredentialCode.NOT_FOUND
 
 
 async def test_referenced_credential_cannot_be_deleted(
@@ -257,11 +387,16 @@ async def test_referenced_credential_cannot_be_deleted(
                     updated_at=info.updated_at,
                 )
             )
+        current = await service.replace_source(info.id, expected_revision=info.revision, source=_SECRET)
+        # 过期删除匹配不到行，只有当前版本才会触发外键限制。
+        with pytest.raises(CredentialError) as stale:
+            await service.delete(info.id, expected_revision=info.revision)
+        assert stale.value.error is CredentialCode.CONFLICT
         with pytest.raises(CredentialError) as caught:
-            await service.delete(info.id, expected_updated_at=info.updated_at)
+            await service.delete(info.id, expected_revision=current.revision)
         assert caught.value.error is CredentialCode.IN_USE
         assert isinstance(caught.value.__cause__, DatabaseConstraintError)
-        assert await service.get_info(info.id) == info
+        assert await service.get_info(info.id) == current
         assert await service.resolve(info.id, expected_kind=_KIND) == _SECRET
 
 
@@ -277,12 +412,15 @@ async def test_unrelated_constraint_is_not_reference_error(service: CredentialSe
         patch.object(CredentialRepository, "delete", side_effect=duplicate.value),
         pytest.raises(DatabaseConstraintError) as caught,
     ):
-        await service.delete(info.id, expected_updated_at=info.updated_at)
+        await service.delete(info.id, expected_revision=info.revision)
     assert caught.value is duplicate.value
     assert await service.get_info(info.id) == info
 
 
-async def test_concurrent_edit_while_waiting_for_key(startup_settings: DatabaseSettings, store: SystemKeyStore) -> None:
+@pytest.mark.parametrize("change", ["replace", "delete"])
+async def test_concurrent_edit_while_waiting_for_key(
+    startup_settings: DatabaseSettings, store: SystemKeyStore, change: str
+) -> None:
     async with asyncio.timeout(10), open_application_database(startup_settings) as db:
         service = CredentialService(db, CredentialCipher(store), environment={})
         info = await service.create(kind=_KIND, source=_ENV)
@@ -297,13 +435,17 @@ async def test_concurrent_edit_while_waiting_for_key(startup_settings: DatabaseS
         # 授权等待期间不能占用 SQLite 的唯一连接。等待结束后需再检查写入条件。
         with patch.object(store, "for_encryption", side_effect=delayed_key):
             pending = asyncio.create_task(
-                service.replace_source(info.id, expected_updated_at=info.updated_at, source=_SECRET)
+                service.replace_source(info.id, expected_revision=info.revision, source=_SECRET)
             )
             try:
                 await ready.wait()
-                winner = await service.replace_source(
-                    info.id, expected_updated_at=info.updated_at, source=EnvReference("NEWER")
-                )
+                if change == "delete":
+                    await service.delete(info.id, expected_revision=info.revision)
+                    winner = None
+                else:
+                    winner = await service.replace_source(
+                        info.id, expected_revision=info.revision, source=EnvReference("NEWER")
+                    )
                 resume.set()
                 with pytest.raises(CredentialError) as failed:
                     await pending
@@ -313,7 +455,12 @@ async def test_concurrent_edit_while_waiting_for_key(startup_settings: DatabaseS
                     pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
 
-        assert await service.get_info(info.id) == winner
+        if winner is None:
+            with pytest.raises(CredentialError) as missing:
+                await service.get_info(info.id)
+            assert missing.value.error is CredentialCode.NOT_FOUND
+        else:
+            assert await service.get_info(info.id) == winner
 
 
 async def test_unknown_constraint_preserves_original_error(service: CredentialService) -> None:
@@ -325,7 +472,7 @@ async def test_unknown_constraint_preserves_original_error(service: CredentialSe
         patch.object(CredentialRepository, "delete", side_effect=error),
         pytest.raises(DatabaseConstraintError) as caught,
     ):
-        await service.delete(info.id, expected_updated_at=info.updated_at)
+        await service.delete(info.id, expected_revision=info.revision)
     assert caught.value is error
     assert await service.get_info(info.id) == info
 

@@ -94,6 +94,13 @@ async def test_service_rejects_raw_text_before_encryption_or_transaction(
         await _assert_type_error(
             service.create, "凭据来源必须是 EnvReference 或 SecretStr", kind="api_key", source="private-marker"
         )
+        await _assert_type_error(
+            service.replace_source,
+            "凭据来源必须是 EnvReference 或 SecretStr",
+            credential_id=uuid7(),
+            expected_revision=1,
+            source="private-marker",
+        )
         encrypt.assert_not_called()
         transaction.assert_not_called()
 
@@ -109,6 +116,6 @@ async def test_repository_rejects_plaintext_before_sql(database: Database) -> No
                 credential_id=uuid7(),
                 kind="api_key",
                 value=SecretStr("private-marker"),
-                created_at=datetime.now(UTC),
+                now=datetime.now(UTC),
             )
             execute.assert_not_called()

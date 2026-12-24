@@ -187,9 +187,7 @@ async def test_environment_secret_is_fresh_and_hidden(app: Application) -> None:
     assert _SECRET.get_secret_value() not in repr(result)
     assert _SECRET.get_secret_value() not in str(result.api_key)
     assert provider.config.base_url not in repr(result)
-    await app.credentials.replace_source(
-        ref.id, expected_updated_at=ref.updated_at, source=EnvReference("TEST_MISSING")
-    )
+    await app.credentials.replace_source(ref.id, expected_revision=ref.revision, source=EnvReference("TEST_MISSING"))
     with pytest.raises(CredentialError) as missing:
         await app.models.resolve(model.id)
     assert missing.value.error is CredentialCode.ENV_MISSING
@@ -268,7 +266,7 @@ async def _change_configuration(
             provider.id, expected_updated_at=provider.updated_at, config=_authenticated(other_ref.id)
         )
     elif change == "rotate":
-        await app.credentials.replace_source(ref.id, expected_updated_at=ref.updated_at, source=_ENV)
+        await app.credentials.replace_source(ref.id, expected_revision=ref.revision, source=_ENV)
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -87,18 +88,18 @@ async def test_committed_change_rejects_inflight_secret(
 
     async with _paused_decryption(reader, store, initial) as (pending, resume):
         if change == "delete":
-            await writer.delete(initial.id, expected_updated_at=initial.updated_at)
+            await writer.delete(initial.id, expected_revision=initial.revision)
         else:
             updated = await writer.replace_source(
-                initial.id, expected_updated_at=initial.updated_at, source=_ENV if change == "env" else _NEW
+                initial.id, expected_revision=initial.revision, source=_ENV if change == "env" else _NEW
             )
-            assert updated.updated_at > initial.updated_at
+            assert updated.revision == initial.revision + 1
             if change != "env":
                 # 两次加密使用同一把主密钥，单独比较 key_id 无法识别替换。
                 assert updated.key_id == initial.key_id
             if change == "restore":
-                restored = await writer.replace_source(initial.id, expected_updated_at=updated.updated_at, source=_OLD)
-                assert restored.updated_at > updated.updated_at
+                restored = await writer.replace_source(initial.id, expected_revision=updated.revision, source=_OLD)
+                assert restored.revision == updated.revision + 1
 
         # 只有写事务成功提交后才允许解密继续，禁止返回旧值或自动改用新值。
         resume.set()
@@ -113,6 +114,28 @@ async def test_committed_change_rejects_inflight_secret(
     else:
         expected = {"encrypted": _NEW, "env": _ENV_VALUE, "restore": _OLD}
         assert await reader.resolve(initial.id, expected_kind=_KIND) == expected[change]
+
+
+async def test_revision_alone_detects_replacement_during_decryption(
+    databases: tuple[Database, Database], store: SystemKeyStore
+) -> None:
+    first, second = databases
+    reader, writer = _service(first, store), _service(second, store)
+    initial = await reader.create(kind=_KIND, source=_OLD)
+
+    async with _paused_decryption(reader, store, initial) as (pending, resume):
+        # 固定写入时间并复用主密钥，让两份元信息只有版本号不同。
+        with patch("app.credentials.service.datetime") as clock:
+            clock.now.return_value = initial.updated_at
+            updated = await writer.replace_source(initial.id, expected_revision=initial.revision, source=_NEW)
+        assert updated == replace(initial, revision=initial.revision + 1)
+
+        resume.set()
+        with pytest.raises(CredentialError) as failed:
+            await pending
+        assert failed.value.error is CredentialCode.CONFLICT
+
+    assert await reader.resolve(initial.id, expected_kind=_KIND) == _NEW
 
 
 @pytest.mark.parametrize("change", ["unchanged", "other", "rollback"])
@@ -130,7 +153,7 @@ async def test_unchanged_version_allows_inflight_secret(
         elif change == "rollback":
             with pytest.raises(RuntimeError, match="撤销删除"):
                 async with second.transaction() as session:
-                    assert await CredentialRepository(session).delete(initial)
+                    assert await CredentialRepository(session).delete(initial.id, expected_revision=initial.revision)
                     raise RuntimeError("撤销删除")
 
         resume.set()
@@ -163,17 +186,15 @@ async def test_env_reference_changed_after_read_is_rejected(
             try:
                 await entered.wait()
                 if change == "delete":
-                    await writer.delete(initial.id, expected_updated_at=initial.updated_at)
+                    await writer.delete(initial.id, expected_revision=initial.revision)
                 else:
-                    updated = await writer.replace_source(
-                        initial.id, expected_updated_at=initial.updated_at, source=_NEW
-                    )
+                    updated = await writer.replace_source(initial.id, expected_revision=initial.revision, source=_NEW)
                     if change == "restore":
                         # 换回完全相同的环境变量名，只有版本能区分这两份存储内容。
                         restored = await writer.replace_source(
-                            initial.id, expected_updated_at=updated.updated_at, source=_ENV
+                            initial.id, expected_revision=updated.revision, source=_ENV
                         )
-                        assert restored.env_name == initial.env_name and restored.updated_at > initial.updated_at
+                        assert restored.env_name == initial.env_name and restored.revision == initial.revision + 2
                 resume.set()
                 with pytest.raises(CredentialError) as failed:
                     await pending
@@ -214,8 +235,8 @@ async def test_version_read_and_metadata_only_recheck(
 
     assert result == (_ENV_VALUE if source == _ENV else _OLD)
     assert len(queries) == 2
-    assert "sealed_secret" in queries[0] and "updated_at" in queries[0]
-    assert "updated_at" in queries[1] and "sealed_secret" not in queries[1] and "*" not in queries[1]
+    assert "sealed_secret" in queries[0] and "revision" in queries[0]
+    assert "revision" in queries[1] and "sealed_secret" not in queries[1] and "*" not in queries[1]
 
 
 @pytest.mark.parametrize("source", [_ENV, _OLD], ids=["env", "encrypted"])

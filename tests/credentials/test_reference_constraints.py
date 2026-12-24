@@ -41,6 +41,22 @@ def test_direct_credential_references_from_multiple_tables(state: str) -> None:
         metadata.remove(other)
 
 
+def test_only_the_matching_foreign_key_on_a_shared_table_is_a_credential_reference() -> None:
+    metadata = load_model_metadata()
+    usage = Table(
+        "shared_usage",
+        metadata,
+        Column("credential_id", Uuid, ForeignKey("credentials.id", name="credential_ref")),
+        Column("provider_id", Uuid, ForeignKey("model_providers.id", name="provider_ref")),
+    )
+    try:
+        # 同一张表可以引用多个目标，约束名称和引用目标必须在同一条外键上匹配。
+        assert is_credential_reference_error(_constraint_error("23503", usage.name, "credential_ref"))
+        assert not is_credential_reference_error(_constraint_error("23503", usage.name, "provider_ref"))
+    finally:
+        metadata.remove(usage)
+
+
 def test_unconfirmed_or_unrelated_constraints_are_not_credential_references() -> None:
     metadata = load_model_metadata()
     (reference,) = metadata.tables["model_providers"].foreign_key_constraints

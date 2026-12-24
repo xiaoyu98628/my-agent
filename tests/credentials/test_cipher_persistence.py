@@ -41,7 +41,7 @@ async def test_encrypted_credential_survives_restart_and_update(
     uid = uuid7()
     original = await client().encrypt(credential_id=uid, kind=_KIND, secret=_SECRET)
     async with open_application_database(startup_settings) as db, db.transaction() as session:
-        await CredentialRepository(session).add(credential_id=uid, kind=_KIND, value=original, created_at=_CREATED)
+        await CredentialRepository(session).add(credential_id=uid, kind=_KIND, value=original, now=_CREATED)
 
     async with open_database(startup_settings) as db, db.transaction() as session:
         row = (
@@ -62,28 +62,29 @@ async def test_encrypted_credential_survives_restart_and_update(
         saved = await repo.get_for_use(uid)
 
     assert snapshot is not None and saved is not None
-    assert saved == StoredCredential(uid, _KIND, original)
-    assert await client().decrypt(saved) == _SECRET
+    assert saved == (StoredCredential(uid, _KIND, original), 1)
+    assert snapshot.revision == 1
+    assert await client().decrypt(saved[0]) == _SECRET
 
     # 共用数据库的另一台客户端缺少主密钥时，不能隐式创建替代密钥。
     foreign = MemoryKeyring()
     other = CredentialCipher(SystemKeyStore(tmp_path / "other", backend_factory=lambda: foreign))
     with pytest.raises(CredentialKeyNotFoundError):
-        await other.decrypt(saved)
+        await other.decrypt(saved[0])
     assert foreign.writes == 0
 
     changed = SecretStr("new-private-marker")
     replacement = await client().encrypt(credential_id=uid, kind=_KIND, secret=changed)
     async with open_database(startup_settings) as db, db.transaction() as session:
         assert await CredentialRepository(session).replace_source(
-            snapshot, value=replacement, updated_at=_CREATED + timedelta(microseconds=1)
+            snapshot, value=replacement, now=_CREATED + timedelta(microseconds=1)
         )
 
     async with open_application_database(startup_settings) as db, db.transaction() as session:
         updated = await CredentialRepository(session).get_for_use(uid)
     assert updated is not None
-    assert updated == StoredCredential(uid, _KIND, replacement)
-    assert await client().decrypt(updated) == changed
+    assert updated == (StoredCredential(uid, _KIND, replacement), 2)
+    assert await client().decrypt(updated[0]) == changed
     assert backend.writes == 1
 
 
@@ -93,7 +94,7 @@ async def test_reject_modified_database_record(database: Database, store: System
     uid = uuid7()
     value = await cipher.encrypt(credential_id=uid, kind=_KIND, secret=_SECRET)
     async with database.transaction() as session:
-        await CredentialRepository(session).add(credential_id=uid, kind=_KIND, value=value, created_at=_CREATED)
+        await CredentialRepository(session).add(credential_id=uid, kind=_KIND, value=value, now=_CREATED)
 
     # 模拟存储层改动，保持表约束有效，验证读取后仍会执行认证和格式检查。
     target = uid
@@ -101,7 +102,7 @@ async def test_reject_modified_database_record(database: Database, store: System
         stmt = update(Credential).where(Credential.id == uid)
         if change == "copy":
             target = uuid7()
-            await CredentialRepository(session).add(credential_id=target, kind=_KIND, value=value, created_at=_CREATED)
+            await CredentialRepository(session).add(credential_id=target, kind=_KIND, value=value, now=_CREATED)
         elif change == "kind":
             await session.execute(stmt.values(kind="password"))
         elif change == "ciphertext":
@@ -115,7 +116,7 @@ async def test_reject_modified_database_record(database: Database, store: System
         record = await CredentialRepository(session).get_for_use(target)
     assert record is not None
     with pytest.raises(CredentialError) as caught:
-        await cipher.decrypt(record)
+        await cipher.decrypt(record[0])
     if change == "version":
         assert type(caught.value) is CredentialError
         assert caught.value.error is CredentialCode.UNSUPPORTED_FORMAT

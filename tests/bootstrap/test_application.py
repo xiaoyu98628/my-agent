@@ -62,7 +62,7 @@ async def test_change_environment_reference_without_reconfiguring(settings: Sett
         assert await app.credentials.resolve(original.id, expected_kind="api_key") == SecretStr("fake-a")
 
         changed = await app.credentials.replace_source(
-            original.id, expected_updated_at=original.updated_at, source=EnvReference("DEMO_B")
+            original.id, expected_revision=original.revision, source=EnvReference("DEMO_B")
         )
         with pytest.raises(CredentialEnvUnavailableError):
             await app.credentials.resolve(changed.id, expected_kind="api_key")

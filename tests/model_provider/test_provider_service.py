@@ -116,13 +116,13 @@ async def test_edit_enable_detach_and_delete(providers: ProviderService, credent
         assert current.created_at == draft.created_at < current.updated_at
         assert "DEMO_TOKEN" not in repr(await providers.list_providers())
     with pytest.raises(CredentialError) as blocked:
-        await credentials.delete(ref.id, expected_updated_at=ref.updated_at)
+        await credentials.delete(ref.id, expected_revision=ref.revision)
     assert blocked.value.error is CredentialCode.IN_USE
 
     new = replace(current.config, enabled=False, credential_id=None, name="已停用")
     local = current.updated_at.astimezone(timezone(timedelta(hours=8)))
     disabled = await providers.update(current.id, expected_updated_at=local, config=new)
-    await credentials.delete(ref.id, expected_updated_at=ref.updated_at)
+    await credentials.delete(ref.id, expected_revision=ref.revision)
     assert disabled.config == new
     await providers.delete(disabled.id, expected_updated_at=disabled.updated_at)
     with pytest.raises(ProviderError) as missing:
@@ -194,14 +194,14 @@ async def test_unique_and_rollback(providers: ProviderService, credentials: Cred
     assert occupied.value.error is ProviderCode.CREDENTIAL_IN_USE
     assert await providers.get(second.id) == second
     with pytest.raises(CredentialError) as blocked:
-        await credentials.delete(old.id, expected_updated_at=old.updated_at)
+        await credentials.delete(old.id, expected_revision=old.revision)
     assert blocked.value.error is CredentialCode.IN_USE
     assert "private-test-marker" not in repr(await providers.list_providers())
     await providers.delete(first.id, expected_updated_at=first.updated_at)
     assert await credentials.get_info(ref.id) == ref
     rebound = await providers.update(second.id, expected_updated_at=second.updated_at, config=config)
     assert rebound.config == config
-    await credentials.delete(old.id, expected_updated_at=old.updated_at)
+    await credentials.delete(old.id, expected_revision=old.revision)
     assert await providers.get(second.id) == rebound
 
 
@@ -294,7 +294,7 @@ async def test_deleted_credential_between_check_and_insert(
 
     async def remove_before_insert(uid: UUID) -> CredentialInfo:
         assert uid == ref.id
-        await credentials.delete(uid, expected_updated_at=ref.updated_at)
+        await credentials.delete(uid, expected_revision=ref.revision)
         return ref
 
     with patch.object(credentials, "get_info", side_effect=remove_before_insert), pytest.raises(ProviderError) as err:
