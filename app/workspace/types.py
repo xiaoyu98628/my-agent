@@ -9,6 +9,8 @@ from uuid import UUID
 from app.workspace.codes import WorkspaceCode
 from app.workspace.errors import WorkspaceValidationError
 
+MAX_REVISION = 2**63 - 1
+
 type WorkspaceView = Literal["active", "archived", "deleted"]
 type WorkspaceAction = Literal["pin", "unpin", "archive", "unarchive", "delete", "restore"]
 
@@ -25,6 +27,12 @@ def check_id(value: UUID) -> None:
         raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
 
+def check_revision(value: int) -> None:
+    """只接受数据库 BIGINT 能表示的正整数，拒绝 bool 和隐式类型转换。"""
+    if type(value) is not int or not 1 <= value <= MAX_REVISION:
+        raise WorkspaceValidationError(WorkspaceCode.INVALID)
+
+
 @dataclass(frozen=True, slots=True)
 class GroupInfo:
     """分组快照，删除分组保留所有工作区。"""
@@ -33,6 +41,7 @@ class GroupInfo:
     name: str
     created_at: datetime
     updated_at: datetime
+    revision: int
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -71,7 +80,7 @@ class WorkspaceInput:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceInfo:
-    """工作区快照，版本由 updated_at 表示。"""
+    """工作区快照，后续修改使用 revision 校验版本。"""
 
     id: UUID
     config: WorkspaceInput
@@ -80,6 +89,7 @@ class WorkspaceInfo:
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    revision: int
 
 
 @dataclass(frozen=True, slots=True)

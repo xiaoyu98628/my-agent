@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import UUID, uuid7
 
 from app.storage.database import Database
@@ -23,22 +23,13 @@ from app.workspace.types import (
     WorkspaceView,
     check_id,
     check_name,
+    check_revision,
 )
 
 
-def _versions(expected: datetime) -> tuple[datetime, datetime]:
-    if not isinstance(expected, datetime) or expected.utcoffset() is None:
+def _check_config(config: WorkspaceInput) -> None:
+    if not isinstance(config, WorkspaceInput):
         raise WorkspaceValidationError(WorkspaceCode.INVALID)
-
-    try:
-        expected = expected.astimezone(UTC)
-
-        return expected, max(
-            datetime.now(UTC),
-            expected + timedelta(microseconds=1),
-        )
-    except OverflowError:
-        raise WorkspaceValidationError(WorkspaceCode.INVALID) from None
 
 
 def _check_limit(limit: int) -> None:
@@ -47,7 +38,7 @@ def _check_limit(limit: int) -> None:
 
 
 class WorkspaceService:
-    """管理项目及其目录元数据，不移动文件，也不授予工具访问权限。"""
+    """管理工作区及其目录元数据，不移动文件，也不授予工具访问权限。"""
 
     def __init__(self, database: Database) -> None:
         self._database = database
@@ -56,11 +47,11 @@ class WorkspaceService:
         """创建一级分组。"""
         check_name(name)
 
-        async with self._database.transaction() as session:
-            return await WorkspaceRepository(session).add_group(
+        async with self._repository() as repo:
+            return await repo.add_group(
                 uuid7(),
-                name,
-                datetime.now(UTC),
+                name=name,
+                now=datetime.now(UTC),
             )
 
     async def list_groups(
@@ -75,28 +66,30 @@ class WorkspaceService:
         if after_id is not None:
             check_id(after_id)
 
-        async with self._database.transaction() as session:
-            return await WorkspaceRepository(session).list_groups(after_id, limit)
+        async with self._repository() as repo:
+            return await repo.list_groups(
+                after_id=after_id,
+                limit=limit,
+            )
 
     async def rename_group(
         self,
         group_id: UUID,
         *,
         name: str,
-        expected_updated_at: datetime,
+        expected_revision: int,
     ) -> GroupInfo:
-        """按版本修改名称。"""
+        """按版本重命名分组，记录已删除或版本失效时返回冲突。"""
         check_id(group_id)
         check_name(name)
+        check_revision(expected_revision)
 
-        expected, now = _versions(expected_updated_at)
-
-        async with self._database.transaction() as session:
-            group = await WorkspaceRepository(session).rename_group(
+        async with self._repository() as repo:
+            group = await repo.rename_group(
                 group_id,
-                name,
-                expected,
-                now,
+                name=name,
+                expected_revision=expected_revision,
+                now=datetime.now(UTC),
             )
 
             if group is None:
@@ -108,30 +101,43 @@ class WorkspaceService:
         self,
         group_id: UUID,
         *,
-        expected_updated_at: datetime,
+        expected_revision: int,
     ) -> None:
-        """保留分组下所有项目，包括已归档和已删除项目。"""
+        """删除分组，保留全部工作区并推进成员版本。"""
         check_id(group_id)
+        check_revision(expected_revision)
 
-        expected, now = _versions(expected_updated_at)
+        async with self._repository() as repo:
+            deleted = await repo.delete_group(
+                group_id,
+                expected_revision=expected_revision,
+                now=datetime.now(UTC),
+            )
 
-        async with self._database.transaction() as session:
-            if not await WorkspaceRepository(session).delete_group(group_id, expected, now):
+            if not deleted:
+                # 可能已有部分成员解除关联，必须在退出事务前抛错。
                 raise WorkspaceError(WorkspaceCode.CONFLICT)
 
     async def create(self, config: WorkspaceInput) -> WorkspaceInfo:
-        """创建工作区，回收站中的同主目录项目需要显式恢复。"""
-        config = await asyncio.to_thread(normalize_directories, config)
+        """创建工作区，回收站中的同主目录工作区需要显式恢复。"""
+        _check_config(config)
 
-        async with self._writer() as repo:
-            return await repo.add(uuid7(), config, datetime.now(UTC))
+        if config.root_path is not None:
+            config = await asyncio.to_thread(normalize_directories, config)
+
+        async with self._repository(writing_config=True) as repo:
+            return await repo.add(
+                uuid7(),
+                config=config,
+                now=datetime.now(UTC),
+            )
 
     async def get(self, workspace_id: UUID) -> WorkspaceInfo:
         """返回完整快照，即使目录已离线也可查询。"""
         check_id(workspace_id)
 
-        async with self._database.transaction() as session:
-            info = await WorkspaceRepository(session).get(workspace_id)
+        async with self._repository() as repo:
+            info = await repo.get(workspace_id)
 
         if info is None:
             raise WorkspaceError(WorkspaceCode.NOT_FOUND)
@@ -147,7 +153,7 @@ class WorkspaceService:
         offset: int = 0,
         limit: int = 100,
     ) -> WorkspacePage:
-        """默认查询所有活动项目，ungrouped=True 仅查未分组项目。"""
+        """默认查询所有活动工作区，ungrouped=True 仅查未分组工作区。"""
         _check_limit(limit)
 
         if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
@@ -162,13 +168,13 @@ class WorkspaceService:
             if ungrouped:
                 raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
-        async with self._database.transaction() as session:
-            return await WorkspaceRepository(session).list_workspaces(
-                view,
-                group_id,
-                ungrouped,
-                offset,
-                limit,
+        async with self._repository() as repo:
+            return await repo.list_workspaces(
+                view=view,
+                group_id=group_id,
+                ungrouped=ungrouped,
+                offset=offset,
+                limit=limit,
             )
 
     async def update(
@@ -176,80 +182,118 @@ class WorkspaceService:
         workspace_id: UUID,
         *,
         config: WorkspaceInput,
-        expected_updated_at: datetime,
+        expected_revision: int,
     ) -> WorkspaceInfo:
-        """整体替换配置。切换主目录时同时传入新的附加目录列表。"""
-        old, now = await self._snapshot(workspace_id, expected_updated_at)
+        """整体替换配置，只在目录变化时访问文件系统。"""
+        _check_config(config)
 
-        if (config.root_path, config.additional_paths) != (old.config.root_path, old.config.additional_paths):
+        current = await self._snapshot(
+            workspace_id,
+            expected_revision,
+        )
+
+        previous = current.config
+
+        directories_changed = (
+            config.root_path != previous.root_path or config.additional_paths != previous.additional_paths
+        )
+
+        if directories_changed and config.root_path is not None:
             config = await asyncio.to_thread(normalize_directories, config)
 
-        return await self._save(
-            replace(old, config=config, updated_at=now),
-            old.updated_at,
+        updated = replace(
+            current,
+            config=config,
+            updated_at=datetime.now(UTC),
         )
+
+        return await self._save(updated)
 
     async def change_state(
         self,
         workspace_id: UUID,
         *,
         action: WorkspaceAction,
-        expected_updated_at: datetime,
+        expected_revision: int,
     ) -> WorkspaceInfo:
-        """置顶、归档、软删除及对应的逆操作，恢复时保留原归档和置顶状态。"""
+        """置顶、归档、软删除及其逆操作，恢复时保留原归档和置顶状态。"""
+        if action not in (
+            "pin",
+            "unpin",
+            "archive",
+            "unarchive",
+            "delete",
+            "restore",
+        ):
+            raise WorkspaceValidationError(WorkspaceCode.INVALID)
+
         restoring = action == "restore"
 
-        old, now = await self._snapshot(
+        current = await self._snapshot(
             workspace_id,
-            expected_updated_at,
+            expected_revision,
             restoring=restoring,
         )
 
+        now = datetime.now(UTC)
+
         match action:
             case "pin" | "unpin":
-                info = replace(old, pinned_at=now if action == "pin" else None)
+                updated = replace(
+                    current,
+                    pinned_at=now if action == "pin" else None,
+                    updated_at=now,
+                )
 
             case "archive" | "unarchive":
-                info = replace(old, archived_at=now if action == "archive" else None)
+                updated = replace(
+                    current,
+                    archived_at=now if action == "archive" else None,
+                    updated_at=now,
+                )
 
             case "delete" | "restore":
-                info = replace(old, deleted_at=now if action == "delete" else None)
+                updated = replace(
+                    current,
+                    deleted_at=now if action == "delete" else None,
+                    updated_at=now,
+                )
 
             case _:
                 raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
-        return await self._save(
-            replace(info, updated_at=now),
-            old.updated_at,
-            restoring=restoring,
-        )
+        return await self._save(updated, restoring=restoring)
 
     async def _snapshot(
         self,
         workspace_id: UUID,
-        expected_updated_at: datetime,
+        expected_revision: int,
         *,
         restoring: bool = False,
-    ) -> tuple[WorkspaceInfo, datetime]:
-        expected, now = _versions(expected_updated_at)
+    ) -> WorkspaceInfo:
+        check_revision(expected_revision)
 
-        old = await self.get(workspace_id)
+        current = await self.get(workspace_id)
 
-        if old.updated_at != expected or (old.deleted_at is not None) != restoring:
+        deleted = current.deleted_at is not None
+
+        if current.revision != expected_revision or deleted != restoring:
             raise WorkspaceError(WorkspaceCode.CONFLICT)
 
-        return old, now
+        return current
 
     async def _save(
         self,
         info: WorkspaceInfo,
-        expected: datetime,
         *,
         restoring: bool = False,
     ) -> WorkspaceInfo:
-        # 快照读取与写入之间可能有其他编辑，最终以数据库条件更新为准。
-        async with self._writer() as repo:
-            saved = await repo.update(info, expected, restoring=restoring)
+        # 读事务已结束，读取后发生的并发修改由数据库的条件更新识别。
+        async with self._repository(writing_config=True) as repo:
+            saved = await repo.update(
+                info,
+                restoring=restoring,
+            )
 
             if saved is None:
                 raise WorkspaceError(WorkspaceCode.CONFLICT)
@@ -257,13 +301,17 @@ class WorkspaceService:
             return saved
 
     @asynccontextmanager
-    async def _writer(self) -> AsyncGenerator[WorkspaceRepository]:
+    async def _repository(
+        self,
+        *,
+        writing_config: bool = False,
+    ) -> AsyncGenerator[WorkspaceRepository]:
         try:
             async with self._database.transaction() as session:
                 yield WorkspaceRepository(session)
 
         except DatabaseConstraintError as exc:
-            code = workspace_constraint(exc)
+            code = workspace_constraint(exc) if writing_config else None
 
             if code is None:
                 raise
