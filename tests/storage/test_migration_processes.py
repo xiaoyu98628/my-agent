@@ -16,10 +16,10 @@ from sqlalchemy import event, inspect
 from sqlalchemy.engine import Connection, Engine
 
 from app.bootstrap.build import open_application_database
+from app.bootstrap.model_registry import load_model_metadata
 from app.config import settings
 from app.config.database import DatabaseSettings
 from app.storage.database import open_database
-from app.storage.model_registry import load_model_metadata
 from app.storage.schema import check_schema_version
 
 _INI = str(Path(__file__).resolve().parents[2] / "app/storage/alembic.ini")

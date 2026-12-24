@@ -12,6 +12,7 @@ import pytest_asyncio
 from sqlalchemy import select, text, update
 
 from app.bootstrap.build import open_application
+from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
 from app.credentials.service import CredentialService
@@ -30,7 +31,6 @@ from app.model_provider.types import ProviderInput
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseConstraintError, DatabaseError, DatabaseOperationError
-from app.storage.model_registry import load_model_metadata
 
 _PROVIDER = ProviderInput(name="测试连接", base_url="https://example.test/v1", auth_type="none", enabled=True)
 

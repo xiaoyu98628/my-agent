@@ -7,6 +7,8 @@ from typing import Literal
 
 import httpx
 
+from app.bootstrap.application import Application
+from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings
 from app.config.loader import ensure_config_file
 from app.config.settings import Settings
@@ -16,15 +18,19 @@ from app.credentials.service import CredentialService
 from app.inference.client import ModelClient
 from app.model_provider.model_service import ModelService
 from app.model_provider.service import ProviderService
-from app.runtime.application import Application
 from app.runtime.paths import default_config_file
+from app.runtime.resources import preserve_primary_error
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseError
 from app.storage.migration import ensure_database_schema
-from app.storage.model_registry import load_model_metadata
 from app.workspace.service import WorkspaceService
 
-type StartupStage = Literal["data_dir", "config", "database_open", "database_schema"]
+type StartupStage = Literal[
+    "data_dir",
+    "config",
+    "database_open",
+    "database_schema",
+]
 
 
 class StartupError(Exception):
@@ -44,11 +50,12 @@ def load_startup_settings() -> Settings:
 
     try:
         ensure_config_file(path)
-        settings = Settings(config_file=path)
 
-        # 提前校验 SQLite 路径，此时尚未打开数据库。
-        _ = settings.database.url
+        settings = Settings(config_file=path)
+        settings.database.validate_target(config_file=path)
+
         return settings
+
     except (OSError, ValueError) as exc:
         raise StartupError("config") from exc
 
@@ -87,14 +94,23 @@ async def open_application(
         # 主密钥索引属于本机数据目录，与数据库类型和位置无关。
         key_store = SystemKeyStore(data_dir=settings.config_file.parent)
         cipher = CredentialCipher(key_store)
-        credentials = CredentialService(database, cipher, environment=environment)
+
+        credentials = CredentialService(
+            database,
+            cipher,
+            environment=environment,
+        )
+
         providers = ProviderService(database, credentials)
         models = ModelService(database, credentials)
 
         # TLS 初始化会读取证书文件。应用共享连接池，每次调用独立解析模型和凭据。
-        pool = await asyncio.to_thread(httpx.AsyncHTTPTransport, trust_env=False)
+        pool = await asyncio.to_thread(
+            httpx.AsyncHTTPTransport,
+            trust_env=False,
+        )
 
-        async with pool:
+        async with preserve_primary_error(pool, name="HTTP 连接池"):
             yield Application(
                 name=settings.app.name,
                 credentials=credentials,

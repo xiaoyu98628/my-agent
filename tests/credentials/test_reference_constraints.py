@@ -5,10 +5,10 @@ from asyncpg.exceptions import PostgresError
 from sqlalchemy import Column, ForeignKey, Table, Uuid
 from sqlalchemy.exc import IntegrityError
 
+from app.bootstrap.model_registry import load_model_metadata
 from app.credentials.persistence.constraints import is_credential_reference_error
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseConstraintError
-from app.storage.model_registry import load_model_metadata
 
 
 def _constraint_error(state: str, table: str | None, name: str | None) -> DatabaseConstraintError:

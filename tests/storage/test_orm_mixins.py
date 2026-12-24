@@ -7,12 +7,13 @@ from uuid import uuid7
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, update
+from sqlalchemy import BigInteger, select, update
 from sqlalchemy.orm import DeclarativeBase, Mapped
 
 from app.config.database import DatabaseSettings
 from app.storage.database import Database, open_database
-from app.storage.orm.mixins import CreatedAtMixin, DeletedAtMixin, TimestampMixin, UUIDPrimaryKeyMixin
+from app.storage.errors import DatabaseConstraintError
+from app.storage.orm.mixins import CreatedAtMixin, DeletedAtMixin, RevisionMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class _Base(DeclarativeBase):
@@ -35,6 +36,10 @@ class _Folder(UUIDPrimaryKeyMixin, TimestampMixin, DeletedAtMixin, _Base):
 
 class _Link(UUIDPrimaryKeyMixin, DeletedAtMixin, _Base):
     __tablename__ = "test_links"
+
+
+class _Versioned(UUIDPrimaryKeyMixin, RevisionMixin, _Base):
+    __tablename__ = "test_versioned"
 
 
 @pytest_asyncio.fixture
@@ -62,6 +67,25 @@ def test_deleted_at_does_not_require_timestamps() -> None:
     links = _Base.metadata.tables["test_links"]
     assert set(links.columns.keys()) == {"id", "deleted_at"}
     assert links.c.deleted_at.nullable
+
+
+@pytest.mark.asyncio
+async def test_revision_is_independent_of_timestamps_and_enforced_by_database(database: Database) -> None:
+    table = _Base.metadata.tables["test_versioned"]
+    assert list(table.columns.keys()) == ["id", "revision"]
+    assert isinstance(table.c.revision.type, BigInteger)
+    assert table.c.revision.server_default is not None
+    assert not table.c.revision.nullable
+
+    async with database.transaction() as session:
+        session.add(_Versioned(id=uuid7()))
+    for invalid in (0, -1, 1.5):
+        with pytest.raises(DatabaseConstraintError):
+            async with database.transaction() as session:
+                await session.execute(update(_Versioned).values(revision=invalid))
+
+    async with database.transaction() as session:
+        assert (await session.scalars(select(_Versioned.revision))).one() == 1
 
 
 @pytest.mark.asyncio

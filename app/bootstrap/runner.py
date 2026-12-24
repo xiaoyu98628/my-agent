@@ -6,11 +6,11 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import ExitStack
 
+from app.bootstrap.application import Application
 from app.bootstrap.build import StartupError, StartupStage, load_startup_settings, open_application
 from app.bootstrap.diagnostics import startup_diagnostic
 from app.bootstrap.logging import configure_logging
 from app.errors.base import AppError
-from app.runtime.application import Application
 from app.runtime.codes import RuntimeCode
 
 type Entry = Callable[[Application], int | Awaitable[int]]

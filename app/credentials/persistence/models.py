@@ -6,10 +6,10 @@ from sqlalchemy import CheckConstraint, LargeBinary, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.storage.orm.base import Base
-from app.storage.orm.mixins import TimestampMixin, UUIDPrimaryKeyMixin
+from app.storage.orm.mixins import RevisionMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
 
-class Credential(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+class Credential(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     """保存一份凭据的来源和存储信息，密文需要显式查询。"""
 
     __tablename__ = "credentials"

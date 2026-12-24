@@ -1,5 +1,6 @@
 """验证应用模型的独立加载、注册清单和 SQLite、PostgreSQL 中实际创建的表结构。"""
 
+import ast
 import subprocess
 import sys
 from pathlib import Path
@@ -11,14 +12,37 @@ from sqlalchemy import Column, Integer, MetaData, Table, inspect
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-import app.storage.model_registry as registry
+import app.bootstrap.model_registry as registry
 from app.credentials.persistence.models import Credential
 from app.model_provider.persistence.models import Model, Provider
 from app.storage.database import Database
+from app.storage.metadata import validate_model_metadata
 from app.storage.orm.base import Base
 from app.workspace.persistence.models import Workspace, WorkspaceGroup
 
 _TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "models")
+
+
+def test_storage_core_has_no_application_or_domain_imports() -> None:
+    # Alembic 的 env.py 是独立装配入口，迁移脚本也不属于存储核心。
+    root = Path(__file__).resolve().parents[2] / "app" / "storage"
+    forbidden = {"bootstrap", "credentials", "model_provider", "workspace", "inference", "stdio"}
+    violations: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        if "migrations" in path.relative_to(root).parts:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                modules = [f"{node.module}.{alias.name}" for alias in node.names]
+            else:
+                continue
+            for module in modules:
+                package, _, rest = module.partition(".")
+                if package == "app" and rest.partition(".")[0] in forbidden:
+                    violations.append(f"{path.relative_to(root)}:{node.lineno} 导入了 {module}")
+    assert not violations, "\n".join(violations)
 
 
 @pytest.mark.parametrize("first", ["registry", "provider", "credentials", "workspace"])
@@ -27,6 +51,7 @@ def test_registry_loads_all_tables_in_a_fresh_interpreter(tmp_path: Path, first:
     script = """
 import sys
 sys.path.insert(0, sys.argv[1])
+from app.storage.metadata import validate_model_metadata
 from app.storage.orm.base import Base
 assert not Base.metadata.tables
 if sys.argv[2] == "provider":
@@ -39,7 +64,7 @@ elif sys.argv[2] == "workspace":
     from app.workspace.service import WorkspaceService
     assert "app.model_provider.persistence.models" not in sys.modules
     assert "app.credentials.persistence.models" not in sys.modules
-from app.storage.model_registry import load_model_metadata
+from app.bootstrap.model_registry import load_model_metadata
 metadata = load_model_metadata()
 assert metadata is Base.metadata
 assert load_model_metadata() is metadata
@@ -86,6 +111,7 @@ def test_registered_table_and_all_columns_have_comments(table_name: str) -> None
     ("models", "message"),
     [
         ((), "不能为空"),
+        ((Credential, Credential), "重复声明.*credentials"),
         ((Provider, Model, WorkspaceGroup, Workspace), "credentials"),
         ((Credential, Provider, WorkspaceGroup, Workspace), "models"),
         ((Credential, Provider, Model, Workspace), "workspace_groups"),
@@ -93,12 +119,9 @@ def test_registered_table_and_all_columns_have_comments(table_name: str) -> None
         ((Base,), "Base.registry"),
     ],
 )
-def test_rejects_incomplete_or_unmapped_models(
-    monkeypatch: pytest.MonkeyPatch, models: tuple[type[Base], ...], message: str
-) -> None:
-    monkeypatch.setattr(registry, "_ORM_MODELS", models)
+def test_rejects_invalid_model_list(models: tuple[type[Base], ...], message: str) -> None:
     with pytest.raises(RuntimeError, match=message):
-        registry.load_model_metadata()
+        validate_model_metadata(models)
 
 
 def test_rejects_another_mapper_registry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -109,6 +132,7 @@ def test_rejects_another_mapper_registry(monkeypatch: pytest.MonkeyPatch) -> Non
         __tablename__ = "other"
         id: Mapped[int] = mapped_column(primary_key=True)
 
+    # 在装配入口模拟误注册其他基类的模型，不污染生产映射。
     monkeypatch.setattr(registry, "_ORM_MODELS", (Other,))
     with pytest.raises(RuntimeError, match="Other .*Base.registry"):
         registry.load_model_metadata()
@@ -125,7 +149,7 @@ def test_rejects_same_table_name_in_another_metadata(monkeypatch: pytest.MonkeyP
         id: Mapped[int] = mapped_column(primary_key=True)
 
     Table("sample", TestBase.metadata, Column("id", Integer, primary_key=True))
-    monkeypatch.setattr(registry, "Base", TestBase)
+    monkeypatch.setattr("app.storage.metadata.Base", TestBase)
     monkeypatch.setattr(registry, "_ORM_MODELS", (WrongTable,))
     with pytest.raises(RuntimeError, match="WrongTable .*Base.metadata"):
         registry.load_model_metadata()

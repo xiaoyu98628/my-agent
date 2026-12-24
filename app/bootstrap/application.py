@@ -14,6 +14,7 @@ class Application:
     """仅在应用上下文内使用，业务组件按需接收其中的依赖。"""
 
     name: str
+
     credentials: CredentialService = field(repr=False)
     providers: ProviderService = field(repr=False)
     models: ModelService = field(repr=False)

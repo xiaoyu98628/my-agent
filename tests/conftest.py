@@ -11,11 +11,11 @@ from sqlalchemy import MetaData
 from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 from sqlalchemy.schema import CreateSchema, CreateTable, DropSchema
 
+from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
 from app.storage.database import Database, open_database
 from app.storage.engine import create_database_engine
-from app.storage.model_registry import load_model_metadata
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

@@ -7,10 +7,10 @@ from sqlalchemy import JSON, Boolean, CheckConstraint, ForeignKey, Text, UniqueC
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.storage.orm.base import Base
-from app.storage.orm.mixins import TimestampMixin, UUIDPrimaryKeyMixin
+from app.storage.orm.mixins import RevisionMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
 
-class Provider(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+class Provider(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     """保存供应商连接，停用时允许暂未配置认证凭据。"""
 
     __tablename__ = "model_providers"
@@ -56,7 +56,7 @@ class Provider(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
-class Model(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+class Model(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     """保存连接下的模型规格、能力和默认调用参数。"""
 
     __tablename__ = "models"

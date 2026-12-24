@@ -7,17 +7,18 @@ from typing import Never
 from unittest.mock import Mock
 from uuid import uuid7
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
 from app.bootstrap import build, runner
+from app.bootstrap.application import Application
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialEnvUnavailableError, CredentialKeyNotFoundError
 from app.credentials.key_store import SystemKeyStore
 from app.credentials.types import EnvReference
-from app.runtime.application import Application
 from app.runtime.codes import RuntimeCode
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database
@@ -137,6 +138,60 @@ async def test_assembly_failure_closes_database_and_preserves_error(
         async with database.transaction():
             pytest.fail("装配失败后数据库应已关闭")
     assert failed.value.error is DatabaseCode.CLOSED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["normal", "error", "cancel"])
+async def test_pool_close_failure_preserves_exit_reason(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    close_error = httpx.CloseError("private-cleanup")
+    primary = RuntimeError("业务操作失败")
+    close_count = 0
+    opened: list[Application] = []
+
+    class FailingPool(httpx.AsyncBaseTransport):
+        async def aclose(self) -> None:
+            nonlocal close_count
+            close_count += 1
+            raise close_error
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda *, trust_env: FailingPool())
+
+    async def run() -> None:
+        async with build.open_application(settings, environment={}) as app:
+            opened.append(app)
+            if case == "error":
+                raise primary
+            if case == "cancel":
+                # 将取消隔离在子任务中，真实经过上下文管理器的退出路径。
+                task = asyncio.current_task()
+                assert task is not None
+                task.cancel()
+                await asyncio.sleep(0)
+
+    worker = asyncio.create_task(run())
+    if case == "normal":
+        with pytest.raises(httpx.CloseError) as failed_close:
+            await worker
+        assert failed_close.value is close_error
+    elif case == "error":
+        with pytest.raises(RuntimeError) as failed:
+            await worker
+        assert failed.value is primary
+        assert primary.__context__ is None
+        assert any("HTTP" in note and "CloseError" in note for note in primary.__notes__)
+        assert "private-cleanup" not in str(primary.__notes__)
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        assert worker.cancelled()
+
+    assert close_count == 1
+    [app] = opened
+    with pytest.raises(DatabaseError) as closed:
+        await app.credentials.get_info(uuid7())
+    assert closed.value.error is DatabaseCode.CLOSED
 
 
 @pytest.mark.asyncio

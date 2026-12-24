@@ -1,8 +1,8 @@
 """create models
 
-Revision ID: 2f224c54bafe
-Revises: 654f1b855742
-Create Date: 2026-12-22 20:53:46.036703
+Revision ID: a46b523de3a1
+Revises: 8f1bcab8365e
+Create Date: 2026-12-24 15:54:31.312991
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "2f224c54bafe"
-down_revision: str | Sequence[str] | None = "654f1b855742"
+revision: str = "a46b523de3a1"
+down_revision: str | Sequence[str] | None = "8f1bcab8365e"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -54,6 +54,17 @@ def upgrade() -> None:
         ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, comment="更新时间"),
+        sa.Column(
+            "revision",
+            sa.BigInteger(),
+            server_default=sa.text("1"),
+            nullable=False,
+            comment="乐观锁版本号",
+        ),
+        sa.CheckConstraint(
+            "revision >= 1 AND revision = CAST(revision AS BIGINT)",
+            name=op.f("ck_models_revision_valid"),
+        ),
         sa.CheckConstraint(
             "context_window > 0 AND context_window = CAST(context_window AS INTEGER)",
             name=op.f("ck_models_context_window_valid"),

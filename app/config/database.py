@@ -49,7 +49,12 @@ class PostgreSQLSettings(ConfigModel):
         return value
 
 
-def _sqlite_path(directory: Path, path: Path) -> Path:
+def _sqlite_path(
+    directory: Path,
+    path: Path,
+    *,
+    config_file: Path | None = None,
+) -> Path:
     if not directory.is_absolute():
         raise ConfigError(ConfigCode.RELATIVE_ROOT)
 
@@ -65,7 +70,12 @@ def _sqlite_path(directory: Path, path: Path) -> Path:
     if not target.is_relative_to(root) or target == root or target.is_dir():
         raise ConfigError(ConfigCode.SQLITE_LOCATION)
 
-    if paths.is_reserved_path(target, root / paths.CONFIG_FILENAME):
+    default_file = root / paths.CONFIG_FILENAME
+
+    if paths.is_reserved_path(target, default_file):
+        raise ConfigError(ConfigCode.SQLITE_FILE)
+
+    if config_file is not None and config_file != default_file and paths.is_reserved_path(target, config_file):
         raise ConfigError(ConfigCode.SQLITE_FILE)
 
     return target
@@ -88,8 +98,16 @@ class DatabaseSettings(ConfigModel):
     @model_validator(mode="after")
     def validate_selected_driver(self) -> Self:
         """选择 PostgreSQL 时，在创建配置对象时检查必填配置段。"""
-        _ = self.selected
+        if self.driver == "postgresql":
+            self._require_postgresql()
+
         return self
+
+    def _require_postgresql(self) -> PostgreSQLSettings:
+        if self.postgresql is None:
+            raise ConfigError(ConfigCode.POSTGRESQL)
+
+        return self.postgresql
 
     @property
     def selected(self) -> SQLiteSettings | PostgreSQLSettings:
@@ -97,10 +115,18 @@ class DatabaseSettings(ConfigModel):
         if self.driver == "sqlite":
             return self.sqlite
 
-        if self.postgresql is None:
-            raise ConfigError(ConfigCode.POSTGRESQL)
+        return self._require_postgresql()
 
-        return self.postgresql
+    def validate_target(self, *, config_file: Path) -> None:
+        """预检当前数据库目标，不建目录、不创建连接，也不缓存解析结果。"""
+        selected = self.selected
+
+        if isinstance(selected, SQLiteSettings):
+            _sqlite_path(
+                self.data_dir,
+                selected.path,
+                config_file=config_file,
+            )
 
     @property
     def url(self) -> URL:
@@ -115,11 +141,13 @@ class DatabaseSettings(ConfigModel):
                 database=str(path),
             )
 
+        password = selected.password
+
         return URL.create(
             "postgresql+asyncpg",
             host=selected.host,
             port=selected.port,
             database=selected.database,
             username=selected.username,
-            password=(selected.password.get_secret_value() if selected.password is not None else None),
+            password=password.get_secret_value() if password is not None else None,
         )

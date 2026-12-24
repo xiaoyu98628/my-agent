@@ -21,6 +21,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.config.database import DatabaseSettings
+from app.runtime.resources import preserve_primary_error
 from app.storage.codes import DatabaseCode
 from app.storage.engine import DRIVER_ERRORS, create_database_engine
 from app.storage.errors import (
@@ -30,7 +31,7 @@ from app.storage.errors import (
     DatabaseOperationError,
     DatabaseSetupError,
 )
-from app.storage.session import create_session_factory, preserve_primary_error
+from app.storage.session import create_session_factory
 
 _logger = logging.getLogger(__name__)
 
@@ -52,7 +53,10 @@ class Database:
             raise DatabaseError(DatabaseCode.CLOSED)
 
         try:
-            async with preserve_primary_error(self._sessions()) as session, preserve_primary_error(session.begin()):
+            async with (
+                preserve_primary_error(self._sessions(), name="数据库会话") as session,
+                preserve_primary_error(session.begin(), name="数据库事务"),
+            ):
                 # asyncpg 建连时可能直接抛出网络异常。
                 # SQLite 保留首次取连接时的迁移选项。
                 if session.get_bind().dialect.name == "postgresql":
@@ -62,10 +66,13 @@ class Database:
                         raise DatabaseConnectionError(_connection_code(exc)) from exc
 
                 yield session
+
         except PoolTimeoutError as exc:
             raise DatabaseOperationError(DatabaseCode.POOL_TIMEOUT) from exc
+
         except IntegrityError as exc:
             raise DatabaseConstraintError(DatabaseCode.CONSTRAINT_VIOLATION) from exc
+
         except (DBAPIError, DisconnectionError) as exc:
             raise DatabaseOperationError(DatabaseCode.OPERATION_FAILED) from exc
 
@@ -95,10 +102,15 @@ def _connection_code(exc: Exception) -> DatabaseCode:
 
 async def _check_connection(engine: AsyncEngine) -> None:
     try:
-        async with preserve_primary_error(engine.connect()) as connection:
+        async with preserve_primary_error(
+            engine.connect(),
+            name="数据库连接",
+        ) as connection:
             await connection.execute(text("SELECT 1"))
+
     except PoolTimeoutError as exc:
         raise DatabaseConnectionError(DatabaseCode.POOL_TIMEOUT) from exc
+
     except _CONNECT_ERRORS as exc:
         raise DatabaseConnectionError(_connection_code(exc)) from exc
 

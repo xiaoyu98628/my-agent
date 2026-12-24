@@ -12,6 +12,7 @@ import pytest_asyncio
 from pydantic import SecretStr
 from sqlalchemy import update
 
+from app.bootstrap.application import Application
 from app.bootstrap.build import open_application
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
@@ -28,7 +29,6 @@ from app.model_provider.parameters import ModelParameters, ReasoningParameters
 from app.model_provider.persistence.model_repository import ModelRepository
 from app.model_provider.persistence.models import Model, Provider
 from app.model_provider.types import ProviderInfo, ProviderInput
-from app.runtime.application import Application
 from app.storage.codes import DatabaseCode
 from app.storage.database import open_database
 from app.storage.errors import DatabaseOperationError

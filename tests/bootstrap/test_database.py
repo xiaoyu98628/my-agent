@@ -7,9 +7,8 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import text
 
-from app.bootstrap import build
+from app.bootstrap import build, model_registry
 from app.config.database import DatabaseSettings, SQLiteSettings
-from app.storage import model_registry
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.errors import (

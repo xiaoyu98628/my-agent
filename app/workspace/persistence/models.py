@@ -7,11 +7,11 @@ from sqlalchemy import JSON, CheckConstraint, ForeignKey, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.storage.orm.base import Base
-from app.storage.orm.mixins import DeletedAtMixin, TimestampMixin, UUIDPrimaryKeyMixin
+from app.storage.orm.mixins import DeletedAtMixin, RevisionMixin, TimestampMixin, UUIDPrimaryKeyMixin
 from app.storage.orm.types import UTCDateTime
 
 
-class WorkspaceGroup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+class WorkspaceGroup(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     """用于组织工作区的一级分组。"""
 
     __tablename__ = "workspace_groups"
@@ -27,7 +27,7 @@ class WorkspaceGroup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
-class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, DeletedAtMixin, Base):
+class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, DeletedAtMixin, RevisionMixin, Base):
     """工作区的目录配置和生命周期状态。"""
 
     __tablename__ = "workspaces"

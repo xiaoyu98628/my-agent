@@ -13,6 +13,7 @@ import pytest
 import pytest_asyncio
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
+from app.bootstrap.application import Application
 from app.bootstrap.build import open_application
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
@@ -28,7 +29,6 @@ from app.model_provider.errors import ModelError
 from app.model_provider.model_types import ModelInput
 from app.model_provider.parameters import ModelParameters, ReasoningParameters
 from app.model_provider.types import ProviderInput
-from app.runtime.application import Application
 
 pytestmark = pytest.mark.asyncio
 _USAGE = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}

@@ -10,11 +10,11 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from app.bootstrap.model_registry import load_model_metadata
 from app.runtime import paths
-from app.storage.model_registry import load_model_metadata
 
-# 历史版本按实际追加的顺序回放，与从空库一次生成时的元数据排序不同。
-_INITIAL_TABLES = ("credentials", "model_providers", "models", "workspace_groups", "workspaces")
+# 固定初始迁移的顺序。将来 ORM 新增表时，这段历史仍应能够独立回放。
+_INITIAL_TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "models")
 
 
 def _history(directory: ScriptDirectory) -> list[Script]:
@@ -55,6 +55,13 @@ def _verify_schema(connection: Connection) -> None:
         expected_unique = {tuple(c.columns.keys()) for c in table.constraints if isinstance(c, UniqueConstraint)}
         assert {tuple(c["column_names"]) for c in inspector.get_unique_constraints(table.name)} == expected_unique
         expected_checks = {c.name for c in table.constraints if isinstance(c, CheckConstraint)}
+        # RevisionMixin 在列上定义约束，Alembic 的自动差异检查可能漏掉它。
+        expected_checks.update(
+            constraint.name
+            for column in table.columns
+            for constraint in column.constraints
+            if isinstance(constraint, CheckConstraint)
+        )
         if connection.dialect.supports_native_boolean:
             expected_checks.discard(f"ck_{table.name}_enabled_boolean")
         assert {c["name"] for c in inspector.get_check_constraints(table.name)} == expected_checks
@@ -122,11 +129,22 @@ def _populate_initial_tables(connection: Connection, config: Config) -> None:
     )
     command.upgrade(config, "+1")
     connection.exec_driver_sql(
+        """INSERT INTO workspace_groups (id, name, created_at, updated_at)
+           VALUES ('00000000000000000000000000000004', '测试分组', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""
+    )
+    command.upgrade(config, "+1")
+    connection.exec_driver_sql(
         """INSERT INTO model_providers
                (id, name, protocol, base_url, auth_type, credential_id, enabled, created_at, updated_at)
            SELECT '00000000000000000000000000000002', '测试连接', 'chat_completions',
                   'https://gateway.example.test/v1', 'api_key', id, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
            FROM credentials"""
+    )
+    command.upgrade(config, "+1")
+    connection.exec_driver_sql(
+        """INSERT INTO workspaces (id, group_id, name, additional_paths, created_at, updated_at)
+           SELECT '00000000000000000000000000000005', id, '测试工作区', '[]',
+                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM workspace_groups"""
     )
     command.upgrade(config, "+1")
     connection.exec_driver_sql(
@@ -148,23 +166,45 @@ async def populated_connection(project_config: Config, migration_connection: Asy
 
 
 @pytest.mark.asyncio
-async def test_workspace_revisions_preserve_existing_model(
+async def test_model_revision_preserves_existing_workspace(
     project_config: Config, populated_connection: AsyncConnection
 ) -> None:
     def replay(connection: Connection) -> None:
         project_config.attributes["connection"] = connection
-        command.upgrade(project_config, "+2")
-        assert inspect(connection).has_table("workspaces")
-        command.downgrade(project_config, "-2")
-        assert not inspect(connection).has_table("workspaces")
-        assert not inspect(connection).has_table("workspace_groups")
+        # 新链最后创建 models。回退再重建它时，工作区与分组的关联必须保持不变。
+        command.downgrade(project_config, "-1")
+        assert not inspect(connection).has_table("models")
+        command.upgrade(project_config, "+1")
+        assert inspect(connection).has_table("models")
         assert connection.exec_driver_sql(
-            """SELECT c.env_name, p.name, m.remote_model_id FROM models m
-               JOIN model_providers p ON m.provider_id = p.id
-               JOIN credentials c ON p.credential_id = c.id"""
-        ).one() == ("DEMO_TOKEN", "测试连接", "demo-chat")
+            """SELECT w.name, g.name FROM workspaces w
+               JOIN workspace_groups g ON w.group_id = g.id"""
+        ).one() == ("测试工作区", "测试分组")
 
     await populated_connection.run_sync(replay)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("table", _INITIAL_TABLES)
+async def test_initial_revision_is_a_positive_integer(populated_connection: AsyncConnection, table: str) -> None:
+    # 使用迁移创建的真实表和原生 SQL，避免 ORM 的校验或默认值掩盖数据库缺陷。
+    connection = populated_connection
+    query = f"SELECT revision FROM {table}"
+    assert (await connection.exec_driver_sql(query)).scalar_one() == 1
+    await connection.exec_driver_sql(f"UPDATE {table} SET revision = revision + 1")
+    assert (await connection.exec_driver_sql(query)).scalar_one() == 2
+
+    with pytest.raises(IntegrityError):
+        async with connection.begin_nested():
+            await connection.exec_driver_sql(f"UPDATE {table} SET revision = NULL")
+
+    # SQLite 的类型亲和性还允许 BIGINT 列存储小数和文本。
+    values = ("0", "-1", "1.5", "'invalid'") if connection.dialect.name == "sqlite" else ("0", "-1")
+    for value in values:
+        with pytest.raises(IntegrityError, match=f"ck_{table}_revision_valid"):
+            async with connection.begin_nested():
+                await connection.exec_driver_sql(f"UPDATE {table} SET revision = {value}")
+    assert (await connection.exec_driver_sql(query)).scalar_one() == 2
 
 
 @pytest.mark.asyncio
@@ -206,6 +246,10 @@ async def test_downgrade_preserves_rows_in_remaining_tables(
         "SELECT p.name, c.env_name FROM model_providers p JOIN credentials c ON p.credential_id = c.id"
     )
     assert result.one() == ("测试连接", "DEMO_TOKEN")
+    await populated_connection.run_sync(downgrade)
+    result = await populated_connection.exec_driver_sql("SELECT name FROM workspace_groups")
+    assert result.scalar_one() == "测试分组"
+    await populated_connection.run_sync(downgrade)
     await populated_connection.run_sync(downgrade)
     result = await populated_connection.exec_driver_sql("SELECT env_name FROM credentials")
     assert result.scalar_one() == "DEMO_TOKEN"

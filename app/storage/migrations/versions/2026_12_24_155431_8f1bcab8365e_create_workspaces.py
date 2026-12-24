@@ -1,8 +1,8 @@
 """create workspaces
 
-Revision ID: b124e50fde9a
-Revises: e481740c530e
-Create Date: 2026-12-24 11:32:40.839702
+Revision ID: 8f1bcab8365e
+Revises: e062e10bf64d
+Create Date: 2026-12-24 15:54:31.308824
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "b124e50fde9a"
-down_revision: str | Sequence[str] | None = "e481740c530e"
+revision: str = "8f1bcab8365e"
+down_revision: str | Sequence[str] | None = "e062e10bf64d"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -32,6 +32,17 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, comment="更新时间"),
         sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True, comment="删除时间"),
+        sa.Column(
+            "revision",
+            sa.BigInteger(),
+            server_default=sa.text("1"),
+            nullable=False,
+            comment="乐观锁版本号",
+        ),
+        sa.CheckConstraint(
+            "revision >= 1 AND revision = CAST(revision AS BIGINT)",
+            name=op.f("ck_workspaces_revision_valid"),
+        ),
         sa.CheckConstraint("length(trim(name)) > 0", name=op.f("ck_workspaces_name_not_blank")),
         sa.CheckConstraint(
             "root_path IS NULL OR length(root_path) > 0", name=op.f("ck_workspaces_root_path_not_empty")

@@ -9,14 +9,15 @@ from alembic.autogenerate.api import AutogenContext
 from alembic.util import CommandError
 from sqlalchemy.engine import Connection
 
+from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings, PostgreSQLSettings
 from app.config.settings import Settings
+from app.runtime.resources import preserve_primary_error
 from app.storage.engine import create_database_engine
 from app.storage.migration import acquire_migration_connection
 from app.storage.migrations.revisions import split_by_table
-from app.storage.model_registry import load_model_metadata
 from app.storage.orm.types import UTCDateTime
-from app.storage.session import create_session_factory, preserve_primary_error
+from app.storage.session import create_session_factory
 
 config = context.config
 
@@ -100,9 +101,10 @@ async def run_async_migrations(database: DatabaseSettings) -> None:
 
     try:
         sessions = create_session_factory(engine)
+
         async with (
-            preserve_primary_error(sessions()) as session,
-            preserve_primary_error(session.begin()),
+            preserve_primary_error(sessions(), name="数据库会话") as session,
+            preserve_primary_error(session.begin(), name="数据库事务"),
         ):
             if _requires_migration_lock():
                 connection = await acquire_migration_connection(session)
@@ -110,12 +112,15 @@ async def run_async_migrations(database: DatabaseSettings) -> None:
                 connection = await session.connection()
 
             await connection.run_sync(do_run_migrations)
+
     except BaseException as exc:
         try:
             await engine.dispose()
         except Exception as cleanup:
             exc.add_note(f"释放迁移引擎失败（{type(cleanup).__name__}）")
+
         raise
+
     else:
         await engine.dispose()
 

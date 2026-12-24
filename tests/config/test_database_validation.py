@@ -89,6 +89,31 @@ def _symlink(link: Path, target: Path) -> None:
         pytest.skip(f"当前环境无法创建符号链接：{exc}")
 
 
+def test_target_preflight_rechecks_reserved_paths_without_creating_files(tmp_path: Path) -> None:
+    root = tmp_path / "state"
+    config = root / "custom.toml"
+    database = DatabaseSettings(data_dir=root, sqlite=SQLiteSettings(path=Path("local.db")))
+    database.validate_target(config_file=config)
+    assert not root.exists()
+
+    # 第一次检查后，配置锁文件可能成为指向数据库的符号链接。
+    root.mkdir()
+    _symlink(root / "custom.toml.lock", Path("local.db"))
+    with pytest.raises(ConfigError) as caught:
+        database.validate_target(config_file=config)
+    assert caught.value.error is ConfigCode.SQLITE_FILE
+    assert not (root / "local.db").exists()
+
+
+@pytest.mark.parametrize("filename", ["config.toml", "config.toml.lock", "custom.toml", "custom.toml.lock"])
+def test_custom_target_protects_both_config_names(tmp_path: Path, filename: str) -> None:
+    database = DatabaseSettings(data_dir=tmp_path, sqlite=SQLiteSettings(path=Path(filename)))
+    with pytest.raises(ConfigError) as caught:
+        database.validate_target(config_file=tmp_path / "custom.toml")
+    assert caught.value.error is ConfigCode.SQLITE_FILE
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize(
     "name",
     [

@@ -15,12 +15,12 @@ from sqlalchemy.exc import DBAPIError, DisconnectionError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings, SQLiteSettings
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseMigrationError, DatabaseOperationError, DatabaseSchemaError
 from app.storage.migration import acquire_migration_connection, ensure_database_schema
-from app.storage.model_registry import load_model_metadata
 from app.storage.schema import check_schema_version, load_migration_history
 from app.storage.session import create_session_factory
 

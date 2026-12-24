@@ -16,12 +16,12 @@ from sqlalchemy import Column, Integer, MetaData, Table, Text, create_engine, in
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from app.bootstrap import model_registry
 from app.config.database import DatabaseSettings
 from app.runtime import paths
-from app.storage import migrations, model_registry
+from app.storage import migrations
 from app.storage.engine import create_database_engine
 from app.storage.migrations.revisions import split_by_table
-from app.storage.model_registry import load_model_metadata
 
 _TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "models")
 
@@ -396,7 +396,7 @@ def test_split_revisions_render_sql_for_both_backends(initial_config: Config) ->
             assert "id UUID" in sql
             assert "TIMESTAMP WITH TIME ZONE" in sql
             assert "sealed_secret BYTEA" in sql
-            for table in load_model_metadata().sorted_tables:
+            for table in model_registry.load_model_metadata().sorted_tables:
                 assert f"COMMENT ON TABLE {table.name} IS " in sql
                 for column in table.columns:
                     assert f"COMMENT ON COLUMN {table.name}.{column.name} IS " in sql
@@ -423,7 +423,7 @@ def test_generated_revision_matches_sqlite_models_after_reupgrade(initial_config
 
 def _round_trip(connection: Connection, config: Config) -> None:
     config.attributes["connection"] = connection
-    metadata = load_model_metadata()
+    metadata = model_registry.load_model_metadata()
     scripts = _history(config)
     for count, script in enumerate(scripts, start=1):
         command.upgrade(config, "+1")

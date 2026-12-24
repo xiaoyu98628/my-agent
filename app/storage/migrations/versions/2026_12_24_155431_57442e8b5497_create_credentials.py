@@ -1,8 +1,8 @@
 """create credentials
 
-Revision ID: 6480a2d6955f
+Revision ID: 57442e8b5497
 Revises:
-Create Date: 2026-12-22 20:53:46.028954
+Create Date: 2026-12-24 15:54:31.298873
 """
 
 from collections.abc import Sequence
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "6480a2d6955f"
+revision: str = "57442e8b5497"
 down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -33,6 +33,17 @@ def upgrade() -> None:
         sa.Column("sealed_secret", sa.LargeBinary(), nullable=True, comment="凭据密文（仅 encrypted）"),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, comment="更新时间"),
+        sa.Column(
+            "revision",
+            sa.BigInteger(),
+            server_default=sa.text("1"),
+            nullable=False,
+            comment="乐观锁版本号",
+        ),
+        sa.CheckConstraint(
+            "revision >= 1 AND revision = CAST(revision AS BIGINT)",
+            name=op.f("ck_credentials_revision_valid"),
+        ),
         sa.CheckConstraint(
             "(source = 'env' AND env_name IS NOT NULL "
             "AND key_id IS NULL AND format_version IS NULL AND sealed_secret IS NULL) "
