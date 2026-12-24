@@ -2,7 +2,8 @@
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID, uuid7
 
 from app.credentials.codes import CredentialCode
@@ -12,24 +13,15 @@ from app.model_provider.codes import ProviderCode
 from app.model_provider.errors import ProviderError, ProviderValidationError
 from app.model_provider.persistence.constraints import provider_constraint
 from app.model_provider.persistence.repository import ProviderRepository
-from app.model_provider.types import ProviderInfo, ProviderInput, ProviderPage
+from app.model_provider.types import ProviderInfo, ProviderInput, ProviderPage, check_id, check_revision
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError
+from app.storage.versioning import MAX_REVISION
 
 
-def _check_id(value: UUID) -> None:
-    if not isinstance(value, UUID):
+def _check_config(config: ProviderInput) -> None:
+    if not isinstance(config, ProviderInput):
         raise ProviderValidationError(ProviderCode.INVALID)
-
-
-def _version(value: datetime) -> datetime:
-    if not isinstance(value, datetime) or value.utcoffset() is None:
-        raise ProviderValidationError(ProviderCode.INVALID)
-
-    try:
-        return value.astimezone(UTC)
-    except OverflowError:
-        raise ProviderValidationError(ProviderCode.INVALID) from None
 
 
 class ProviderService:
@@ -41,17 +33,22 @@ class ProviderService:
 
     async def create(self, config: ProviderInput) -> ProviderInfo:
         """创建供应商连接，未启用时允许暂不配置 API 密钥。"""
+        _check_config(config)
         await self._check_credential(config)
 
-        async with self._writer() as repo:
-            return await repo.add(uuid7(), config, datetime.now(UTC))
+        async with self._repository(operation="write") as repo:
+            return await repo.add(
+                uuid7(),
+                config=config,
+                now=datetime.now(UTC),
+            )
 
     async def get(self, provider_id: UUID) -> ProviderInfo:
         """查询可用于编辑的完整配置快照。"""
-        _check_id(provider_id)
+        check_id(provider_id)
 
-        async with self._database.transaction() as session:
-            info = await ProviderRepository(session).get(provider_id)
+        async with self._repository() as repo:
+            info = await repo.get(provider_id)
 
         if info is None:
             raise ProviderError(ProviderCode.NOT_FOUND)
@@ -64,68 +61,83 @@ class ProviderService:
             raise ProviderValidationError(ProviderCode.INVALID)
 
         if after_id is not None:
-            _check_id(after_id)
+            check_id(after_id)
 
-        async with self._database.transaction() as session:
-            return await ProviderRepository(session).list_after(after_id, limit)
+        async with self._repository() as repo:
+            return await repo.list_after(after_id=after_id, limit=limit)
 
     async def update(
         self,
         provider_id: UUID,
         *,
-        expected_updated_at: datetime,
         config: ProviderInput,
+        expected_revision: int,
     ) -> ProviderInfo:
-        """按版本替换完整配置，启停和凭据变更可一次提交。"""
-        _check_id(provider_id)
-        expected = _version(expected_updated_at)
+        """按版本替换完整配置。"""
+        check_id(provider_id)
+        check_revision(expected_revision)
+        _check_config(config)
 
-        # 即使系统时间回拨，同一条记录的版本也必须递增。
-        now = datetime.now(UTC)
-
-        if now <= expected:
-            try:
-                now = expected + timedelta(microseconds=1)
-            except OverflowError:
-                raise ProviderValidationError(ProviderCode.INVALID) from None
+        if expected_revision == MAX_REVISION:
+            raise ProviderError(ProviderCode.CONFLICT)
 
         await self._check_credential(config)
 
-        async with self._writer() as repo:
-            info = await repo.update(provider_id, config, expected, now)
+        async with self._repository(operation="write") as repo:
+            saved = await repo.update(
+                provider_id,
+                config=config,
+                expected_revision=expected_revision,
+                now=datetime.now(UTC),
+            )
 
-            if info is None:
+            if saved is None:
                 raise ProviderError(ProviderCode.CONFLICT)
 
-            return info
+            return saved
 
-    async def delete(self, provider_id: UUID, *, expected_updated_at: datetime) -> None:
-        """按版本删除无模型引用的连接，保留关联凭据。"""
-        _check_id(provider_id)
-        expected = _version(expected_updated_at)
+    async def delete(self, provider_id: UUID, *, expected_revision: int) -> None:
+        """按版本删除无模型引用的供应商，保留关联凭据。"""
+        check_id(provider_id)
+        check_revision(expected_revision)
 
-        async with self._writer(deleting=True) as repo:
-            if not await repo.delete(provider_id, expected):
+        async with self._repository(operation="delete") as repo:
+            deleted = await repo.delete(provider_id, expected_revision=expected_revision)
+
+            if not deleted:
                 raise ProviderError(ProviderCode.CONFLICT)
 
     async def _check_credential(self, config: ProviderInput) -> None:
         if config.credential_id is None:
             return
 
-        # 凭据类型创建后不可变。先结束元信息查询，避免在写事务中嵌套取连接。
-        info = await self._credentials.get_info(config.credential_id)
+        # 只查不可变的凭据类型，结束读事务后再写供应商。期间发生的删除由外键裁决。
+        try:
+            info = await self._credentials.get_info(config.credential_id)
+        except CredentialError as exc:
+            if exc.error is CredentialCode.NOT_FOUND:
+                raise ProviderError(ProviderCode.CREDENTIAL_NOT_FOUND) from exc
+
+            raise
 
         if info.kind != "api_key":
-            raise CredentialError(CredentialCode.KIND_MISMATCH)
+            raise ProviderError(ProviderCode.CREDENTIAL_KIND_MISMATCH)
 
     @asynccontextmanager
-    async def _writer(self, *, deleting: bool = False) -> AsyncGenerator[ProviderRepository]:
+    async def _repository(
+        self,
+        *,
+        operation: Literal["read", "write", "delete"] = "read",
+    ) -> AsyncGenerator[ProviderRepository]:
         try:
             async with self._database.transaction() as session:
                 yield ProviderRepository(session)
 
         except DatabaseConstraintError as exc:
-            code = provider_constraint(exc, deleting=deleting)
+            if operation == "read":
+                raise
+
+            code = provider_constraint(exc, deleting=operation == "delete")
 
             if code is None:
                 raise

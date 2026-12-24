@@ -1,8 +1,7 @@
 """把运行配置映射到 LangChain 的 Chat Completions 客户端。"""
 
-from collections.abc import AsyncGenerator, Generator, Sequence
-from contextlib import contextmanager
-from types import TracebackType
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext
 
 import httpx
 import openai
@@ -11,63 +10,41 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_openai import ChatOpenAI
 from langsmith import tracing_context
 
+from app.inference.chat_transport import ChatTransport
 from app.inference.codes import InferenceCode
 from app.inference.errors import InferenceError
-from app.model_provider.model_types import ModelRuntimeConfig
+from app.model_provider.model_types import AuthorizedRuntime, PreparedRuntime
 from app.model_provider.parameters import ModelParameters
+from app.runtime.resources import preserve_primary_error
+
+type Authorize = Callable[[PreparedRuntime], Awaitable[AuthorizedRuntime]]
 
 
-class _Transport(httpx.AsyncBaseTransport):
-    """借用连接池，限定请求目标、认证头和单次响应的生命周期。"""
+def validate(prepared: PreparedRuntime, *, streaming: bool) -> None:
+    """当前适配器只处理文本、可选流式输出和支持的 Chat Completions 参数。"""
+    if prepared.provider.config.protocol != "chat_completions":
+        raise InferenceError(InferenceCode.UNSUPPORTED)
 
-    def __init__(self, pool: httpx.AsyncBaseTransport, runtime: ModelRuntimeConfig) -> None:
-        self._pool = pool
-        self._url = httpx.URL(runtime.provider.config.base_url.rstrip("/") + "/chat/completions")
-        self._key = runtime.api_key
+    caps = prepared.model.config.capabilities
 
-        if self._key is not None:
-            key = self._key.get_secret_value()
+    if caps is not None:
+        if streaming and caps.streaming is False:
+            raise InferenceError(InferenceCode.UNSUPPORTED)
 
-            if not key or not key.isascii() or not key.isprintable() or " " in key:
-                raise InferenceError(InferenceCode.AUTH)
+        for modalities in (caps.input_modalities, caps.output_modalities):
+            if modalities is not None and "text" not in modalities:
+                raise InferenceError(InferenceCode.UNSUPPORTED)
 
-        self._response: httpx.Response | None = None
+    params = prepared.parameters
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        if request.method != "POST" or request.url != self._url:
-            raise InferenceError(InferenceCode.INVALID)
+    if params is None:
+        return
 
-        # SDK 可能读取进程环境中的组织、认证和自定义头，只发送本次配置允许的头。
-        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if params.top_k is not None:
+        raise InferenceError(InferenceCode.UNSUPPORTED)
 
-        if self._key is not None:
-            headers["Authorization"] = f"Bearer {self._key.get_secret_value()}"
-
-        wire = httpx.Request("POST", self._url, headers=headers, content=request.content, extensions=request.extensions)
-
-        self._response = await self._pool.handle_async_request(wire)
-
-        return self._response
-
-    async def aclose(self) -> None:
-        # 消费方可能只读取了首个分片，此时仍须立即释放底层连接。
-        if self._response is not None:
-            await self._response.aclose()
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None = None,
-        exc_value: BaseException | None = None,
-        traceback: TracebackType | None = None,
-    ) -> None:
-        try:
-            await self.aclose()
-        except Exception as cleanup:
-            # 主动关闭生成器时，交给 ModelClient.stream 处理关闭失败。
-            if exc_value is None or isinstance(exc_value, GeneratorExit):
-                raise
-
-            exc_value.add_note(f"模型响应关闭失败（{type(cleanup).__name__}）")
+    if params.reasoning is not None and params.reasoning.budget_tokens is not None:
+        raise InferenceError(InferenceCode.UNSUPPORTED)
 
 
 async def _placeholder() -> str:
@@ -75,16 +52,13 @@ async def _placeholder() -> str:
     return "unused"
 
 
-def _build(runtime: ModelRuntimeConfig, http: httpx.AsyncClient) -> ChatOpenAI:
-    params = runtime.parameters or ModelParameters(version=1)
+def _build(prepared: PreparedRuntime, http: httpx.AsyncClient) -> ChatOpenAI:
+    params = prepared.parameters or ModelParameters(version=1)
     reasoning = params.reasoning
 
-    if params.top_k is not None or (reasoning and reasoning.budget_tokens is not None):
-        raise InferenceError(InferenceCode.UNSUPPORTED)
-
     chat = ChatOpenAI(
-        model=runtime.model.config.remote_model_id,
-        base_url=runtime.provider.config.base_url.rstrip("/"),
+        model=prepared.model.config.remote_model_id,
+        base_url=prepared.provider.config.base_url.rstrip("/"),
         api_key=_placeholder,
         http_async_client=http,
         openai_proxy="",
@@ -141,90 +115,137 @@ def _sdk_call() -> Generator[None]:
         raise InferenceError(InferenceCode.RESPONSE) from None
 
 
-def _check_response(message: AIMessage) -> None:
-    """只接受正常结束的文本回复，允许流中间分片和独立用量分片。"""
+@asynccontextmanager
+async def _open_chat(
+    prepared: PreparedRuntime,
+    pool: httpx.AsyncBaseTransport,
+    authorize: Authorize,
+) -> AsyncGenerator[ChatOpenAI]:
+    # 先构造无授权的客户端，确认 SDK 没有丢弃显式参数，再读取凭据。
+    transport = ChatTransport(pool, prepared)
+
+    async with httpx.AsyncClient(transport=transport, trust_env=False) as http:
+        with _sdk_call():
+            chat = _build(prepared, http)
+
+        runtime = await authorize(prepared)
+        transport.bind(runtime)
+
+        yield chat
+
+
+def _check_response(message: AIMessage, *, had_text: bool = False) -> bool:
+    """检查当前消息，返回是否收到正常结束信号。纯空白也是有效正文。"""
     if not isinstance(message, AIMessage):
         raise InferenceError(InferenceCode.RESPONSE)
 
-    if message.additional_kwargs.get("refusal"):
+    metadata = message.response_metadata
+    reason = metadata.get("finish_reason")
+    normalized = metadata.get("normalized_finish_reason")
+
+    # 流式拒答可能只在最后一个分片上带有归一化结束原因。
+    if message.additional_kwargs.get("refusal") or normalized == "refusal" or reason == "content_filter":
         raise InferenceError(InferenceCode.REFUSED)
 
     if (
-        not isinstance(message.content, str)
+        reason in ("tool_calls", "function_call")
+        or normalized == "tool_call"
         or message.tool_calls
         or message.invalid_tool_calls
         or message.additional_kwargs.get("function_call") is not None
     ):
         raise InferenceError(InferenceCode.UNSUPPORTED)
 
-    reason = message.response_metadata.get("finish_reason")
+    if not isinstance(message.content, str):
+        raise InferenceError(InferenceCode.RESPONSE)
 
-    if reason == "stop" or (reason is None and isinstance(message, AIMessageChunk)):
-        return
+    if reason is None and isinstance(message, AIMessageChunk):
+        return False
 
-    if reason == "length" or reason is None:
+    if reason is None or reason == "length":
         raise InferenceError(InferenceCode.INCOMPLETE)
 
-    if reason == "content_filter":
-        raise InferenceError(InferenceCode.REFUSED)
+    if reason != "stop" or (not had_text and message.content == ""):
+        raise InferenceError(InferenceCode.RESPONSE)
 
-    if reason in ("tool_calls", "function_call"):
-        raise InferenceError(InferenceCode.UNSUPPORTED)
-
-    raise InferenceError(InferenceCode.RESPONSE)
+    return True
 
 
 async def ainvoke(
-    runtime: ModelRuntimeConfig, pool: httpx.AsyncBaseTransport, messages: Sequence[BaseMessage]
+    prepared: PreparedRuntime,
+    pool: httpx.AsyncBaseTransport,
+    messages: Sequence[BaseMessage],
+    *,
+    authorize: Authorize,
 ) -> AIMessage:
-    """执行一次 Chat Completions 请求。"""
-    async with httpx.AsyncClient(transport=_Transport(pool, runtime), trust_env=False) as http:
+    """检查请求并等待完整文本回复。"""
+    validate(prepared, streaming=False)
+
+    async with _open_chat(prepared, pool, authorize) as chat:
         with _sdk_call():
-            chat = _build(runtime, http)
             reply = await chat.ainvoke(messages)
 
-        _check_response(reply)
+        if not _check_response(reply):
+            raise InferenceError(InferenceCode.INCOMPLETE)
 
         return reply
 
 
-async def astream(
-    runtime: ModelRuntimeConfig, pool: httpx.AsyncBaseTransport, messages: Sequence[BaseMessage]
+async def _stream(
+    prepared: PreparedRuntime,
+    pool: httpx.AsyncBaseTransport,
+    messages: Sequence[BaseMessage],
+    authorize: Authorize,
 ) -> AsyncGenerator[AIMessageChunk]:
-    """逐片读取，保留结束原因之后可能出现的用量分片。"""
-    async with httpx.AsyncClient(transport=_Transport(pool, runtime), trust_env=False) as http:
+    async with _open_chat(prepared, pool, authorize) as chat:
         with _sdk_call():
-            chat = _build(runtime, http)
             source = chat.astream(messages)
 
         has_text = False
         stopped = False
 
-        try:
+        # SDK 标注返回 AsyncIterator，只有实际提供关闭能力的生成器才主动关闭。
+        scope = aclosing(source) if isinstance(source, AsyncGenerator) else nullcontext(source)
+
+        async with preserve_primary_error(scope, name="模型分片源"):
             while True:
                 with _sdk_call():
-                    chunk = await anext(source, None)
+                    try:
+                        chunk = await anext(source, None)
+                    except ValueError as exc:
+                        # 当前 LangChain 在零分片结束时抛普通 ValueError，
+                        # 其他解析错误仍按响应无效处理。
+                        if type(exc) is ValueError and exc.args == ("No generation chunks were returned",):
+                            raise InferenceError(InferenceCode.INCOMPLETE) from None
+
+                        raise
 
                 if chunk is None:
+                    if not stopped:
+                        raise InferenceError(InferenceCode.INCOMPLETE)
+
                     return
 
-                _check_response(chunk)
-                reason = chunk.response_metadata.get("finish_reason")
+                finished = _check_response(chunk, had_text=has_text)
 
-                # 结束后的用量和空尾片仍需读取，不能再接收正文或重复结束信号。
-                if stopped and (chunk.content or reason is not None):
+                # 结束后继续接收用量或空尾片，禁止重复结束或追加正文。
+                if stopped and (chunk.content or finished):
                     raise InferenceError(InferenceCode.RESPONSE)
 
                 has_text = has_text or bool(chunk.content)
-
-                if reason == "stop":
-                    # LangChain 可能丢弃 delta.refusal。没有正文时无法确认收到有效文本。
-                    if not has_text:
-                        raise InferenceError(InferenceCode.RESPONSE)
-
-                    stopped = True
+                stopped = stopped or finished
 
                 yield chunk
-        finally:
-            if isinstance(source, AsyncGenerator):
-                await source.aclose()
+
+
+def astream(
+    prepared: PreparedRuntime,
+    pool: httpx.AsyncBaseTransport,
+    messages: Sequence[BaseMessage],
+    *,
+    authorize: Authorize,
+) -> AsyncGenerator[AIMessageChunk]:
+    """进入调用上下文时校验能力，首次消费时才授权并发出请求。"""
+    validate(prepared, streaming=True)
+
+    return _stream(prepared, pool, messages, authorize)

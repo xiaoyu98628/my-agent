@@ -9,7 +9,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.credentials.errors import CredentialValidationError
 from app.credentials.persistence.models import Credential
 from app.credentials.types import (
-    MAX_REVISION,
     CredentialInfo,
     CredentialValue,
     EncryptedSecret,
@@ -19,6 +18,7 @@ from app.credentials.types import (
 )
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
+from app.storage.versioning import MAX_REVISION
 
 # 创建、查询和替换共用同一份元信息列清单，避免 RETURNING 带回密文。
 _INFO_COLUMNS = (

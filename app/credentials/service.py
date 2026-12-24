@@ -13,7 +13,6 @@ from app.credentials.errors import CredentialEnvUnavailableError, CredentialErro
 from app.credentials.persistence.constraints import is_credential_reference_error
 from app.credentials.persistence.repository import CredentialRepository
 from app.credentials.types import (
-    MAX_REVISION,
     CredentialInfo,
     CredentialInput,
     CredentialValue,
@@ -24,6 +23,7 @@ from app.credentials.types import (
 )
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError
+from app.storage.versioning import MAX_REVISION
 
 
 def _check_source(source: CredentialInput) -> None:

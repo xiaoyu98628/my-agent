@@ -46,7 +46,7 @@ def models(database: Database) -> ModelService:
 
 async def _provider(database: Database) -> UUID:
     async with database.transaction() as session:
-        info = await ProviderRepository(session).add(uuid7(), _PROVIDER, datetime.now(UTC))
+        info = await ProviderRepository(session).add(uuid7(), config=_PROVIDER, now=datetime.now(UTC))
         return info.id
 
 
@@ -113,9 +113,9 @@ async def test_round_trip_and_clear(database: Database, models: ModelService, pr
     assert model.created_at == model.updated_at
     assert model.config == config
     assert await models.get(model.id) == model
-    off = await models.set_enabled(model.id, expected_updated_at=model.updated_at, enabled=False)
+    off = await models.set_enabled(model.id, expected_revision=model.revision, enabled=False)
     assert off.config == replace(config, enabled=False)
-    assert off.updated_at > model.updated_at
+    assert off.revision == model.revision + 1 == 2
     stored = await models.get(model.id)
     assert stored == off
     params = stored.config.default_parameters
@@ -132,11 +132,11 @@ async def test_round_trip_and_clear(database: Database, models: ModelService, pr
         assert row.capabilities == {"version": 1, "input_modalities": ["text"], "streaming": False}
         assert row.default_parameters == {"version": 1, "temperature": 0.0, "top_p": None, "seed": 0, "stop": []}
 
-    updated = await models.update(model.id, expected_updated_at=off.updated_at, config=plain)
+    updated = await models.update(model.id, expected_revision=off.revision, config=plain)
     assert updated == await models.get(model.id)
     assert updated.config == plain
     assert updated.created_at == model.created_at
-    assert updated.updated_at > off.updated_at
+    assert updated.revision == off.revision + 1
     async with database.transaction() as session:
         cleared = select(Model.id).where(
             Model.id == model.id, Model.capabilities.is_(None), Model.default_parameters.is_(None)
@@ -154,11 +154,11 @@ async def test_constraints_and_move(database: Database, models: ModelService, pr
             await models.create(config)
         assert failure.value.error is expected
         with pytest.raises(ModelError) as failure:
-            await models.update(second.id, expected_updated_at=second.updated_at, config=config)
+            await models.update(second.id, expected_revision=second.revision, config=config)
         assert failure.value.error is expected
         assert await models.get(second.id) == second
 
-    moved = await models.update(second.id, expected_updated_at=second.updated_at, config=_input(provider_id, "chat-v2"))
+    moved = await models.update(second.id, expected_revision=second.revision, config=_input(provider_id, "chat-v2"))
     assert moved.config == _input(provider_id, "chat-v2")
     assert moved.id == second.id
     assert await models.get(second.id) == moved
@@ -193,7 +193,7 @@ async def test_filtered_pages(database: Database, models: ModelService, provider
     )
     page = await models.list_models(provider_id=provider_id, selectable_only=True, limit=1)
     assert page == ModelPage((first,), first.id)
-    await models.delete(first.id, expected_updated_at=first.updated_at)
+    await models.delete(first.id, expected_revision=first.revision)
     page = await models.list_models(provider_id=provider_id, selectable_only=True, limit=1, after_id=page.next_after_id)
     assert page == ModelPage((last,), None)
     assert await models.list_models(selectable_only=True, after_id=last.id) == ModelPage((), None)
@@ -263,20 +263,21 @@ async def test_stored_parameter_conflict_rolls_back_toggle(
             update(Model).where(Model.id == model.id).values(default_parameters={"version": 1, "max_tokens": 64})
         )
     with pytest.raises(DatabaseOperationError) as failure:
-        await models.set_enabled(model.id, expected_updated_at=model.updated_at, enabled=False)
+        await models.set_enabled(model.id, expected_revision=model.revision, enabled=False)
     assert failure.value.error is DatabaseCode.OPERATION_FAILED
     assert isinstance(failure.value.__cause__, ModelValidationError)
     assert failure.value.__cause__.issues == (ParameterIssue("max_tokens", "above_max", 32),)
     async with database.transaction() as session:
         row = await session.get(Model, model.id)
         assert row is not None and row.enabled and row.updated_at == model.updated_at
-    repaired = await models.update(model.id, expected_updated_at=model.updated_at, config=model.config)
+    repaired = await models.update(model.id, expected_revision=model.revision, config=model.config)
     assert repaired.config == model.config
     assert await models.get(model.id) == repaired
 
 
 @pytest.mark.asyncio
-async def test_sqlite_malformed_json_on_next_page(tmp_path: Path) -> None:
+@pytest.mark.parametrize("raw", ["{", b"\xff", "[" + "9" * 5000 + "]"], ids=["syntax", "utf8", "oversized"])
+async def test_sqlite_malformed_json_on_next_page(tmp_path: Path, raw: str | bytes) -> None:
     async with open_database(DatabaseSettings(data_dir=tmp_path)) as database:
         async with database.transaction() as session:
             connection = await session.connection()
@@ -286,41 +287,74 @@ async def test_sqlite_malformed_json_on_next_page(tmp_path: Path) -> None:
         first = await models.create(_input(provider_id))
         bad = await models.create(_input(provider_id, "bad"))
         async with database.transaction() as session:
-            await session.execute(text("UPDATE models SET default_parameters = '{' WHERE id = :id"), {"id": bad.id.hex})
+            await session.execute(
+                text("UPDATE models SET default_parameters = :raw WHERE id = :id"),
+                {"raw": raw, "id": bad.id.hex},
+            )
+        with pytest.raises(DatabaseOperationError):
+            await models.get(bad.id)
+        with pytest.raises(DatabaseOperationError):
+            await models.prepare(bad.id)
         assert await models.list_models(limit=1) == ModelPage((first,), first.id)
         with pytest.raises(DatabaseOperationError):
             await models.list_models(limit=1, after_id=first.id)
         with pytest.raises(DatabaseOperationError):
-            await models.set_enabled(bad.id, expected_updated_at=bad.updated_at, enabled=False)
-        await models.delete(bad.id, expected_updated_at=bad.updated_at)
+            await models.set_enabled(bad.id, expected_revision=bad.revision, enabled=False)
+        await models.delete(bad.id, expected_revision=bad.revision)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "timestamp",
+    ["invalid", b"invalid", "9999-12-31 23:59:59-01:00"],
+    ids=["syntax", "blob", "utc-overflow"],
+)
+async def test_damaged_model_timestamp_rolls_back_toggle(tmp_path: Path, timestamp: str | bytes) -> None:
+    async with open_database(DatabaseSettings(data_dir=tmp_path)) as database:
+        async with database.transaction() as session:
+            connection = await session.connection()
+            await connection.run_sync(load_model_metadata().create_all)
+
+        models = ModelService(database, create_autospec(CredentialService, instance=True, spec_set=True))
+        model = await models.create(_input(await _provider(database)))
+        async with database.transaction() as session:
+            await session.execute(
+                text("UPDATE models SET created_at = :timestamp WHERE id = :id"),
+                {"timestamp": timestamp, "id": model.id.hex},
+            )
+
+        # UPDATE 已经执行，RETURNING 还原快照失败时必须回滚版本和启用状态。
+        with pytest.raises(DatabaseOperationError) as failed:
+            await models.set_enabled(model.id, enabled=False, expected_revision=model.revision)
+        assert failed.value.error is DatabaseCode.OPERATION_FAILED
+        async with database.transaction() as session:
+            stmt = select(Model.enabled, Model.revision).where(Model.id == model.id)
+            assert (await session.execute(stmt)).one() == (True, model.revision)
+
+        with pytest.raises(DatabaseOperationError) as failed:
+            await models.prepare(model.id)
+        assert failed.value.error is DatabaseCode.OPERATION_FAILED
 
 
 @pytest.mark.asyncio
 async def test_stale_version_and_clock_rollback(database: Database, models: ModelService, provider_id: UUID) -> None:
     future = datetime(2099, 1, 1, tzinfo=UTC)
     async with database.transaction() as session:
-        model = await ModelRepository(session).add(uuid7(), _input(provider_id), future)
-    with pytest.raises(ModelValidationError):
-        await models.delete(model.id, expected_updated_at=future.replace(tzinfo=None))
-    for invalid in (datetime.max.replace(tzinfo=UTC), datetime.min.replace(tzinfo=timezone(timedelta(hours=8)))):
-        with pytest.raises(ModelValidationError) as failure:
-            await models.update(model.id, expected_updated_at=invalid, config=model.config)
-        assert failure.value.error is ModelCode.INVALID
-    local = future.astimezone(timezone(timedelta(hours=8)))
-    off = await models.set_enabled(model.id, expected_updated_at=local, enabled=False)
-    assert off.updated_at == future + timedelta(microseconds=1)
+        model = await ModelRepository(session).add(uuid7(), config=_input(provider_id), now=future)
+    off = await models.set_enabled(model.id, expected_revision=model.revision, enabled=False)
+    assert off.updated_at < future and off.revision == model.revision + 1
     with pytest.raises(ModelError) as stale_update:
-        await models.update(model.id, expected_updated_at=future, config=model.config)
+        await models.update(model.id, expected_revision=model.revision, config=model.config)
     with pytest.raises(ModelError) as stale_delete:
-        await models.delete(model.id, expected_updated_at=future)
+        await models.delete(model.id, expected_revision=model.revision)
     assert stale_update.value.error is stale_delete.value.error is ModelCode.CONFLICT
     assert await models.get(model.id) == off
-    await models.delete(model.id, expected_updated_at=off.updated_at)
+    await models.delete(model.id, expected_revision=off.revision)
     with pytest.raises(ModelError) as missing:
         await models.get(model.id)
     assert missing.value.error is ModelCode.NOT_FOUND
     with pytest.raises(ModelError) as stale:
-        await models.set_enabled(model.id, expected_updated_at=off.updated_at, enabled=True)
+        await models.set_enabled(model.id, expected_revision=off.revision, enabled=True)
     assert stale.value.error is ModelCode.CONFLICT
 
 
@@ -336,9 +370,9 @@ async def test_model_management_never_resolves_credentials(tmp_path: Path, start
             model = await app.models.create(_input(provider.id))
             assert await app.models.get(model.id) == model
             assert await app.models.list_models(selectable_only=True) == ModelPage((model,), None)
-            off = await app.models.set_enabled(model.id, expected_updated_at=model.updated_at, enabled=False)
-            updated = await app.models.update(model.id, expected_updated_at=off.updated_at, config=model.config)
-            await app.models.delete(model.id, expected_updated_at=updated.updated_at)
+            off = await app.models.set_enabled(model.id, expected_revision=model.revision, enabled=False)
+            updated = await app.models.update(model.id, expected_revision=off.revision, config=model.config)
+            await app.models.delete(model.id, expected_revision=updated.revision)
             read.assert_not_called()
 
 
@@ -349,20 +383,20 @@ async def test_provider_state_controls_selection_only(tmp_path: Path, startup_se
         provider = await app.providers.create(_PROVIDER)
         model = await app.models.create(_input(provider.id))
         off = await app.providers.update(
-            provider.id, expected_updated_at=provider.updated_at, config=replace(_PROVIDER, enabled=False)
+            provider.id, expected_revision=provider.revision, config=replace(_PROVIDER, enabled=False)
         )
         disabled = await app.models.create(replace(_input(provider.id, "local"), enabled=False))
         assert (await app.models.list_models(selectable_only=True)).items == ()
         assert await app.models.get(model.id) == model
         assert (await app.models.list_models()).items == (model, disabled)
         with pytest.raises(ProviderError) as occupied:
-            await app.providers.delete(provider.id, expected_updated_at=off.updated_at)
+            await app.providers.delete(provider.id, expected_revision=off.revision)
         assert occupied.value.error is ProviderCode.IN_USE
 
         other = await app.providers.create(replace(_PROVIDER, name="另一连接"))
         visible = await app.models.create(_input(other.id))
         assert await app.models.list_models(selectable_only=True, limit=1) == ModelPage((visible,), None)
-        await app.providers.update(provider.id, expected_updated_at=off.updated_at, config=_PROVIDER)
+        await app.providers.update(provider.id, expected_revision=off.revision, config=_PROVIDER)
         assert (await app.models.list_models(selectable_only=True)).items == (model, visible)
         assert await app.models.get(disabled.id) == disabled
 
@@ -378,9 +412,9 @@ async def test_concurrent_writes_and_reopen(tmp_path: Path, startup_settings: Da
         provider = await app.providers.create(_PROVIDER)
         model = await app.models.create(_input(provider.id))
         results = await asyncio.gather(
-            app.models.set_enabled(model.id, expected_updated_at=model.updated_at, enabled=False),
+            app.models.set_enabled(model.id, expected_revision=model.revision, enabled=False),
             other.models.update(
-                model.id, expected_updated_at=model.updated_at, config=replace(model.config, display_name="新名称")
+                model.id, expected_revision=model.revision, config=replace(model.config, display_name="新名称")
             ),
             return_exceptions=True,
         )
@@ -389,7 +423,7 @@ async def test_concurrent_writes_and_reopen(tmp_path: Path, startup_settings: Da
         assert len(winners) == len(failures) == 1
         assert failures[0].error is ModelCode.CONFLICT
         assert winners[0].config in (replace(model.config, enabled=False), replace(model.config, display_name="新名称"))
-        assert winners[0].updated_at > model.updated_at
+        assert winners[0].revision == model.revision + 1
 
     with pytest.raises(DatabaseError) as closed:
         await app.models.get(model.id)
@@ -415,3 +449,50 @@ async def test_concurrent_duplicate_model(tmp_path: Path, startup_settings: Data
         assert failure.error is ModelCode.DUPLICATE
         assert await first.models.list_models() == ModelPage((winner,), None)
         assert await second.models.get(winner.id) == winner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version",
+    [
+        True,
+        False,
+        0,
+        -1,
+        1.0,
+        "1",
+        None,
+        2**63,
+        datetime.now(),
+        datetime.max.replace(tzinfo=UTC),
+        datetime.min.replace(tzinfo=timezone(timedelta(hours=8))),
+    ],
+)
+async def test_reject_model_revision_before_io(models: ModelService, version: int) -> None:
+    with patch.object(Database, "transaction") as transaction:
+        with pytest.raises(ModelValidationError) as edit:
+            await models.update(uuid7(), expected_revision=version, config=_input(uuid7()))
+        with pytest.raises(ModelValidationError) as toggle:
+            await models.set_enabled(uuid7(), expected_revision=version, enabled=False)
+        with pytest.raises(ModelValidationError) as delete:
+            await models.delete(uuid7(), expected_revision=version)
+        transaction.assert_not_called()
+    assert edit.value.error is toggle.value.error is delete.value.error is ModelCode.INVALID
+
+
+@pytest.mark.asyncio
+async def test_last_model_revision(database: Database, models: ModelService, provider_id: UUID) -> None:
+    current = await models.create(_input(provider_id))
+    maximum = 2**63 - 1
+    async with database.transaction() as session:
+        await session.execute(update(Model).where(Model.id == current.id).values(revision=maximum - 1))
+
+    last = await models.set_enabled(current.id, expected_revision=maximum - 1, enabled=False)
+    assert last.revision == maximum
+    with pytest.raises(ModelError) as edit:
+        await models.update(current.id, config=current.config, expected_revision=maximum)
+    with pytest.raises(ModelError) as toggle:
+        await models.set_enabled(current.id, expected_revision=maximum, enabled=True)
+    assert edit.value.error is toggle.value.error is ModelCode.CONFLICT
+    assert await models.get(current.id) == last
+    await models.delete(current.id, expected_revision=maximum)

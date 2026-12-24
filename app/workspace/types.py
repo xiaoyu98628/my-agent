@@ -6,10 +6,9 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
+from app.storage.versioning import is_valid_revision
 from app.workspace.codes import WorkspaceCode
 from app.workspace.errors import WorkspaceValidationError
-
-MAX_REVISION = 2**63 - 1
 
 type WorkspaceView = Literal["active", "archived", "deleted"]
 type WorkspaceAction = Literal["pin", "unpin", "archive", "unarchive", "delete", "restore"]
@@ -29,7 +28,7 @@ def check_id(value: UUID) -> None:
 
 def check_revision(value: int) -> None:
     """只接受数据库 BIGINT 能表示的正整数，拒绝 bool 和隐式类型转换。"""
-    if type(value) is not int or not 1 <= value <= MAX_REVISION:
+    if not is_valid_revision(value):
         raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
 

@@ -2,16 +2,18 @@
 
 import asyncio
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID, uuid7
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import update
+from sqlalchemy import event, text, update
+from sqlalchemy.engine import Connection
 
 from app.bootstrap.build import open_application
+from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
 from app.credentials.cipher import CredentialCipher
@@ -27,7 +29,7 @@ from app.model_provider.persistence.repository import ProviderRepository
 from app.model_provider.service import ProviderService
 from app.model_provider.types import ProviderInfo, ProviderInput
 from app.storage.codes import DatabaseCode
-from app.storage.database import Database
+from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseConstraintError, DatabaseError, DatabaseOperationError
 from tests.credentials.memory_keyring import MemoryKeyring
 
@@ -110,21 +112,21 @@ async def test_edit_enable_detach_and_delete(providers: ProviderService, credent
     assert draft.config == _DRAFT and draft.config.enabled is False
     with patch.object(credentials, "resolve", side_effect=AssertionError):
         config = replace(draft.config, credential_id=ref.id, enabled=True)
-        current = await providers.update(draft.id, expected_updated_at=draft.updated_at, config=config)
+        current = await providers.update(draft.id, expected_revision=draft.revision, config=config)
         assert current == await providers.get(draft.id)
         assert current.config == config
-        assert current.created_at == draft.created_at < current.updated_at
+        assert current.created_at == draft.created_at
+        assert current.revision == draft.revision + 1 == 2
         assert "DEMO_TOKEN" not in repr(await providers.list_providers())
     with pytest.raises(CredentialError) as blocked:
         await credentials.delete(ref.id, expected_revision=ref.revision)
     assert blocked.value.error is CredentialCode.IN_USE
 
     new = replace(current.config, enabled=False, credential_id=None, name="已停用")
-    local = current.updated_at.astimezone(timezone(timedelta(hours=8)))
-    disabled = await providers.update(current.id, expected_updated_at=local, config=new)
+    disabled = await providers.update(current.id, expected_revision=current.revision, config=new)
     await credentials.delete(ref.id, expected_revision=ref.revision)
     assert disabled.config == new
-    await providers.delete(disabled.id, expected_updated_at=disabled.updated_at)
+    await providers.delete(disabled.id, expected_revision=disabled.revision)
     with pytest.raises(ProviderError) as missing:
         await providers.get(disabled.id)
     assert missing.value.error is ProviderCode.NOT_FOUND
@@ -144,7 +146,7 @@ async def test_anonymous_and_pagination(providers: ProviderService) -> None:
     first = await providers.list_providers(limit=2)
     assert first.items == tuple(rows[:2])
     assert first.next_after_id == rows[1].id
-    await providers.delete(rows[1].id, expected_updated_at=rows[1].updated_at)
+    await providers.delete(rows[1].id, expected_revision=rows[1].revision)
     last = await providers.list_providers(after_id=first.next_after_id, limit=1)
     assert last.items == (rows[2],)
     assert last.next_after_id is None
@@ -175,10 +177,13 @@ async def test_next_page_invalid_protocol_does_not_block_current_page(
 @pytest.mark.asyncio
 async def test_invalid_credential_does_not_write(providers: ProviderService, credentials: CredentialService) -> None:
     wrong = await credentials.create(kind="password", source=_ENV)
-    for uid, code in [(wrong.id, CredentialCode.KIND_MISMATCH), (uuid7(), CredentialCode.NOT_FOUND)]:
-        with pytest.raises(CredentialError) as failed:
+    for uid, code in [(wrong.id, ProviderCode.CREDENTIAL_KIND_MISMATCH), (uuid7(), ProviderCode.CREDENTIAL_NOT_FOUND)]:
+        with pytest.raises(ProviderError) as failed:
             await providers.create(replace(_DRAFT, credential_id=uid))
         assert failed.value.error is code
+        if code is ProviderCode.CREDENTIAL_NOT_FOUND:
+            assert isinstance(failed.value.__cause__, CredentialError)
+            assert failed.value.__cause__.error is CredentialCode.NOT_FOUND
     assert not (await providers.list_providers()).items
 
 
@@ -190,16 +195,16 @@ async def test_unique_and_rollback(providers: ProviderService, credentials: Cred
     old = await credentials.create(kind="api_key", source=_ENV)
     second = await providers.create(replace(_DRAFT, credential_id=old.id, enabled=True))
     with pytest.raises(ProviderError) as occupied:
-        await providers.update(second.id, expected_updated_at=second.updated_at, config=config)
+        await providers.update(second.id, expected_revision=second.revision, config=config)
     assert occupied.value.error is ProviderCode.CREDENTIAL_IN_USE
     assert await providers.get(second.id) == second
     with pytest.raises(CredentialError) as blocked:
         await credentials.delete(old.id, expected_revision=old.revision)
     assert blocked.value.error is CredentialCode.IN_USE
     assert "private-test-marker" not in repr(await providers.list_providers())
-    await providers.delete(first.id, expected_updated_at=first.updated_at)
+    await providers.delete(first.id, expected_revision=first.revision)
     assert await credentials.get_info(ref.id) == ref
-    rebound = await providers.update(second.id, expected_updated_at=second.updated_at, config=config)
+    rebound = await providers.update(second.id, expected_revision=second.revision, config=config)
     assert rebound.config == config
     await credentials.delete(old.id, expected_revision=old.revision)
     assert await providers.get(second.id) == rebound
@@ -212,11 +217,11 @@ async def test_invalid_replacement_preserves_active_provider(
     old = await credentials.create(kind="api_key", source=_ENV)
     wrong = await credentials.create(kind="password", source=_ENV)
     current = await providers.create(replace(_DRAFT, enabled=True, credential_id=old.id))
-    for uid, code in [(wrong.id, CredentialCode.KIND_MISMATCH), (uuid7(), CredentialCode.NOT_FOUND)]:
-        with pytest.raises(CredentialError) as err:
+    for uid, code in [(wrong.id, ProviderCode.CREDENTIAL_KIND_MISMATCH), (uuid7(), ProviderCode.CREDENTIAL_NOT_FOUND)]:
+        with pytest.raises(ProviderError) as err:
             await providers.update(
                 current.id,
-                expected_updated_at=current.updated_at,
+                expected_revision=current.revision,
                 config=replace(current.config, name="修改失败", credential_id=uid),
             )
         assert err.value.error is code
@@ -226,29 +231,32 @@ async def test_invalid_replacement_preserves_active_provider(
 @pytest.mark.asyncio
 async def test_stale_writes_cannot_recreate_deleted_provider(providers: ProviderService) -> None:
     row = await providers.create(_DRAFT)
-    await providers.delete(row.id, expected_updated_at=row.updated_at)
+    await providers.delete(row.id, expected_revision=row.revision)
     with pytest.raises(ProviderError) as stale_update:
-        await providers.update(row.id, expected_updated_at=row.updated_at, config=row.config)
+        await providers.update(row.id, expected_revision=row.revision, config=row.config)
     with pytest.raises(ProviderError) as stale_delete:
-        await providers.delete(row.id, expected_updated_at=row.updated_at)
+        await providers.delete(row.id, expected_revision=row.revision)
     assert stale_update.value.error is stale_delete.value.error is ProviderCode.CONFLICT
     assert not (await providers.list_providers()).items
 
 
 @pytest.mark.asyncio
-async def test_cancel_after_update_rolls_back(providers: ProviderService) -> None:
+async def test_cancel_after_update_rolls_back(database: Database, providers: ProviderService) -> None:
     row = await providers.create(_DRAFT)
-    original = ProviderRepository.update
+    async with database.transaction() as session:
+        engine = (await session.connection()).sync_engine
 
-    async def cancel_before_commit(
-        repo: ProviderRepository, uid: UUID, config: ProviderInput, expected: datetime, updated_at: datetime
-    ) -> None:
-        changed = await original(repo, uid, config, expected, updated_at)
-        assert changed is not None and changed.config == config
-        raise asyncio.CancelledError
+    def cancel_after_write(_conn: Connection, _cursor: object, sql: str, *_args: object) -> None:
+        if sql.lower().strip().startswith("update model_providers"):
+            raise asyncio.CancelledError
 
-    with patch.object(ProviderRepository, "update", cancel_before_commit), pytest.raises(asyncio.CancelledError):
-        await providers.update(row.id, expected_updated_at=row.updated_at, config=replace(row.config, name="取消"))
+    event.listen(engine, "after_cursor_execute", cancel_after_write)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await providers.update(row.id, expected_revision=row.revision, config=replace(row.config, name="取消"))
+    finally:
+        event.remove(engine, "after_cursor_execute", cancel_after_write)
+
     assert await providers.get(row.id) == row
 
 
@@ -281,7 +289,7 @@ async def test_cannot_delete_provider_used_by_disabled_model(database: Database,
             )
         )
     with pytest.raises(ProviderError) as blocked:
-        await providers.delete(row.id, expected_updated_at=row.updated_at)
+        await providers.delete(row.id, expected_revision=row.revision)
     assert blocked.value.error is ProviderCode.IN_USE
     assert await providers.get(row.id) == row
 
@@ -315,15 +323,12 @@ async def test_unknown_constraint_propagates(providers: ProviderService) -> None
 async def test_versions_and_clock_rollback(database: Database, providers: ProviderService) -> None:
     future = datetime(2099, 1, 1, tzinfo=UTC)
     async with database.transaction() as session:
-        row = await ProviderRepository(session).add(uuid7(), _DRAFT, future)
-    newer = await providers.update(row.id, expected_updated_at=row.updated_at, config=row.config)
-    assert newer.updated_at == row.updated_at + timedelta(microseconds=1)
+        row = await ProviderRepository(session).add(uuid7(), config=_DRAFT, now=future)
+    newer = await providers.update(row.id, expected_revision=row.revision, config=row.config)
+    assert newer.updated_at < row.updated_at and newer.revision == row.revision + 1
     with pytest.raises(ProviderError) as err:
-        await providers.delete(row.id, expected_updated_at=row.updated_at)
+        await providers.delete(row.id, expected_revision=row.revision)
     assert err.value.error is ProviderCode.CONFLICT
-    for version in (datetime.now(), datetime.max.replace(tzinfo=UTC)):
-        with pytest.raises(ProviderValidationError):
-            await providers.update(row.id, expected_updated_at=version, config=row.config)
     assert await providers.get(row.id) == newer
 
 
@@ -337,7 +342,7 @@ async def test_concurrent_updates_and_reopen(tmp_path: Path, startup_settings: D
         async def change(name: str) -> ProviderInfo | ProviderError:
             try:
                 return await app.providers.update(
-                    row.id, expected_updated_at=row.updated_at, config=replace(row.config, name=name)
+                    row.id, expected_revision=row.revision, config=replace(row.config, name=name)
                 )
             except ProviderError as exc:
                 return exc
@@ -376,3 +381,69 @@ async def test_concurrent_credential_binding(tmp_path: Path, startup_settings: D
         assert loser.error is ProviderCode.CREDENTIAL_IN_USE
         assert (await first.providers.list_providers()).items == (winner,)
         assert await second.providers.get(winner.id) == winner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version", [True, False, 0, -1, 1.0, "1", None, 2**63, datetime.now(), datetime.max.replace(tzinfo=UTC)]
+)
+async def test_reject_provider_revision_before_io(providers: ProviderService, version: int) -> None:
+    with patch.object(Database, "transaction") as transaction:
+        with pytest.raises(ProviderValidationError) as edit:
+            await providers.update(uuid7(), expected_revision=version, config=_DRAFT)
+        with pytest.raises(ProviderValidationError) as delete:
+            await providers.delete(uuid7(), expected_revision=version)
+        transaction.assert_not_called()
+    assert edit.value.error is delete.value.error is ProviderCode.INVALID
+
+
+@pytest.mark.asyncio
+async def test_last_provider_revision(database: Database, providers: ProviderService) -> None:
+    current = await providers.create(_DRAFT)
+    maximum = 2**63 - 1
+    async with database.transaction() as session:
+        await session.execute(update(Provider).where(Provider.id == current.id).values(revision=maximum - 1))
+
+    last = await providers.update(current.id, expected_revision=maximum - 1, config=_DRAFT)
+    assert last.revision == maximum
+    with pytest.raises(ProviderError) as blocked:
+        await providers.update(current.id, expected_revision=maximum, config=_DRAFT)
+    assert blocked.value.error is ProviderCode.CONFLICT
+    async with database.transaction() as session:
+        assert (
+            await ProviderRepository(session).update(
+                current.id, config=_DRAFT, expected_revision=maximum, now=datetime.now(UTC)
+            )
+            is None
+        )
+    assert await providers.get(current.id) == last
+    await providers.delete(current.id, expected_revision=maximum)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "timestamp",
+    ["invalid", b"invalid", "0001-01-01 00:00:00+01:00"],
+    ids=["syntax", "blob", "utc-underflow"],
+)
+async def test_next_page_decode_failure_does_not_hide_valid_provider(tmp_path: Path, timestamp: str | bytes) -> None:
+    async with open_database(DatabaseSettings(data_dir=tmp_path)) as db:
+        async with db.transaction() as session:
+            connection = await session.connection()
+            await connection.run_sync(load_model_metadata().create_all)
+        async with db.transaction() as session:
+            repo = ProviderRepository(session)
+            first = await repo.add(uuid7(), config=_DRAFT, now=datetime.now(UTC))
+            second = await repo.add(uuid7(), config=_DRAFT, now=datetime.now(UTC))
+            await session.execute(
+                text("UPDATE model_providers SET created_at = :timestamp WHERE id = :id"),
+                {"timestamp": timestamp, "id": second.id.hex},
+            )
+        async with db.transaction() as session:
+            page = await ProviderRepository(session).list_after(after_id=None, limit=1)
+            assert page.items == (first,) and page.next_after_id == first.id
+
+        with pytest.raises(DatabaseOperationError) as failed:
+            async with db.transaction() as session:
+                await ProviderRepository(session).list_after(after_id=first.id, limit=1)
+        assert failed.value.error is DatabaseCode.OPERATION_FAILED

@@ -11,7 +11,6 @@ from app.inference import chat_completions
 from app.inference.codes import InferenceCode
 from app.inference.errors import InferenceError
 from app.model_provider.model_service import ModelService
-from app.model_provider.model_types import ModelRuntimeConfig
 from app.model_provider.parameters import ModelParameters
 
 
@@ -29,7 +28,9 @@ def _text_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
             raise InferenceError(InferenceCode.UNSUPPORTED)
 
         # 普通回复可能带有空的 refusal 字段，允许直接作为下一轮历史。
-        if message.additional_kwargs and message.additional_kwargs != {"refusal": None}:
+        empty_refusal = isinstance(message, AIMessage) and message.additional_kwargs == {"refusal": None}
+
+        if message.additional_kwargs and not empty_refusal:
             raise InferenceError(InferenceCode.UNSUPPORTED)
 
         if isinstance(message, AIMessage) and (message.tool_calls or message.invalid_tool_calls):
@@ -47,44 +48,42 @@ class ModelClient:
         self._models = models
         self._pool = pool
 
-    async def _resolve(
-        self, model_id: UUID, overrides: ModelParameters | None, *, streaming: bool
-    ) -> ModelRuntimeConfig:
-        runtime = await self._models.resolve(model_id, overrides=overrides)
-
-        if runtime.provider.config.protocol != "chat_completions":
-            raise InferenceError(InferenceCode.UNSUPPORTED)
-
-        caps = runtime.model.config.capabilities
-
-        if caps is not None:
-            if streaming and caps.streaming is False:
-                raise InferenceError(InferenceCode.UNSUPPORTED)
-
-            for modalities in (caps.input_modalities, caps.output_modalities):
-                if modalities is not None and "text" not in modalities:
-                    raise InferenceError(InferenceCode.UNSUPPORTED)
-
-        return runtime
-
     async def ainvoke(
-        self, model_id: UUID, messages: Sequence[BaseMessage], *, overrides: ModelParameters | None = None
+        self,
+        model_id: UUID,
+        messages: Sequence[BaseMessage],
+        *,
+        overrides: ModelParameters | None = None,
     ) -> AIMessage:
         """等待完整回复，保留供应商实际返回的用量。"""
         texts = _text_messages(messages)
-        runtime = await self._resolve(model_id, overrides, streaming=False)
+        prepared = await self._models.prepare(model_id, overrides=overrides)
 
-        return await chat_completions.ainvoke(runtime, self._pool, texts)
+        return await chat_completions.ainvoke(
+            prepared,
+            self._pool,
+            texts,
+            authorize=self._models.authorize,
+        )
 
     @asynccontextmanager
     async def stream(
-        self, model_id: UUID, messages: Sequence[BaseMessage], *, overrides: ModelParameters | None = None
+        self,
+        model_id: UUID,
+        messages: Sequence[BaseMessage],
+        *,
+        overrides: ModelParameters | None = None,
     ) -> AsyncGenerator[AsyncIterator[AIMessageChunk]]:
         """仅自然读完表示成功。提前退出上下文会关闭响应，不会补发请求。"""
         texts = _text_messages(messages)
-        runtime = await self._resolve(model_id, overrides, streaming=True)
+        prepared = await self._models.prepare(model_id, overrides=overrides)
 
-        chunks = chat_completions.astream(runtime, self._pool, texts)
+        chunks = chat_completions.astream(
+            prepared,
+            self._pool,
+            texts,
+            authorize=self._models.authorize,
+        )
 
         try:
             yield chunks

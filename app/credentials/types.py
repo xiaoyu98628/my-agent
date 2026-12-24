@@ -9,8 +9,7 @@ from pydantic import SecretStr
 
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialValidationError
-
-MAX_REVISION = 2**63 - 1
+from app.storage.versioning import is_valid_revision
 
 
 def check_id(value: UUID) -> None:
@@ -21,7 +20,7 @@ def check_id(value: UUID) -> None:
 
 def check_revision(value: int) -> None:
     """只接受 BIGINT 能表示的正整数，拒绝 bool 和隐式类型转换。"""
-    if type(value) is not int or not 1 <= value <= MAX_REVISION:
+    if not is_valid_revision(value):
         raise CredentialValidationError(CredentialCode.REVISION_INVALID)
 
 

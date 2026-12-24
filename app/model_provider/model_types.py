@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import SecretStr
@@ -12,6 +13,19 @@ from app.model_provider.compatibility import ParameterIssue, check_model_paramet
 from app.model_provider.errors import ModelValidationError
 from app.model_provider.parameters import ModelParameters
 from app.model_provider.types import ProviderInfo
+from app.storage.versioning import is_valid_revision
+
+
+def check_id(value: UUID) -> None:
+    """在访问数据库前检查模型操作的标识。"""
+    if not isinstance(value, UUID):
+        raise ModelValidationError(ModelCode.INVALID)
+
+
+def check_revision(value: int) -> None:
+    """将非法版本转换为模型参数错误。"""
+    if not is_valid_revision(value):
+        raise ModelValidationError(ModelCode.INVALID)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -85,12 +99,13 @@ class ModelInput:
 
 @dataclass(frozen=True, slots=True)
 class ModelInfo:
-    """模型配置快照，updated_at 用于条件修改和删除。"""
+    """模型配置快照，revision 用于条件修改和删除。"""
 
     id: UUID
     config: ModelInput
     created_at: datetime
     updated_at: datetime
+    revision: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,11 +117,27 @@ class ModelPage:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
-class ModelRuntimeConfig:
-    """仅供内部装配客户端。含凭据，不得整体记录、持久化或作为协议结果返回。"""
+class PreparedRuntime:
+    """合并参数后的配置快照，仅包含凭据引用，供协议适配器做本地校验。"""
 
     model: ModelInfo
     provider: ProviderInfo
     parameters: ModelParameters | None
     issues: tuple[ParameterIssue, ...]
-    api_key: SecretStr | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class AuthorizedRuntime:
+    """单次调用的授权结果，不得记录、缓存或作为协议结果返回。"""
+
+    prepared: PreparedRuntime
+    auth: Literal["anonymous"] | SecretStr
+
+    def __post_init__(self) -> None:
+        config = self.prepared.provider.config
+
+        if config.auth_type == "none":
+            if self.auth != "anonymous":
+                raise ModelValidationError(ModelCode.INVALID)
+        elif not isinstance(self.auth, SecretStr) or config.credential_id is None:
+            raise ModelValidationError(ModelCode.INVALID)

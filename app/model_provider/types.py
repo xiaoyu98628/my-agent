@@ -10,6 +10,19 @@ from pydantic import AnyHttpUrl, ValidationError
 
 from app.model_provider.codes import ProviderCode
 from app.model_provider.errors import ProviderValidationError
+from app.storage.versioning import is_valid_revision
+
+
+def check_id(value: UUID) -> None:
+    """在访问数据库前检查供应商操作的标识。"""
+    if not isinstance(value, UUID):
+        raise ProviderValidationError(ProviderCode.INVALID)
+
+
+def check_revision(value: int) -> None:
+    """将非法版本转换为供应商参数错误。"""
+    if not is_valid_revision(value):
+        raise ProviderValidationError(ProviderCode.INVALID)
 
 
 def _validate_url(value: str) -> None:
@@ -61,12 +74,13 @@ class ProviderInput:
 
 @dataclass(frozen=True, slots=True)
 class ProviderInfo:
-    """供应商快照，updated_at 用于条件更新和删除。"""
+    """供应商快照，revision 用于条件更新和删除。"""
 
     id: UUID
     config: ProviderInput
     created_at: datetime
     updated_at: datetime
+    revision: int
 
 
 @dataclass(frozen=True, slots=True)

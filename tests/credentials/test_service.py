@@ -26,11 +26,12 @@ from app.credentials.key_store import MasterKey, SystemKeyStore
 from app.credentials.persistence.models import Credential
 from app.credentials.persistence.repository import CredentialRepository
 from app.credentials.service import CredentialService
-from app.credentials.types import MAX_REVISION, CredentialInput, EnvReference
+from app.credentials.types import CredentialInput, EnvReference
 from app.model_provider.persistence.models import Provider
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError, DatabaseOperationError
+from app.storage.versioning import MAX_REVISION
 from tests.credentials.memory_keyring import MemoryKeyring
 
 pytestmark = pytest.mark.asyncio

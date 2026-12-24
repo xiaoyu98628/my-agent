@@ -1,45 +1,32 @@
-"""管理模型配置，仅在解析单次调用配置时读取凭据。"""
+"""管理模型配置，分步准备调用快照并按需授权。"""
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
-from json import JSONDecodeError
+from datetime import UTC, datetime
 from uuid import UUID, uuid7
 
 from app.credentials.service import CredentialService
 from app.model_provider.codes import ModelCode
 from app.model_provider.errors import ModelError, ModelValidationError
-from app.model_provider.model_types import ModelInfo, ModelInput, ModelPage, ModelRuntimeConfig
+from app.model_provider.model_types import (
+    AuthorizedRuntime,
+    ModelInfo,
+    ModelInput,
+    ModelPage,
+    PreparedRuntime,
+    check_id,
+    check_revision,
+)
 from app.model_provider.parameters import ModelParameters
 from app.model_provider.persistence.constraints import model_constraint
 from app.model_provider.persistence.model_repository import ModelRepository
-from app.storage.codes import DatabaseCode
 from app.storage.database import Database
-from app.storage.errors import DatabaseConstraintError, DatabaseOperationError
+from app.storage.errors import DatabaseConstraintError
 
 
-def _check_id(value: UUID) -> None:
-    if not isinstance(value, UUID):
+def _check_config(config: ModelInput) -> None:
+    if not isinstance(config, ModelInput):
         raise ModelValidationError(ModelCode.INVALID)
-
-
-def _version(value: datetime) -> datetime:
-    if not isinstance(value, datetime) or value.utcoffset() is None:
-        raise ModelValidationError(ModelCode.INVALID)
-    try:
-        return value.astimezone(UTC)
-    except OverflowError:
-        raise ModelValidationError(ModelCode.INVALID) from None
-
-
-def _next_update(previous: datetime) -> datetime:
-    now = datetime.now(UTC)
-    if now > previous:
-        return now
-    try:
-        return previous + timedelta(microseconds=1)
-    except OverflowError:
-        raise ModelValidationError(ModelCode.INVALID) from None
 
 
 class ModelService:
@@ -51,12 +38,18 @@ class ModelService:
 
     async def create(self, config: ModelInput) -> ModelInfo:
         """创建模型，供应商停用时也允许维护模型配置。"""
+        _check_config(config)
+
         async with self._repository(writing_config=True) as repo:
-            return await repo.add(uuid7(), config, datetime.now(UTC))
+            return await repo.add(
+                uuid7(),
+                config=config,
+                now=datetime.now(UTC),
+            )
 
     async def get(self, model_id: UUID) -> ModelInfo:
         """读取模型配置，不受启用状态限制。"""
-        _check_id(model_id)
+        check_id(model_id)
 
         async with self._repository() as repo:
             info = await repo.get(model_id)
@@ -79,10 +72,10 @@ class ModelService:
             raise ModelValidationError(ModelCode.INVALID)
 
         if provider_id is not None:
-            _check_id(provider_id)
+            check_id(provider_id)
 
         if after_id is not None:
-            _check_id(after_id)
+            check_id(after_id)
 
         async with self._repository() as repo:
             return await repo.list_after(
@@ -96,61 +89,76 @@ class ModelService:
         self,
         model_id: UUID,
         *,
-        expected_updated_at: datetime,
         config: ModelInput,
+        expected_revision: int,
     ) -> ModelInfo:
-        """按版本替换完整配置，允许更换供应商。"""
-        _check_id(model_id)
-        expected = _version(expected_updated_at)
+        """按版本替换完整配置。"""
+        check_id(model_id)
+        check_revision(expected_revision)
+        _check_config(config)
 
         async with self._repository(writing_config=True) as repo:
-            info = await repo.update(model_id, config, expected, _next_update(expected))
+            saved = await repo.update(
+                model_id,
+                config=config,
+                expected_revision=expected_revision,
+                now=datetime.now(UTC),
+            )
 
-            if info is None:
+            if saved is None:
                 raise ModelError(ModelCode.CONFLICT)
 
-            return info
+            return saved
 
     async def set_enabled(
         self,
         model_id: UUID,
         *,
-        expected_updated_at: datetime,
         enabled: bool,
+        expected_revision: int,
     ) -> ModelInfo:
-        """按版本修改当前模型的启用状态，供应商状态保持不变。"""
-        _check_id(model_id)
+        """只改变模型启用状态，保留其他配置和供应商状态。"""
+        check_id(model_id)
+        check_revision(expected_revision)
 
         if not isinstance(enabled, bool):
             raise ModelValidationError(ModelCode.INVALID)
 
-        expected = _version(expected_updated_at)
-
         async with self._repository() as repo:
-            info = await repo.set_enabled(model_id, enabled, expected, _next_update(expected))
+            saved = await repo.set_enabled(
+                model_id,
+                enabled=enabled,
+                expected_revision=expected_revision,
+                now=datetime.now(UTC),
+            )
 
-            if info is None:
+            if saved is None:
                 raise ModelError(ModelCode.CONFLICT)
 
-            return info
+            return saved
 
-    async def delete(self, model_id: UUID, *, expected_updated_at: datetime) -> None:
-        """删除模型，已修改或已删除的记录返回冲突。"""
-        _check_id(model_id)
-        expected = _version(expected_updated_at)
+    async def delete(self, model_id: UUID, *, expected_revision: int) -> None:
+        """按版本删除模型，保留供应商和凭据。"""
+        check_id(model_id)
+        check_revision(expected_revision)
 
         async with self._repository() as repo:
-            if not await repo.delete(model_id, expected):
+            deleted = await repo.delete(model_id, expected_revision=expected_revision)
+
+            if not deleted:
                 raise ModelError(ModelCode.CONFLICT)
 
-    async def resolve(
+    async def prepare(
         self,
         model_id: UUID,
         *,
         overrides: ModelParameters | None = None,
-    ) -> ModelRuntimeConfig:
-        """取得单次调用快照。等待凭据期间配置发生变化时，拒绝返回旧配置。"""
-        _check_id(model_id)
+    ) -> PreparedRuntime:
+        """加载模型与供应商并合并参数，不访问环境变量或系统密钥库。"""
+        check_id(model_id)
+
+        if overrides is not None and not isinstance(overrides, ModelParameters):
+            raise ModelValidationError(ModelCode.INVALID)
 
         async with self._repository() as repo:
             snapshot = await repo.load_runtime(model_id)
@@ -171,40 +179,53 @@ class ModelService:
 
         parameters, issues = model.config.resolve_parameters(overrides)
 
-        api_key = None
-
-        # 已启用的连接只有匿名访问允许没有凭据，ProviderInput 已校验该约束。
-        credential_id = provider.config.credential_id
-
-        if credential_id is not None:
-            api_key = await self._credentials.resolve(
-                credential_id,
-                expected_kind="api_key",
-            )
-
-            # 凭据服务自行复查凭据版本，这里只复查模型和供应商。
-            async with self._repository() as repo:
-                if not await repo.runtime_is_current(model, provider):
-                    raise ModelError(ModelCode.CONFLICT)
-
-        return ModelRuntimeConfig(
+        return PreparedRuntime(
             model=model,
             provider=provider,
             parameters=parameters,
             issues=issues,
-            api_key=api_key,
         )
+
+    async def authorize(self, prepared: PreparedRuntime) -> AuthorizedRuntime:
+        """供已完成本地校验的调用使用，快照失效时拒绝发送。"""
+        if not isinstance(prepared, PreparedRuntime):
+            raise ModelValidationError(ModelCode.INVALID)
+
+        # 流可能在进入上下文之后才开始消费，旧快照应在请求密钥前失效。
+        await self._check_current(prepared)
+
+        config = prepared.provider.config
+
+        if config.auth_type == "none":
+            return AuthorizedRuntime(prepared=prepared, auth="anonymous")
+
+        if config.credential_id is None:
+            raise ModelError(ModelCode.CONFLICT)
+
+        secret = await self._credentials.resolve(
+            config.credential_id,
+            expected_kind="api_key",
+        )
+
+        # 凭据服务自行复查凭据版本。授权等待期间，模型和供应商也可能发生变化。
+        await self._check_current(prepared)
+
+        return AuthorizedRuntime(prepared=prepared, auth=secret)
+
+    async def _check_current(self, prepared: PreparedRuntime) -> None:
+        async with self._repository() as repo:
+            current = await repo.runtime_is_current(prepared.model, prepared.provider)
+
+        if not current:
+            raise ModelError(ModelCode.CONFLICT)
 
     @asynccontextmanager
     async def _repository(self, *, writing_config: bool = False) -> AsyncGenerator[ModelRepository]:
         try:
             async with self._database.transaction() as session:
                 yield ModelRepository(session)
-        except JSONDecodeError as exc:
-            # SQLite 可能保存非 JSON 文本，ORM 在构造行对象前就会解析失败。
-            raise DatabaseOperationError(DatabaseCode.OPERATION_FAILED, detail="模型存储配置无效") from exc
+
         except DatabaseConstraintError as exc:
-            # 仅创建和完整更新会改变供应商引用或远端模型标识。
             code = model_constraint(exc) if writing_config else None
 
             if code is None:

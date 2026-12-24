@@ -6,6 +6,7 @@ import os
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID
 
 import httpx
@@ -20,6 +21,7 @@ from app.config.settings import Settings
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialError
 from app.credentials.types import EnvReference
+from app.inference.chat_transport import ChatTransport
 from app.inference.client import ModelClient
 from app.inference.codes import InferenceCode
 from app.inference.errors import InferenceError
@@ -221,7 +223,8 @@ async def test_incomplete_or_invalid(
         (307, InferenceCode.UNAVAILABLE),
     ],
 )
-async def test_no_retry_or_redirect(app: Application, status: int, code: InferenceCode) -> None:
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_no_retry_or_redirect(app: Application, status: int, code: InferenceCode, streaming: bool) -> None:
     requests = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -233,8 +236,13 @@ async def test_no_retry_or_redirect(app: Application, status: int, code: Inferen
         )
 
     client = ModelClient(app.models, httpx.MockTransport(handle))
+    model_id = await _model(app)
     with pytest.raises(InferenceError) as exc:
-        await client.ainvoke(await _model(app), [HumanMessage("hi")])
+        if streaming:
+            async with client.stream(model_id, [HumanMessage("hi")]) as chunks:
+                await anext(chunks)
+        else:
+            await client.ainvoke(model_id, [HumanMessage("hi")])
     assert exc.value.error is code
     assert "sensitive" not in str(exc.value) and exc.value.__suppress_context__
     assert len(requests) == 1
@@ -326,12 +334,10 @@ async def test_next_call_reads_new_model_configuration(app: Application) -> None
     model = await app.models.get(model_id)
     await client.ainvoke(model_id, [HumanMessage("hi")])
     changed = await app.models.update(
-        model_id, expected_updated_at=model.updated_at, config=replace(model.config, remote_model_id="next")
+        model_id, expected_revision=model.revision, config=replace(model.config, remote_model_id="next")
     )
     await client.ainvoke(model_id, [HumanMessage("hi")])
-    await app.models.update(
-        model_id, expected_updated_at=changed.updated_at, config=replace(changed.config, enabled=False)
-    )
+    await app.models.update(model_id, expected_revision=changed.revision, config=replace(changed.config, enabled=False))
     with pytest.raises(ModelError) as exc:
         await client.ainvoke(model_id, [HumanMessage("hi")])
     assert exc.value.error is ModelCode.DISABLED
@@ -398,7 +404,7 @@ async def test_no_silent_temperature_drop(app: Application) -> None:
     client = ModelClient(app.models, httpx.MockTransport(unexpected))
     model = await app.models.get(await _model(app))
     await app.models.update(
-        model.id, expected_updated_at=model.updated_at, config=replace(model.config, remote_model_id="gpt-5")
+        model.id, expected_revision=model.revision, config=replace(model.config, remote_model_id="gpt-5")
     )
     with pytest.raises(InferenceError) as exc:
         await client.ainvoke(model.id, [HumanMessage("hi")], overrides=ModelParameters(version=1, temperature=0))
@@ -502,11 +508,7 @@ async def test_explicit_refusal_is_not_a_successful_empty_reply(app: Application
                 _ = [part async for part in chunks]
         else:
             await client.ainvoke(model_id, [HumanMessage("hi")])
-    # 当前 LangChain 会丢弃 delta.refusal，无法判定拒答时至少应拒绝无正文的结果。
-    if streaming:
-        assert exc.value.error in (InferenceCode.REFUSED, InferenceCode.RESPONSE)
-    else:
-        assert exc.value.error is InferenceCode.REFUSED
+    assert exc.value.error is InferenceCode.REFUSED
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -598,3 +600,219 @@ async def test_response_close_failure_preserves_model_error(app: Application, re
     assert "private-close-error" not in str(exc.value)
     assert any("CloseError" in note for note in exc.value.__notes__)
     assert "private-close-error" not in str(exc.value.__notes__)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("content", ["", None, " \n\t", "正常"])
+async def test_text_contract(app: Application, streaming: bool, content: str | None) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        message = {"role": "assistant", "content": content}
+        if streaming:
+            return _stream(_event(delta=message), _event(reason="stop"), _event(usage=True))
+        return _reply(message=message)
+
+    client = ModelClient(app.models, httpx.MockTransport(handle))
+    model_id = await _model(app)
+
+    async def run() -> str:
+        if streaming:
+            async with client.stream(model_id, [HumanMessage("test")]) as chunks:
+                return "".join([chunk.text async for chunk in chunks])
+
+        return (await client.ainvoke(model_id, [HumanMessage("test")])).text
+
+    if content:
+        assert await run() == content
+    else:
+        with pytest.raises(InferenceError) as failed:
+            await run()
+        assert failed.value.error is InferenceCode.RESPONSE
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        ((), InferenceCode.INCOMPLETE),
+        ((_event(usage=True),), InferenceCode.INCOMPLETE),
+        ((_event(reason="stop"),), InferenceCode.RESPONSE),
+        ((b"data: {\n\n",), InferenceCode.RESPONSE),
+    ],
+    ids=["done-only", "usage-only", "empty-stop", "invalid-json"],
+)
+async def test_stream_without_text_distinguishes_missing_finish_from_bad_response(
+    app: Application, events: tuple[bytes, ...], expected: InferenceCode
+) -> None:
+    client = ModelClient(app.models, httpx.MockTransport(lambda request: _stream(*events)))
+    async with client.stream(await _model(app), [HumanMessage("test")]) as chunks:
+        with pytest.raises(InferenceError) as failure:
+            _ = [chunk async for chunk in chunks]
+    assert failure.value.error is expected
+
+
+async def test_refusal_after_partial_text_is_not_a_success(app: Application) -> None:
+    response = _stream(_event("part"), _event(delta={"refusal": "declined"}), _event(reason="stop"))
+    client = ModelClient(app.models, httpx.MockTransport(lambda request: response))
+
+    async with client.stream(await _model(app), [HumanMessage("test")]) as chunks:
+        assert (await anext(chunks)).text == "part"
+        with pytest.raises(InferenceError) as failed:
+            _ = [chunk async for chunk in chunks]
+
+    assert failed.value.error is InferenceCode.REFUSED
+
+
+@pytest.mark.parametrize("reason", ["streaming", "input", "output", "top_k", "budget", "temperature"])
+async def test_unsupported_before_missing_credential(app: Application, reason: str) -> None:
+    ref = await app.credentials.create(kind="api_key", source=EnvReference("MISSING_TOKEN"))
+    provider = await app.providers.create(
+        ProviderInput(name="需要认证", base_url="https://example.test/v1", credential_id=ref.id, enabled=True)
+    )
+    caps = ModelCapabilities(
+        version=1,
+        streaming=reason != "streaming",
+        input_modalities=("image",) if reason == "input" else None,
+        output_modalities=("audio",) if reason == "output" else None,
+    )
+    params = ModelParameters(
+        version=1,
+        top_k=0 if reason == "top_k" else None,
+        reasoning=ReasoningParameters(budget_tokens=8) if reason == "budget" else None,
+        temperature=0 if reason == "temperature" else None,
+    )
+    model = await app.models.create(
+        ModelInput(
+            provider_id=provider.id,
+            remote_model_id="gpt-5" if reason == "temperature" else "chat-v1",
+            display_name="测试",
+            enabled=True,
+            capabilities=caps,
+            default_parameters=params,
+        )
+    )
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        pytest.fail("本地校验失败不应发出请求")
+
+    client = ModelClient(app.models, httpx.MockTransport(unexpected))
+    with patch.object(app.credentials, "resolve", wraps=app.credentials.resolve) as read:
+        with pytest.raises(InferenceError) as failed:
+            async with client.stream(model.id, [HumanMessage("test")]) as chunks:
+                await anext(chunks)
+        assert failed.value.error is InferenceCode.UNSUPPORTED
+        if reason != "streaming":
+            with pytest.raises(InferenceError) as failed:
+                await client.ainvoke(model.id, [HumanMessage("test")])
+            assert failed.value.error is InferenceCode.UNSUPPORTED
+        read.assert_not_called()
+
+
+async def test_unused_and_stale_stream_does_not_read_key(app: Application) -> None:
+    model_id = await _model(app, auth=True)
+    current = await app.models.get(model_id)
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        pytest.fail("未消费或已失效的流不能发出请求")
+
+    client = ModelClient(app.models, httpx.MockTransport(unexpected))
+    with patch.object(app.credentials, "resolve", wraps=app.credentials.resolve) as read:
+        async with client.stream(model_id, [HumanMessage("test")]):
+            pass
+        async with client.stream(model_id, [HumanMessage("test")]) as chunks:
+            await app.models.set_enabled(model_id, enabled=False, expected_revision=current.revision)
+            with pytest.raises(ModelError) as failed:
+                await anext(chunks)
+        assert failed.value.error is ModelCode.CONFLICT
+        read.assert_not_called()
+
+
+@pytest.mark.parametrize("auth", [False, True])
+async def test_transport_requires_this_requests_authorization(app: Application, auth: bool) -> None:
+    model_id = await _model(app, auth=auth)
+    prepared = await app.models.prepare(model_id)
+    other = await app.models.prepare(model_id)
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return _reply()
+
+    async with ChatTransport(httpx.MockTransport(handle), prepared) as transport:
+        with pytest.raises(InferenceError) as missing:
+            await transport.handle_async_request(httpx.Request("POST", "https://example.test/v1/chat/completions"))
+        with pytest.raises(InferenceError) as mixed:
+            transport.bind(await app.models.authorize(other))
+        assert missing.value.error is mixed.value.error is InferenceCode.AUTH
+
+        transport.bind(await app.models.authorize(prepared))
+        with pytest.raises(InferenceError) as invalid:
+            await transport.handle_async_request(
+                httpx.Request("POST", "https://other.example.test/v1/chat/completions")
+            )
+        assert invalid.value.error is InferenceCode.INVALID
+    assert not seen
+
+
+async def test_no_second_post_during_inflight_request(app: Application) -> None:
+    prepared = await app.models.prepare(await _model(app, auth=True))
+    runtime = await app.models.authorize(prepared)
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    sent = 0
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal sent
+        sent += 1
+        entered.set()
+        await resume.wait()
+        return _reply()
+
+    endpoint = "https://example.test/v1/chat/completions"
+    async with asyncio.timeout(5), ChatTransport(httpx.MockTransport(handle), prepared) as transport:
+        transport.bind(runtime)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(transport.handle_async_request(httpx.Request("POST", endpoint)))
+            try:
+                await entered.wait()
+                with pytest.raises(InferenceError) as failed:
+                    await transport.handle_async_request(httpx.Request("POST", endpoint))
+                assert failed.value.error is InferenceCode.INVALID
+            finally:
+                resume.set()
+        assert sent == 1
+
+
+@pytest.mark.parametrize("interrupted", [httpx.ReadTimeout, asyncio.CancelledError])
+async def test_interrupted_post_still_consumes_send_attempt(app: Application, interrupted: type[BaseException]) -> None:
+    prepared = await app.models.prepare(await _model(app, auth=True))
+    runtime = await app.models.authorize(prepared)
+    requests: list[httpx.Request] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise interrupted("请求中断")
+
+    # 超时或取消后远端可能已经执行，重试必须由调用方明确发起一次新调用。
+    endpoint = "https://example.test/v1/chat/completions"
+    async with ChatTransport(httpx.MockTransport(handle), prepared) as transport:
+        transport.bind(runtime)
+        with pytest.raises(interrupted):
+            await transport.handle_async_request(httpx.Request("POST", endpoint))
+        with pytest.raises(InferenceError) as failed:
+            await transport.handle_async_request(httpx.Request("POST", endpoint))
+        assert failed.value.error is InferenceCode.INVALID
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_block_response_is_not_plain_text(app: Application, streaming: bool) -> None:
+    message: dict[str, object] = {"role": "assistant", "content": [{"type": "text", "text": "test"}]}
+    response = _stream(_event(delta=message, reason="stop")) if streaming else _reply(message=message)
+    client = ModelClient(app.models, httpx.MockTransport(lambda request: response))
+    model_id = await _model(app)
+    with pytest.raises(InferenceError) as failed:
+        if streaming:
+            async with client.stream(model_id, [HumanMessage("test")]) as chunks:
+                _ = [part async for part in chunks]
+        else:
+            await client.ainvoke(model_id, [HumanMessage("test")])
+    assert failed.value.error is InferenceCode.RESPONSE
