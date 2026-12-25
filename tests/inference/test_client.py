@@ -944,7 +944,7 @@ async def test_cancellation_during_response_close_waits_for_release(
     closed_at_exit: list[bool] = []
     attempts = 0
     warning = WarningEvent("runtime.cleanup_slow.http_response")
-    monkeypatch.setattr(resources, "_CLEANUP_WARNING_SECONDS", 0)
+    monkeypatch.setattr(resources, "DEFAULT_CLEANUP_WARNING_SECONDS", 0)
 
     class Body(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:

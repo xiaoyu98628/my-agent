@@ -581,7 +581,7 @@ def test_slow_application_cleanup_logs_once_before_normal_exit(tmp_path: Path) -
 import asyncio
 from app.runtime import resources
 
-resources._CLEANUP_WARNING_SECONDS = 0
+resources.DEFAULT_CLEANUP_WARNING_SECONDS = 0
 close_pool = build.httpx.AsyncHTTPTransport.__aexit__
 
 async def delayed_close(pool, *args):

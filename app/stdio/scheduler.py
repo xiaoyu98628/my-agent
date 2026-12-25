@@ -20,8 +20,6 @@ from app.stdio.protocol import (
 
 _logger = logging.getLogger(__name__)
 
-_CLEANUP_WARNING_SECONDS = DEFAULT_CLEANUP_WARNING_SECONDS
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Limits:
@@ -141,7 +139,7 @@ class Scheduler:
         loop = asyncio.get_running_loop()
 
         warning = loop.call_later(
-            _CLEANUP_WARNING_SECONDS,
+            DEFAULT_CLEANUP_WARNING_SECONDS,
             self._warn_cleanup,
             task,
         )

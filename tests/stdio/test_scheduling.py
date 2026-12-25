@@ -8,6 +8,7 @@ from io import BytesIO
 
 import pytest
 
+from app.runtime.resources import DEFAULT_CLEANUP_WARNING_SECONDS, wait_for_resource_cleanup
 from app.stdio import scheduler
 from app.stdio.codes import RpcCode, StdioCode
 from app.stdio.errors import StdioError
@@ -21,10 +22,73 @@ from tests.stdio.duplex import Duplex, cancel_line, request_line
 pytestmark = pytest.mark.asyncio
 
 
+def _track_timers(
+    monkeypatch: pytest.MonkeyPatch,
+    seconds: float,
+    *,
+    registered: asyncio.Event | None = None,
+) -> list[asyncio.TimerHandle]:
+    timers: list[asyncio.TimerHandle] = []
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+
+    def track_timer(
+        delay: float, callback: Callable[..., object], *args: object, context: Context | None = None
+    ) -> asyncio.TimerHandle:
+        timer = call_later(delay, callback, *args, context=context)
+        if delay == seconds:
+            timers.append(timer)
+            if registered is not None:
+                registered.set()
+        return timer
+
+    monkeypatch.setattr(loop, "call_later", track_timer)
+    return timers
+
+
+async def test_cancel_releases_both_request_and_resource_warning_timers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """请求取消与底层资源释放各有一个告警计时器，重复取消不能重置计时或打断清理。"""
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    async def handle(request: Request) -> Result:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await wait_for_resource_cleanup(release, name="http_response")
+        return {}
+
+    owner = Scheduler(handle, Limits())
+    async with asyncio.timeout(3):
+        try:
+            assert owner.start(Request(method="wait", params={}, request_id=1, notification=False))
+            await started.wait()
+            timers = _track_timers(monkeypatch, DEFAULT_CLEANUP_WARNING_SECONDS)
+            owner.cancel(1)
+            assert len(timers) == 1
+            await cleaning.wait()
+            owner.cancel(1)
+            owner.cancel_all()
+            assert len(timers) == 2 and all(not timer.cancelled() for timer in timers)
+            assert not release.done() and not owner.take_ready()
+
+            release.set_result(None)
+            await asyncio.wait(owner.tasks)
+            assert owner.take_ready() == [(1, RpcCode.CANCELLED)]
+            assert len(timers) == 2 and all(timer.cancelled() for timer in timers)
+        finally:
+            if not release.done():
+                release.set_result(None)
+            await owner.close()
+
+
 async def test_slow_cancel_warns_once_without_interrupting_cleanup(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(scheduler, "_CLEANUP_WARNING_SECONDS", 0)
+    monkeypatch.setattr(scheduler, "DEFAULT_CLEANUP_WARNING_SECONDS", 0)
     started, cleaning, release, finished = (asyncio.Event() for _ in range(4))
     transport = Duplex()
     warning = WarningEvent("stdio.request_cleanup_slow")
@@ -196,18 +260,6 @@ async def test_shutdown_keeps_first_ack_and_one_grace_timer(trailing: bytes, mon
     transport = Duplex()
     limits = Limits(drain_timeout=17.0)
     draining = asyncio.Event()
-    timers: list[asyncio.TimerHandle] = []
-    loop = asyncio.get_running_loop()
-    call_later = loop.call_later
-
-    def track_timer(
-        delay: float, callback: Callable[..., object], *args: object, context: Context | None = None
-    ) -> asyncio.TimerHandle:
-        timer = call_later(delay, callback, *args, context=context)
-        if delay == limits.drain_timeout:
-            timers.append(timer)
-            draining.set()
-        return timer
 
     async def handle(request: Request) -> Result:
         assert request.request_id == 1
@@ -220,7 +272,7 @@ async def test_shutdown_keeps_first_ack_and_one_grace_timer(trailing: bytes, mon
     await transport.input.put(trailing)
     async with asyncio.timeout(3):
         with monkeypatch.context() as patch:
-            patch.setattr(loop, "call_later", track_timer)
+            timers = _track_timers(patch, limits.drain_timeout, registered=draining)
             await serve(transport, handler=handle, limits=limits)
 
     assert len(timers) == 1 and timers[0].cancelled()

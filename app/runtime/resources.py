@@ -13,8 +13,6 @@ _logger = logging.getLogger(__name__)
 
 DEFAULT_CLEANUP_WARNING_SECONDS = 10.0
 
-_CLEANUP_WARNING_SECONDS = DEFAULT_CLEANUP_WARNING_SECONDS
-
 
 @asynccontextmanager
 async def preserve_primary_error[T](
@@ -112,7 +110,7 @@ async def wait_for_resource_cleanup[T](
             )
 
     warning = loop.call_later(
-        _CLEANUP_WARNING_SECONDS,
+        DEFAULT_CLEANUP_WARNING_SECONDS,
         warn,
     )
 

@@ -14,7 +14,7 @@ pytestmark = pytest.mark.asyncio
 async def test_slow_resource_cleanup_warns_once_and_rethrows_first_cancellation(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(resources, "_CLEANUP_WARNING_SECONDS", 0)
+    monkeypatch.setattr(resources, "DEFAULT_CLEANUP_WARNING_SECONDS", 0)
     future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     warning = WarningEvent("runtime.cleanup_slow.http_response")
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
@@ -39,7 +39,7 @@ async def test_slow_resource_cleanup_warns_once_and_rethrows_first_cancellation(
 async def test_completed_cleanup_is_quiet_and_preserves_primary_error(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: bool
 ) -> None:
-    monkeypatch.setattr(resources, "_CLEANUP_WARNING_SECONDS", 0)
+    monkeypatch.setattr(resources, "DEFAULT_CLEANUP_WARNING_SECONDS", 0)
     future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
     if failure:
         primary = ValueError("private-business")
