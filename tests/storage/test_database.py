@@ -1,6 +1,7 @@
 """验证数据库启动检查、事务入口、取消传播和连接池释放。"""
 
 import asyncio
+import threading
 from contextlib import AsyncExitStack
 from pathlib import Path
 from socket import gaierror
@@ -15,6 +16,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.config.database import DatabaseSettings, PostgreSQLSettings
+from app.storage import database as database_module
 from app.storage.codes import DatabaseCode
 from app.storage.database import open_database
 from app.storage.errors import (
@@ -40,6 +42,50 @@ def disposed(monkeypatch: pytest.MonkeyPatch) -> list[AsyncEngine]:
 
     monkeypatch.setattr(AsyncEngine, "dispose", track)
     return engines
+
+
+async def test_cancel_during_engine_construction_disposes_returned_engine(
+    tmp_path: Path, disposed: list[AsyncEngine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """取消发生在构造线程返回之前时，应接管并释放已构造的引擎。"""
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    returned = threading.Event()
+    created: list[AsyncEngine] = []
+    create = database_module.create_database_engine
+
+    def construct(settings: DatabaseSettings) -> AsyncEngine:
+        engine = create(settings)
+        created.append(engine)
+        loop.call_soon_threadsafe(started.set)
+        if not release.wait(5):
+            raise TimeoutError("引擎构造未获放行")
+        returned.set()
+        return engine
+
+    async def start() -> None:
+        async with open_database(DatabaseSettings(data_dir=tmp_path)):
+            pytest.fail("已取消的启动不能交出数据库")
+
+    monkeypatch.setattr(database_module, "create_database_engine", construct)
+    async with asyncio.timeout(10):
+        owner = asyncio.create_task(start())
+        try:
+            await started.wait()
+            owner.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            (outcome,) = await asyncio.gather(owner, return_exceptions=True)
+        assert isinstance(outcome, asyncio.CancelledError)
+        assert await asyncio.to_thread(returned.wait, 2)
+        (engine,) = created
+        try:
+            assert disposed == [engine]
+        finally:
+            if engine not in disposed:
+                await engine.dispose()
 
 
 async def test_database_lifetime(tmp_path: Path, disposed: list[AsyncEngine]) -> None:

@@ -21,8 +21,9 @@ from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseMigrationError, DatabaseOperationError, DatabaseSchemaError
 from app.storage.migration import acquire_migration_connection, ensure_database_schema
-from app.storage.schema import check_schema_version, load_migration_history
+from app.storage.schema import load_migration_history
 from app.storage.session import create_session_factory
+from tests.storage.schema_checks import check_schema_version
 
 pytestmark = pytest.mark.asyncio
 

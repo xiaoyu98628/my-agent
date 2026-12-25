@@ -1,4 +1,4 @@
-"""解析 JSON-RPC 消息，编码响应和服务端通知。"""
+"""解析 JSON-RPC 消息，限制协议标识和输出大小。"""
 
 import json
 import logging
@@ -11,13 +11,21 @@ from app.stdio.codes import RpcCode, StdioCode
 
 _logger = logging.getLogger(__name__)
 
+MAX_OUTPUT_BYTES = 1024 * 1024
+MAX_ID_CHARS = 128
+
 type RequestId = str | int | None
+
 type Emit = Callable[[bytes], Awaitable[None]]
+
+
+class OutputLimitError(ValueError):
+    """当前事件或响应超过协议允许的最大长度。"""
 
 
 @dataclass(frozen=True, slots=True, repr=False)
 class RpcFailure:
-    """携带已完成安全筛选的公开错误数据。"""
+    """携带已经完成安全筛选的公开错误数据。"""
 
     error: RpcCode
     data: dict[str, object]
@@ -26,9 +34,14 @@ class RpcFailure:
 type Result = dict[str, object] | RpcCode | RpcFailure
 
 
-@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+@dataclass(
+    frozen=True,
+    slots=True,
+    kw_only=True,
+    repr=False,
+)
 class Request:
-    """一次请求，缺少 id 表示通知，显式 null 仍表示请求。"""
+    """缺少 ID 表示通知，显式 null 仍表示请求。"""
 
     method: str
     params: object
@@ -45,12 +58,15 @@ type Handler = Callable[[Request], Awaitable[Result]]
 
 
 def is_request_id(value: object) -> TypeGuard[RequestId]:
-    """请求和取消操作接受相同类型的标识，排除布尔值。"""
-    return value is None or type(value) in (str, int)
+    """请求和取消操作使用相同的 ID 校验规则。"""
+    if type(value) is str:
+        return len(value) <= MAX_ID_CHARS
+
+    return value is None or type(value) is int
 
 
 class _DuplicateFieldError(ValueError):
-    """同一 JSON 对象中出现重复字段。"""
+    """同一个 JSON 对象中出现重复字段。"""
 
 
 def _unique_fields(
@@ -80,7 +96,9 @@ def _finite_float(value: str) -> float:
     return number
 
 
-def decode_request(line: bytes) -> Request | RpcCode:
+def decode_request(
+    line: bytes,
+) -> Request | RpcCode:
     """检查 JSON-RPC 外层结构，业务参数交给对应方法处理。"""
     try:
         data = json.loads(
@@ -119,14 +137,28 @@ def decode_request(line: bytes) -> Request | RpcCode:
     )
 
 
-def _encode_message(message: dict[str, object]) -> bytes:
-    payload = json.dumps(
-        message,
+def _encode_message(
+    message: dict[str, object],
+) -> bytes:
+    """按实际编码字节数限制输出，换行符也计入长度。"""
+    encoder = json.JSONEncoder(
+        ensure_ascii=True,
         allow_nan=False,
         separators=(",", ":"),
     )
 
-    return (payload + "\n").encode("utf-8")
+    data = bytearray()
+
+    for part in encoder.iterencode(message):
+        # ensure_ascii=True 保证编码结果中的每个字符占一个字节。
+        if len(data) + len(part) + 1 > MAX_OUTPUT_BYTES:
+            raise OutputLimitError
+
+        data.extend(part.encode("ascii"))
+
+    data.append(10)
+
+    return bytes(data)
 
 
 def _encode(
@@ -161,11 +193,22 @@ def encode_response(
     request_id: RequestId,
     result: Result,
 ) -> bytes:
-    """编码完整响应，编码失败时只返回固定内部错误。"""
+    """在写入前完成编码，失败时返回固定协议错误。"""
     try:
         return _encode(request_id, result)
 
-    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+    except OutputLimitError:
+        return _encode(
+            request_id,
+            RpcCode.OUTPUT_LIMIT,
+        )
+
+    except (
+        TypeError,
+        ValueError,
+        OverflowError,
+        RecursionError,
+    ) as exc:
         _logger.error(
             "stdio.encode_failed",
             extra={
@@ -184,7 +227,7 @@ def encode_notification(
     method: str,
     params: dict[str, object],
 ) -> bytes:
-    """编码服务端通知，编码失败由当前请求处理边界转换。"""
+    """编码完整服务端通知，超限由业务协议适配器处理。"""
     return _encode_message(
         {
             "jsonrpc": "2.0",

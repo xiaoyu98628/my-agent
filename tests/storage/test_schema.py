@@ -17,13 +17,13 @@ from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseOperationError, DatabaseSchemaError, DatabaseSetupError
 from app.storage.schema import (
     SchemaVersion,
-    check_schema_version,
     has_only_empty_version_table,
     is_empty_postgresql_schema,
     is_empty_sqlite_database,
     load_migration_history,
     read_schema_version,
 )
+from tests.storage.schema_checks import check_schema_version
 
 pytestmark = pytest.mark.asyncio
 

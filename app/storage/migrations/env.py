@@ -12,7 +12,10 @@ from sqlalchemy.engine import Connection
 from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings, PostgreSQLSettings
 from app.config.settings import Settings
-from app.runtime.resources import preserve_primary_error
+from app.runtime.resources import (
+    acquire_in_thread,
+    preserve_primary_error,
+)
 from app.storage.engine import create_database_engine
 from app.storage.migration import acquire_migration_connection
 from app.storage.migrations.revisions import split_by_table
@@ -97,7 +100,11 @@ def _requires_migration_lock() -> bool:
 
 async def run_async_migrations(database: DatabaseSettings) -> None:
     """创建本次命令专用的引擎，迁移结束后释放。"""
-    engine = await asyncio.to_thread(create_database_engine, database)
+    engine = await acquire_in_thread(
+        lambda: create_database_engine(database),
+        lambda engine: engine.dispose(),
+        name="database_engine",
+    )
 
     try:
         sessions = create_session_factory(engine)

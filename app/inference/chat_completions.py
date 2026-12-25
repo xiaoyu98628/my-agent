@@ -23,6 +23,7 @@ from app.runtime.resources import preserve_primary_error
 
 type Authorize = Callable[[PreparedRuntime], Awaitable[AuthorizedRuntime]]
 
+_MAX_STREAM_CHUNKS = 65_536
 
 _STATUS_CODES = {
     400: InferenceCode.INVALID,
@@ -56,10 +57,7 @@ def validate(
             caps.input_modalities,
             caps.output_modalities,
         ):
-            if (
-                modalities is not None
-                and "text" not in modalities
-            ):
+            if modalities is not None and "text" not in modalities:
                 raise InferenceError(
                     InferenceCode.UNSUPPORTED,
                 )
@@ -74,10 +72,7 @@ def validate(
             InferenceCode.UNSUPPORTED,
         )
 
-    if (
-        params.reasoning is not None
-        and params.reasoning.budget_tokens is not None
-    ):
+    if params.reasoning is not None and params.reasoning.budget_tokens is not None:
         raise InferenceError(
             InferenceCode.UNSUPPORTED,
         )
@@ -289,30 +284,46 @@ async def _stream(
         # SDK 标注返回 AsyncIterator，只有实际提供关闭能力的生成器才主动关闭。
         scope = aclosing(source) if isinstance(source, AsyncGenerator) else nullcontext(source)
 
+        chunk_count = 0
+
         async with preserve_primary_error(scope, name="模型分片源"):
             while True:
                 with _sdk_call():
                     try:
                         chunk = await anext(source, None)
+
                     except ValueError as exc:
-                        # 当前 LangChain 在零分片结束时抛普通 ValueError，
-                        # 其他解析错误仍按响应无效处理。
                         if type(exc) is ValueError and exc.args == ("No generation chunks were returned",):
-                            raise InferenceError(InferenceCode.INCOMPLETE) from None
+                            raise InferenceError(
+                                InferenceCode.INCOMPLETE,
+                            ) from None
 
                         raise
 
                 if chunk is None:
                     if not stopped:
-                        raise InferenceError(InferenceCode.INCOMPLETE)
+                        raise InferenceError(
+                            InferenceCode.INCOMPLETE,
+                        )
 
                     return
 
-                finished = _check_response(chunk, had_text=has_text)
+                chunk_count += 1
 
-                # 结束后继续接收用量或空尾片，禁止重复结束或追加正文。
+                if chunk_count > _MAX_STREAM_CHUNKS:
+                    raise InferenceError(
+                        InferenceCode.RESPONSE,
+                    )
+
+                finished = _check_response(
+                    chunk,
+                    had_text=has_text,
+                )
+
                 if stopped and (chunk.content or finished):
-                    raise InferenceError(InferenceCode.RESPONSE)
+                    raise InferenceError(
+                        InferenceCode.RESPONSE,
+                    )
 
                 has_text = has_text or bool(chunk.content)
                 stopped = stopped or finished

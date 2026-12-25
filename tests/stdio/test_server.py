@@ -48,6 +48,7 @@ def test_rpc_codes_have_unique_numbers_and_fixed_public_messages() -> None:
         -32002: "Request cancelled",
         -32003: "Request timed out",
         -32004: "Application error",
+        -32005: "Output limit exceeded",
     }
 
 

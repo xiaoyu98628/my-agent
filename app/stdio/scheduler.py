@@ -17,6 +17,8 @@ from app.stdio.protocol import (
 
 _logger = logging.getLogger(__name__)
 
+_CLEANUP_WARNING_SECONDS = 10.0
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Limits:
@@ -63,7 +65,12 @@ class _Pending:
 
 
 class Scheduler:
-    """只由服务循环操作。任务只返回结果，不能直接接触标准输出。"""
+    """管理单连接请求和取消原因。
+
+    所有方法均在连接所属事件循环中调用。
+    请求任务只返回业务结果，不拥有标准输出。
+    任务结果由连接收取，最终响应交付前的 ID 保留由连接负责。
+    """
 
     def __init__(self, handler: Handler, limits: Limits) -> None:
         self._handler = handler
@@ -108,16 +115,43 @@ class Scheduler:
         if task is not None:
             self._cancel(task, RpcCode.CANCELLED)
 
-    def _cancel(self, task: asyncio.Task[Result], reason: RpcCode) -> None:
+    def _cancel(
+        self,
+        task: asyncio.Task[Result],
+        reason: RpcCode,
+    ) -> None:
+        """只记录第一次有效取消，避免重复取消打断异步清理。"""
         pending = self._pending.get(task)
+
         if pending is None or task.done() or task.cancelling() or pending.reason is not None:
             return
 
-        # 超时、客户端取消和连接关闭共用同一个入口，先到的原因获胜。
-        # 撤销计时器，避免第二次取消打断处理器的异步清理。
         pending.timer.cancel()
-        if task.cancel():
-            pending.reason = reason
+
+        if not task.cancel():
+            return
+
+        pending.reason = reason
+
+        # 取消仅表示开始退出。
+        # 清理过慢时发出诊断，不再次取消资源释放过程。
+        loop = asyncio.get_running_loop()
+
+        warning = loop.call_later(
+            _CLEANUP_WARNING_SECONDS,
+            self._warn_cleanup,
+            task,
+        )
+
+        task.add_done_callback(lambda _: warning.cancel())
+
+    @staticmethod
+    def _warn_cleanup(
+        task: asyncio.Task[Result],
+    ) -> None:
+        """只记录固定事件，不输出请求内容、凭据或原始异常。"""
+        if not task.done():
+            _logger.warning("stdio.request_cleanup_slow")
 
     def take_ready(self) -> list[tuple[RequestId, Result]]:
         """由所有者收取结果，即使任务在首次运行前被取消也能产生一次响应。"""

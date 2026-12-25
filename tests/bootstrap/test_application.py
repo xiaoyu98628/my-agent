@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import threading
 from pathlib import Path
 from typing import Never
 from unittest.mock import Mock
@@ -138,6 +139,49 @@ async def test_assembly_failure_closes_database_and_preserves_error(
         async with database.transaction():
             pytest.fail("装配失败后数据库应已关闭")
     assert failed.value.error is DatabaseCode.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_pool_construction_closes_completed_pool(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """工作线程一旦开始创建连接池，启动取消后仍要接管并关闭返回的资源。"""
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    built = threading.Event()
+    closes = []
+
+    class Pool(httpx.AsyncBaseTransport):
+        async def aclose(self) -> None:
+            closes.append(self)
+
+    pool = Pool()
+
+    def construct(*, trust_env: bool) -> Pool:
+        loop.call_soon_threadsafe(started.set)
+        if not release.wait(5):
+            raise TimeoutError("连接池构造未获放行")
+        built.set()
+        return pool
+
+    async def start() -> None:
+        async with build.open_application(settings, environment={}):
+            pytest.fail("已取消的启动不能交出应用")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", construct)
+    async with asyncio.timeout(10):
+        owner = asyncio.create_task(start())
+        try:
+            await started.wait()
+            owner.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            (outcome,) = await asyncio.gather(owner, return_exceptions=True)
+        assert isinstance(outcome, asyncio.CancelledError)
+        assert await asyncio.to_thread(built.wait, 2)
+        assert closes == [pool]
 
 
 @pytest.mark.asyncio

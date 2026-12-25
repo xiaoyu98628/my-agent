@@ -17,8 +17,8 @@ from app.runtime import paths
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseSchemaError
 from app.storage.migration import ensure_database_schema
-from app.storage.schema import check_schema_version
 from app.storage.session import create_session_factory
+from tests.storage.schema_checks import check_schema_version
 
 
 @pytest.mark.parametrize(

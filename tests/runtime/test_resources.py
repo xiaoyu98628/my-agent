@@ -4,9 +4,55 @@ import asyncio
 
 import pytest
 
-from app.runtime.resources import wait_for_cleanup
+from app.runtime import resources
+from app.runtime.resources import wait_for_cleanup, wait_for_resource_cleanup
+from tests.log_events import WarningEvent
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_slow_resource_cleanup_warns_once_and_rethrows_first_cancellation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(resources, "_CLEANUP_WARNING_SECONDS", 0)
+    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    warning = WarningEvent("runtime.cleanup_slow.http_response")
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        waiter = group.create_task(wait_for_resource_cleanup(future, name="http_response"))
+        try:
+            with caplog.filtering(warning):
+                await warning.received.wait()
+            for message in ("first", "second"):
+                waiter.cancel(message)
+                await asyncio.sleep(0)
+                assert not future.done() and not waiter.done()
+        finally:
+            if not future.done():
+                future.set_result(None)
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await waiter
+    assert caught.value.args == ("first",)
+    assert caplog.messages.count(warning.message) == 1
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_completed_cleanup_is_quiet_and_preserves_primary_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: bool
+) -> None:
+    monkeypatch.setattr(resources, "_CLEANUP_WARNING_SECONDS", 0)
+    future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    if failure:
+        primary = ValueError("private-business")
+        future.set_exception(OSError("private-cleanup"))
+        with pytest.raises(ValueError) as caught:
+            await wait_for_resource_cleanup(future, name="application", primary=primary)
+        assert caught.value is primary
+        assert "OSError" in str(primary.__notes__) and "private-" not in str(primary.__notes__)
+    else:
+        future.set_result(42)
+        assert await wait_for_resource_cleanup(future, name="application") == 42
+    await asyncio.sleep(0)
+    assert "runtime.cleanup_slow" not in caplog.text and "private-" not in caplog.text
 
 
 @pytest.mark.parametrize("primary_type", [ValueError, asyncio.CancelledError])

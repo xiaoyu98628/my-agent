@@ -16,9 +16,11 @@ from app.bootstrap.application import Application
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
 from app.credentials.key_store import SystemKeyStore
+from app.stdio import methods, protocol
 from app.stdio.methods import build_methods
 from app.stdio.router import Router
 from app.stdio.server import serve
+from app.stdio.transport import MAX_LINE_BYTES
 from tests.credentials.memory_keyring import MemoryKeyring
 from tests.stdio.duplex import Duplex, cancel_line, request_line
 
@@ -47,6 +49,7 @@ class _Pool(httpx.MockTransport):
         self.close_count = 0
         self.waiting = asyncio.Event()
         self.closed = asyncio.Event()
+        self.events: tuple[bytes, ...] | None = None
 
     async def aclose(self) -> None:
         self.close_count += 1
@@ -66,6 +69,11 @@ class _Pool(httpx.MockTransport):
 
         class Body(httpx.AsyncByteStream):
             async def __aiter__(self) -> AsyncIterator[bytes]:
+                if pool.events is not None:
+                    for event in pool.events:
+                        yield event
+                    yield b"data: [DONE]\n\n"
+                    return
                 yield _event("你")
                 if mode == "wait":
                     pool.waiting.set()
@@ -155,6 +163,30 @@ async def rpc(application: Application) -> AsyncIterator[_Rpc]:
         await transport.input.put(b"")
         await asyncio.wait_for(task, timeout=10)
         assert transport.output.empty()
+
+
+async def test_group_create_does_not_commit_an_unreportable_result(rpc: _Rpc, application: Application) -> None:
+    """合法 UTF-8 输入可能在响应转义后超限，失败时不能遗留客户端无法定位的分组。"""
+    name = "组" * 180_000
+    request = {"jsonrpc": "2.0", "id": 1, "method": "workspace.group.create", "params": {"name": name}}
+    line = (json.dumps(request, ensure_ascii=False) + "\n").encode()
+    assert len(line) <= MAX_LINE_BYTES
+    await rpc.input.put(line)
+    async with asyncio.timeout(10):
+        response = await rpc.receive()
+        page = await rpc.call("workspace.group.list", limit=1)
+        groups = await application.workspaces.list_groups(limit=1)
+
+    assert response["id"] == 1
+    if "error" in response:
+        count = len(groups)
+        assert count == 0, f"创建报错但已有分组，创建和查询分别返回 {response['error']}、{page.get('error')}"
+        assert page["result"] == {"items": []}
+    else:
+        (group,) = groups
+        result = response["result"]
+        assert isinstance(result, dict) and result["id"] == str(group.id)
+        assert page["result"] == {"items": [result]}
 
 
 async def test_group_and_workspace_revision(rpc: _Rpc) -> None:
@@ -302,6 +334,78 @@ async def test_stream_usage_tail_and_diagnostics(rpc: _Rpc, pool: _Pool) -> None
     assert pool.closed.is_set()
     assert len(pool.requests) == 1
     assert "test-only" not in str(frames)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_unicode_split_preserves_text_and_emits_usage_once(rpc: _Rpc, pool: _Pool, extra: int) -> None:
+    mid = await rpc.model()
+    text = "😀" * (64 * 1024) + "好" * extra
+    # 供应商将正文和用量放在同一条 SSE 消息里。
+    event = json.loads(_event(text, reason="stop").removeprefix(b"data: "))
+    pool.events = (f"data: {json.dumps({**event, 'usage': _USAGE})}\n\n".encode(),)
+    await rpc.input.put(request_line("s", "inference.stream", model_id=mid, messages=_MESSAGES))
+    async with asyncio.timeout(10):
+        lines = [await rpc.output.get() for _ in range(1 + extra)]
+        final = await rpc.receive()
+    assert all(len(line) <= protocol.MAX_OUTPUT_BYTES for line in lines)
+    usage = {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3}
+    for seq, line in enumerate(lines):
+        assert json.loads(line) == {
+            "jsonrpc": "2.0",
+            "method": "inference.delta",
+            "params": {
+                "request_id": "s",
+                "sequence": seq,
+                "text": text[:65536] if seq == 0 else "好",
+                "usage": usage if seq == extra else None,
+            },
+        }
+    assert final["id"] == "s"
+    result = final["result"]
+    assert isinstance(result, dict) and result["event_count"] == len(lines)
+    assert pool.closed.is_set() and len(pool.requests) == 1
+
+
+@pytest.mark.parametrize("short_by", [0, 1])
+async def test_stream_budget_counts_encoded_frames_and_newlines(
+    rpc: _Rpc, pool: _Pool, monkeypatch: pytest.MonkeyPatch, short_by: int
+) -> None:
+    assert methods._STREAM_BYTES == 8 * 1024 * 1024
+    mid = await rpc.model()
+    pool.events = (_event("你"), _event("好"), _event(reason="stop"))
+    frames = [
+        protocol.encode_notification("inference.delta", {"request_id": 0, "sequence": seq, "text": text, "usage": None})
+        for seq, text in enumerate("你好")
+    ]
+    monkeypatch.setattr(methods, "_STREAM_BYTES", sum(map(len, frames)) - short_by)
+    await rpc.input.put(request_line(0, "inference.stream", model_id=mid, messages=_MESSAGES))
+    async with asyncio.timeout(10):
+        for frame in frames[: 2 - short_by]:
+            assert await rpc.output.get() == frame
+        final = await rpc.receive()
+    if short_by:
+        assert final == {"jsonrpc": "2.0", "id": 0, "error": {"code": -32005, "message": "Output limit exceeded"}}
+    else:
+        assert final["id"] == 0 and isinstance(final["result"], dict)
+        assert final["result"]["event_count"] == 2
+    assert pool.closed.is_set() and len(pool.requests) == 1
+    assert await rpc.result("system.info") == {"name": "my-agent"}
+
+
+@pytest.mark.parametrize("limit", ["frame", "total"])
+async def test_limit_before_first_delta_closes_response_and_keeps_connection(
+    rpc: _Rpc, pool: _Pool, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    mid = await rpc.model()
+    if limit == "frame":
+        monkeypatch.setattr(protocol, "MAX_OUTPUT_BYTES", 256)
+    else:
+        monkeypatch.setattr(methods, "_STREAM_BYTES", 1)
+    pool.events = (_event("x" * 300), _event(reason="stop"))
+    reply = await rpc.call("inference.stream", model_id=mid, messages=_MESSAGES)
+    assert reply == {"jsonrpc": "2.0", "id": 0, "error": {"code": -32005, "message": "Output limit exceeded"}}
+    assert pool.closed.is_set() and len(pool.requests) == 1
+    assert await rpc.result("system.info") == {"name": "my-agent"}
 
 
 @pytest.mark.parametrize(

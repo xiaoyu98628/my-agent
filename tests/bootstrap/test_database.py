@@ -18,7 +18,7 @@ from app.storage.errors import (
     DatabaseSchemaError,
     DatabaseSetupError,
 )
-from app.storage.schema import check_schema_version
+from tests.storage.schema_checks import check_schema_version
 
 pytestmark = pytest.mark.asyncio
 

@@ -6,15 +6,56 @@ from io import BytesIO
 
 import pytest
 
+from app.stdio import scheduler
 from app.stdio.codes import RpcCode, StdioCode
 from app.stdio.errors import StdioError
 from app.stdio.protocol import Request, RequestId, Result
 from app.stdio.scheduler import Limits, Scheduler
 from app.stdio.server import serve
 from app.stdio.transport import StreamTransport
+from tests.log_events import WarningEvent
 from tests.stdio.duplex import Duplex, cancel_line, request_line
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_slow_cancel_warns_once_without_interrupting_cleanup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(scheduler, "_CLEANUP_WARNING_SECONDS", 0)
+    started, cleaning, release, finished = (asyncio.Event() for _ in range(4))
+    transport = Duplex()
+    warning = WarningEvent("stdio.request_cleanup_slow")
+
+    async def handle(request: Request) -> Result:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            finished.set()
+        return {}
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        group.create_task(serve(transport, handler=handle))
+        await transport.input.put(request_line("private-id", secret="private-value"))
+        await started.wait()
+        try:
+            with caplog.filtering(warning):
+                await transport.input.put(cancel_line("private-id"))
+                await cleaning.wait()
+                await transport.input.put(cancel_line("private-id"))
+                await warning.received.wait()
+            assert transport.output.empty() and not finished.is_set()
+        finally:
+            release.set()
+        assert (await transport.receive())["error"] == {"code": -32002, "message": "Request cancelled"}
+        await transport.input.put(b"")
+
+    assert finished.is_set() and transport.output.empty()
+    assert caplog.messages.count(warning.message) == 1
+    assert "private-" not in caplog.text
 
 
 @pytest.mark.parametrize("uid", [0, None, "", "a"])

@@ -1,6 +1,5 @@
 """管理单个数据库的启动检查、事务入口和连接池释放。"""
 
-import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -21,7 +20,10 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.config.database import DatabaseSettings
-from app.runtime.resources import preserve_primary_error
+from app.runtime.resources import (
+    acquire_in_thread,
+    preserve_primary_error,
+)
 from app.storage.codes import DatabaseCode
 from app.storage.engine import DRIVER_ERRORS, create_database_engine
 from app.storage.errors import (
@@ -145,7 +147,11 @@ async def _check_connection(engine: AsyncEngine) -> None:
 async def open_database(settings: DatabaseSettings) -> AsyncGenerator[Database]:
     """检查连接后提供数据库资源，退出前调用方应先结束所有使用任务。"""
     try:
-        engine = await asyncio.to_thread(create_database_engine, settings)
+        engine = await acquire_in_thread(
+            lambda: create_database_engine(settings),
+            lambda engine: engine.dispose(),
+            name="database_engine",
+        )
     except PermissionError as exc:
         raise DatabaseSetupError(DatabaseCode.PERMISSION_DENIED) from exc
     except (OSError, ValueError, ModuleNotFoundError, NoSuchModuleError) as exc:

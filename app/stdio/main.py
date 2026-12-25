@@ -26,16 +26,39 @@ def _discard_output() -> None:
         _logger.warning("stdio.redirect_failed", extra={"error_type": type(exc).__name__})
 
 
-def _report_error(exc: AppError) -> bool:
+def _report_error(
+    exc: AppError,
+) -> bool:
+    """记录连接级错误，输出已经损坏时禁止再次刷新原管道。"""
     if not isinstance(exc, StdioError):
         return False
 
-    if exc.error in (StdioCode.OUTPUT_CLOSED, StdioCode.WRITE_FAILED):
+    if exc.error in (
+        StdioCode.OUTPUT_CLOSED,
+        StdioCode.WRITE_FAILED,
+        StdioCode.OUTPUT_BACKLOG,
+    ):
         _discard_output()
 
-    event = "stdio.io_failed" if exc.error in (StdioCode.READ_FAILED, StdioCode.WRITE_FAILED) else exc.code
+    if exc.error in (
+        StdioCode.READ_FAILED,
+        StdioCode.WRITE_FAILED,
+    ):
+        event = "stdio.io_failed"
+
+    else:
+        event = exc.code
+
     cause = exc.__cause__ if exc.__cause__ is not None else exc
-    _logger.error(event, extra={"error_type": type(cause).__name__, "diagnostic": exc.error})
+
+    _logger.error(
+        event,
+        extra={
+            "error_type": type(cause).__name__,
+            "diagnostic": exc.error,
+        },
+    )
+
     return True
 
 

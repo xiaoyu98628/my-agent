@@ -10,7 +10,6 @@ from sqlalchemy import VARCHAR, MetaData, inspect
 from sqlalchemy.engine import Connection
 
 from app.storage.codes import DatabaseCode
-from app.storage.database import Database
 from app.storage.errors import DatabaseSchemaError, DatabaseSetupError
 
 
@@ -234,13 +233,3 @@ def require_application_columns(
             raise DatabaseSchemaError(
                 DatabaseCode.INCOMPLETE_SCHEMA,
             )
-
-
-async def check_schema_version(database: Database) -> None:
-    """独立执行一次严格的版本预检，不建表、不迁移。"""
-    history = await load_migration_history()
-
-    async with database.transaction() as session:
-        connection = await session.connection()
-        version = await connection.run_sync(read_schema_version, history)
-        version.require_current()

@@ -10,7 +10,7 @@ from pydantic import SecretStr
 from app.inference.codes import InferenceCode
 from app.inference.errors import InferenceError
 from app.model_provider.model_types import AuthorizedRuntime, PreparedRuntime
-from app.runtime.resources import wait_for_cleanup
+from app.runtime.resources import wait_for_resource_cleanup
 
 
 def chat_completions_url(
@@ -20,20 +20,14 @@ def chat_completions_url(
     config = prepared.provider.config
 
     try:
-        url = httpx.URL(
-            config.base_url.rstrip("/")
-            + "/chat/completions"
-        )
+        url = httpx.URL(config.base_url.rstrip("/") + "/chat/completions")
 
     except httpx.InvalidURL:
         raise InferenceError(
             InferenceCode.INVALID,
         ) from None
 
-    if (
-        config.auth_type == "api_key"
-        and url.scheme != "https"
-    ):
+    if config.auth_type == "api_key" and url.scheme != "https":
         raise InferenceError(InferenceCode.INVALID)
 
     return url
@@ -132,10 +126,12 @@ class ChatTransport(httpx.AsyncBaseTransport):
         exc_value: BaseException | None = None,
         traceback: TracebackType | None = None,
     ) -> None:
+        """释放本次响应，并保留已经产生的模型调用异常。"""
         try:
             await self.aclose()
-        except Exception as cleanup:
-            # 主动关闭生成器时，交给 ModelClient.stream 处理关闭失败。
+
+        except (Exception, asyncio.CancelledError) as cleanup:
+            # 正常退出或主动关闭生成器时，由外层决定关闭失败的语义。
             if exc_value is None or isinstance(exc_value, GeneratorExit):
                 raise
 
@@ -164,4 +160,7 @@ class _ResponseStream(httpx.AsyncByteStream):
                 name="inference.close",
             )
 
-        await wait_for_cleanup(self._closing)
+        await wait_for_resource_cleanup(
+            self._closing,
+            name="http_response",
+        )

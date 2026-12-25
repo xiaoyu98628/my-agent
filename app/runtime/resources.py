@@ -1,8 +1,17 @@
 """管理异步资源清理、取消传播和异常优先级。"""
 
 import asyncio
-from collections.abc import AsyncGenerator
+import logging
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+)
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+
+_logger = logging.getLogger(__name__)
+
+_CLEANUP_WARNING_SECONDS = 10.0
 
 
 @asynccontextmanager
@@ -78,3 +87,80 @@ async def wait_for_cleanup[T](
         raise pending
 
     return future.result()
+
+
+async def wait_for_resource_cleanup[T](
+    future: asyncio.Future[T],
+    *,
+    name: str,
+    primary: BaseException | None = None,
+) -> T:
+    """等待资源清理，耗时过长时记录固定诊断事件。
+
+    name 由业务代码提供固定资源名称，
+    不允许使用请求内容、凭据或外部输入。
+    """
+    loop = asyncio.get_running_loop()
+
+    def warn() -> None:
+        if not future.done():
+            _logger.warning(
+                "runtime.cleanup_slow.%s",
+                name,
+            )
+
+    warning = loop.call_later(
+        _CLEANUP_WARNING_SECONDS,
+        warn,
+    )
+
+    try:
+        return await wait_for_cleanup(
+            future,
+            primary=primary,
+        )
+
+    finally:
+        warning.cancel()
+
+
+async def acquire_in_thread[T](
+    factory: Callable[[], T],
+    release: Callable[[T], Awaitable[None]],
+    *,
+    name: str,
+) -> T:
+    """在线程中构造资源。
+
+    调用方取消时，等待工作线程完成构造，
+    并释放尚未交付给调用方的资源。
+    """
+    worker = asyncio.create_task(
+        asyncio.to_thread(factory),
+        name=f"{name}.acquire",
+    )
+
+    try:
+        # 只取消等待操作，避免取消负责接收线程结果的任务。
+        await asyncio.wait((worker,))
+
+    except asyncio.CancelledError as primary:
+
+        async def finish() -> None:
+            resource = await worker
+            await release(resource)
+
+        closing = asyncio.create_task(
+            finish(),
+            name=f"{name}.cleanup",
+        )
+
+        await wait_for_resource_cleanup(
+            closing,
+            name=name,
+            primary=primary,
+        )
+
+        raise
+
+    return worker.result()

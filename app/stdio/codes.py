@@ -10,12 +10,47 @@ from app.errors.kinds import ErrorKind
 class StdioCode(ErrorCode):
     """供内部日志和异常使用，不直接写入协议响应。"""
 
-    LINE_TOO_LARGE = "stdio.line_too_large", ErrorKind.RESOURCE_EXHAUSTED, "输入单行消息超过大小限制"
-    READ_FAILED = "stdio.read_failed", ErrorKind.UNAVAILABLE, "读取标准输入失败"
-    WRITE_FAILED = "stdio.write_failed", ErrorKind.UNAVAILABLE, "写入或刷新标准输出失败"
-    OUTPUT_CLOSED = "stdio.output_closed", ErrorKind.UNAVAILABLE, "标准输出管道已断开"
-    REQUEST_FAILED = "stdio.request_failed", ErrorKind.INTERNAL, "请求处理失败"
-    ENCODE_FAILED = "stdio.encode_failed", ErrorKind.INTERNAL, "响应无法编码为 JSON"
+    LINE_TOO_LARGE = (
+        "stdio.line_too_large",
+        ErrorKind.RESOURCE_EXHAUSTED,
+        "输入单行消息超过大小限制",
+    )
+
+    OUTPUT_BACKLOG = (
+        "stdio.output_backlog",
+        ErrorKind.RESOURCE_EXHAUSTED,
+        "协议响应积压超过连接容量",
+    )
+
+    READ_FAILED = (
+        "stdio.read_failed",
+        ErrorKind.UNAVAILABLE,
+        "读取标准输入失败",
+    )
+
+    WRITE_FAILED = (
+        "stdio.write_failed",
+        ErrorKind.UNAVAILABLE,
+        "写入或刷新标准输出失败",
+    )
+
+    OUTPUT_CLOSED = (
+        "stdio.output_closed",
+        ErrorKind.UNAVAILABLE,
+        "标准输出管道已断开",
+    )
+
+    REQUEST_FAILED = (
+        "stdio.request_failed",
+        ErrorKind.INTERNAL,
+        "请求处理失败",
+    )
+
+    ENCODE_FAILED = (
+        "stdio.encode_failed",
+        ErrorKind.INTERNAL,
+        "响应无法编码为 JSON",
+    )
 
 
 @unique
@@ -32,7 +67,12 @@ class RpcCode(Enum):
     CANCELLED = -32002, "Request cancelled"
     TIMEOUT = -32003, "Request timed out"
     APPLICATION_ERROR = -32004, "Application error"
+    OUTPUT_LIMIT = -32005, "Output limit exceeded"
 
-    def __init__(self, code: int, message: str) -> None:
+    def __init__(
+        self,
+        code: int,
+        message: str,
+    ) -> None:
         self.code = code
         self.message = message

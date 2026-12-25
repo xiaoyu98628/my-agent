@@ -9,15 +9,7 @@ from app.model_provider.model_types import ModelInfo, ModelPage
 from app.model_provider.provider_types import ProviderInfo, ProviderPage
 from app.workspace.types import GroupInfo, WorkspaceInfo, WorkspacePage
 
-type PublicSnapshot = (
-    GroupInfo
-    | WorkspaceInfo
-    | WorkspacePage
-    | ProviderInfo
-    | ProviderPage
-    | ModelInfo
-    | ModelPage
-)
+type PublicSnapshot = GroupInfo | WorkspaceInfo | WorkspacePage | ProviderInfo | ProviderPage | ModelInfo | ModelPage
 
 _SNAPSHOT = TypeAdapter(PublicSnapshot)
 
@@ -135,20 +127,11 @@ def public_result(
 
     if isinstance(
         value,
-        GroupInfo
-        | WorkspaceInfo
-        | WorkspacePage
-        | ProviderInfo
-        | ProviderPage
-        | ModelInfo
-        | ModelPage,
+        GroupInfo | WorkspaceInfo | WorkspacePage | ProviderInfo | ProviderPage | ModelInfo | ModelPage,
     ):
         return snapshot(value)
 
-    if isinstance(value, tuple) and all(
-        isinstance(item, GroupInfo)
-        for item in value
-    ):
+    if isinstance(value, tuple) and all(isinstance(item, GroupInfo) for item in value):
         return groups(value)
 
     raise TypeError("当前业务返回类型没有公开协议映射")

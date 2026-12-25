@@ -32,7 +32,5 @@ def is_credential_reference_error(
         return False
 
     return any(
-        fk.name == constraint.name
-        and fk.referred_table is Credential.__table__
-        for fk in table.foreign_key_constraints
+        fk.name == constraint.name and fk.referred_table is Credential.__table__ for fk in table.foreign_key_constraints
     )

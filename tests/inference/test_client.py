@@ -33,6 +33,8 @@ from app.model_provider.errors import ModelError, ModelValidationError
 from app.model_provider.model_types import ModelInput
 from app.model_provider.parameters import ModelParameters, ReasoningParameters
 from app.model_provider.provider_types import ProviderInput
+from app.runtime import resources
+from tests.log_events import WarningEvent
 
 pytestmark = pytest.mark.asyncio
 _USAGE = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
@@ -847,8 +849,9 @@ async def test_block_response_is_not_plain_text(
     assert not any("private-block" in str(item.message) for item in recwarn)
 
 
+@pytest.mark.parametrize("preflight", [True, False], ids=["check", "call"])
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_http_rejected_before_credential_resolution(app: Application, streaming: bool) -> None:
+async def test_http_rejected_before_credential_resolution(app: Application, streaming: bool, preflight: bool) -> None:
     model_id = await _model(app, auth=True)
     provider = await app.providers.get((await app.models.get(model_id)).config.provider_id)
     await app.providers.update(
@@ -860,16 +863,19 @@ async def test_http_rejected_before_credential_resolution(app: Application, stre
     def unexpected(request: httpx.Request) -> httpx.Response:
         pytest.fail("携带密钥的 HTTP 请求不得到达传输层")
 
-    client = ModelClient(app.models, httpx.MockTransport(unexpected))
-    with patch.object(app.credentials, "resolve", wraps=app.credentials.resolve) as resolve:
-        with pytest.raises(InferenceError) as caught:
-            if streaming:
-                async with client.stream(model_id, [HumanMessage("test")]) as chunks:
-                    _ = [part async for part in chunks]
-            else:
-                await client.ainvoke(model_id, [HumanMessage("test")])
-        assert caught.value.error is InferenceCode.INVALID
-        resolve.assert_not_awaited()
+    async with httpx.MockTransport(unexpected) as pool:
+        client = ModelClient(app.models, pool)
+        with patch.object(app.credentials, "resolve", wraps=app.credentials.resolve) as resolve:
+            with pytest.raises(InferenceError) as caught:
+                if preflight:
+                    await client.check(model_id, streaming=streaming)
+                elif streaming:
+                    async with client.stream(model_id, [HumanMessage("test")]) as chunks:
+                        _ = [part async for part in chunks]
+                else:
+                    await client.ainvoke(model_id, [HumanMessage("test")])
+            assert caught.value.error is InferenceCode.INVALID
+            resolve.assert_not_called()
 
 
 async def test_http_anonymous_request_has_no_authorization_header(app: Application) -> None:
@@ -928,13 +934,17 @@ async def test_missing_usage_field_does_not_invent_counts(app: Application, miss
 
 
 @pytest.mark.parametrize("exit_mode", ["stop", "break"])
-async def test_cancellation_during_response_close_waits_for_release(app: Application, exit_mode: str) -> None:
+async def test_cancellation_during_response_close_waits_for_release(
+    app: Application, exit_mode: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """取消命中已经开始的响应关闭时，必须等底层流释放完毕再退出。"""
     closing = asyncio.Event()
     release = asyncio.Event()
     closed = asyncio.Event()
     closed_at_exit: list[bool] = []
     attempts = 0
+    warning = WarningEvent("runtime.cleanup_slow.http_response")
+    monkeypatch.setattr(resources, "_CLEANUP_WARNING_SECONDS", 0)
 
     class Body(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -969,16 +979,69 @@ async def test_cancellation_during_response_close_waits_for_release(app: Applica
         async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             task = group.create_task(consume())
             try:
-                await closing.wait()
-                task.cancel()
-                # 让取消先到达正在等待的协程，再允许底层释放资源。
-                await asyncio.sleep(0)
+                with caplog.filtering(warning):
+                    await closing.wait()
+                    task.cancel()
+                    await warning.received.wait()
+                    # 让取消先到达正在等待的协程，再允许底层释放资源。
+                    await asyncio.sleep(0)
+                    assert not task.done() and not closed.is_set()
             finally:
                 release.set()
         assert task.cancelled()
         assert attempts == 1
         assert closed.is_set(), "请求已退出，但底层响应的 aclose 被中断"
         assert closed_at_exit == [True]
+        assert caplog.messages.count(warning.message) == 1
+
+
+@pytest.mark.parametrize("source", ["consumer", "model"])
+async def test_late_cancel_during_close_preserves_existing_failure(app: Application, source: str) -> None:
+    """清理开始前已经产生的异常，不能被清理期间迟到的取消覆盖。"""
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+    primary = ValueError("consumer")
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _event("part")
+            yield _event(reason="length")
+
+        async def aclose(self) -> None:
+            closing.set()
+            await release.wait()
+            closed.set()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=Body())
+
+    model_id = await _model(app)
+    async with httpx.MockTransport(handle) as pool:
+        client = ModelClient(app.models, pool)
+
+        async def consume() -> None:
+            async with client.stream(model_id, [HumanMessage("test")]) as chunks:
+                assert (await anext(chunks)).text == "part"
+                if source == "consumer":
+                    raise primary
+                await anext(chunks)
+
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(consume())
+            try:
+                await closing.wait()
+                task.cancel("late")
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+                (outcome,) = await asyncio.gather(task, return_exceptions=True)
+
+    assert closed.is_set()
+    if source == "consumer":
+        assert outcome is primary
+    else:
+        assert isinstance(outcome, InferenceError) and outcome.error is InferenceCode.INCOMPLETE
 
 
 async def test_cancel_pending_read_preserves_cancellation_if_close_fails(app: Application) -> None:

@@ -13,7 +13,7 @@ from sqlalchemy import text
 
 from app.config.database import DatabaseSettings
 from app.storage.database import open_database
-from app.storage.schema import check_schema_version
+from tests.storage.schema_checks import check_schema_version
 
 _ROOT = Path(__file__).resolve().parents[2]
 _INFO = b'{"jsonrpc":"2.0","id":1,"method":"system.info"}\n'
@@ -544,6 +544,60 @@ server.serve = fail
     assert record["error_type"] == "OSError"
     assert record["error_code"] == f"stdio.{operation}_failed"
     assert record["error_kind"] == "unavailable"
+
+
+def test_backlog_disconnect_discards_stdout_and_logs_only_safe_diagnostic(tmp_path: Path) -> None:
+    setup = """
+import os
+from app.stdio import server
+from app.stdio.codes import StdioCode
+from app.stdio.errors import StdioError
+
+redirect = os.dup2
+def record_redirect(src, dst, *args, **kwargs):
+    result = redirect(src, dst, *args, **kwargs)
+    if dst == 1:
+        (directory / "redirected").touch()
+    return result
+
+async def overloaded(transport, *, handler):
+    os.dup2 = record_redirect
+    raise StdioError(StdioCode.OUTPUT_BACKLOG, detail="private-marker")
+
+server.serve = overloaded
+"""
+    result = subprocess.run(_command(tmp_path, setup=setup), cwd=_ROOT, input=b"", capture_output=True, timeout=15)
+    assert result.returncode == 1 and result.stdout == b""
+    assert (tmp_path / "redirected").exists()
+    assert b"private-marker" not in result.stderr
+    [record] = [json.loads(line) for line in result.stderr.splitlines()]
+    assert record["level"] == "ERROR"
+    assert record["event"] == record["error_code"] == "stdio.output_backlog"
+    assert record["error_kind"] == "resource_exhausted"
+
+
+def test_slow_application_cleanup_logs_once_before_normal_exit(tmp_path: Path) -> None:
+    setup = """
+import asyncio
+from app.runtime import resources
+
+resources._CLEANUP_WARNING_SECONDS = 0
+close_pool = build.httpx.AsyncHTTPTransport.__aexit__
+
+async def delayed_close(pool, *args):
+    await asyncio.sleep(0.01)
+    await close_pool(pool, *args)
+    (directory / "pool-closed").touch()
+
+build.httpx.AsyncHTTPTransport.__aexit__ = delayed_close
+"""
+    result = subprocess.run(_command(tmp_path, setup=setup), cwd=_ROOT, input=_INFO, capture_output=True, timeout=15)
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {"jsonrpc": "2.0", "id": 1, "result": {"name": "my-agent"}}
+    assert (tmp_path / "pool-closed").exists()
+    [record] = [json.loads(line) for line in result.stderr.splitlines()]
+    assert record["level"] == "WARNING"
+    assert record["event"] == "runtime.cleanup_slow.application"
 
 
 def test_database_dispose_only_failure_logs_once(tmp_path: Path) -> None:

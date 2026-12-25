@@ -1,6 +1,5 @@
 """加载启动配置，装配并管理各入口共用的应用依赖。"""
 
-import asyncio
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Literal
@@ -19,7 +18,10 @@ from app.inference.client import ModelClient
 from app.model_provider.model_service import ModelService
 from app.model_provider.provider_service import ProviderService
 from app.runtime.paths import default_config_file
-from app.runtime.resources import preserve_primary_error
+from app.runtime.resources import (
+    acquire_in_thread,
+    preserve_primary_error,
+)
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseError
 from app.storage.migration import ensure_database_schema
@@ -108,9 +110,12 @@ async def open_application(
         models = ModelService(database, credentials)
 
         # TLS 初始化会读取证书文件。应用共享连接池，每次调用独立解析模型和凭据。
-        pool = await asyncio.to_thread(
-            httpx.AsyncHTTPTransport,
-            trust_env=False,
+        pool = await acquire_in_thread(
+            lambda: httpx.AsyncHTTPTransport(
+                trust_env=False,
+            ),
+            lambda pool: pool.aclose(),
+            name="http_pool",
         )
 
         async with preserve_primary_error(pool, name="HTTP 连接池"):

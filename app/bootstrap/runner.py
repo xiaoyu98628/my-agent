@@ -17,7 +17,7 @@ from app.config.settings import Settings
 from app.errors.base import AppError
 from app.inference.chat_completions import model_warning_policy
 from app.runtime.codes import RuntimeCode
-from app.runtime.resources import wait_for_cleanup
+from app.runtime.resources import wait_for_resource_cleanup
 
 type Entry = Callable[[Application], int | Awaitable[int]]
 
@@ -46,7 +46,11 @@ class _ApplicationScope:
         tb: TracebackType | None,
     ) -> None:
         closing = asyncio.create_task(self._scope.__aexit__(exc_type, exc, tb))
-        await wait_for_cleanup(closing, primary=exc)
+        await wait_for_resource_cleanup(
+            closing,
+            name="application",
+            primary=exc,
+        )
 
 
 async def _run_entry(settings: Settings, entry: Entry, environment: Mapping[str, str]) -> int:

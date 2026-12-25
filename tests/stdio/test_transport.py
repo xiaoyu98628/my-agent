@@ -1,6 +1,7 @@
 """通过真实 POSIX 管道、伪终端、普通文件验证标准流边界与取消清理。"""
 
 import asyncio
+import json
 import os
 import threading
 from collections.abc import Generator
@@ -14,7 +15,10 @@ import pytest
 from app.stdio import transport
 from app.stdio.codes import StdioCode
 from app.stdio.errors import MessageTooLargeError, StdioError
+from app.stdio.protocol import Request, Result, encode_notification
+from app.stdio.server import serve
 from app.stdio.transport import MAX_LINE_BYTES, StreamTransport, open_stdio
+from tests.stdio.duplex import cancel_line, request_line
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name != "posix", reason="POSIX 描述符")]
 
@@ -77,6 +81,49 @@ async def test_backpressure_timeout_and_descriptor_restoration(monkeypatch: pyte
             assert failed.value.error is StdioCode.WRITE_FAILED
             assert isinstance(failed.value.__cause__, TimeoutError)
             assert os.get_blocking(reader.fileno()) and os.get_blocking(writer.fileno())
+
+
+async def test_cancel_after_partial_pipe_write_finishes_frame_then_releases_request() -> None:
+    """从真实管道取走首字节后暂停消费，取消请求不能截断在途的 JSON。"""
+    payload = encode_notification("inference.delta", {"request_id": 1, "sequence": 0, "text": "x" * 900_000})
+    cleaned = asyncio.Event()
+
+    async def handle(request: Request) -> Result:
+        assert request.emit is not None
+        try:
+            await request.emit(payload)
+            pytest.fail("宿主恢复读取前，取消应已到达处理器")
+        finally:
+            cleaned.set()
+
+    with _pipe() as (source, stdin), _pipe() as (stdout, sink):
+        async with (
+            asyncio.timeout(5),
+            open_stdio(source, sink) as server,
+            open_stdio(stdout, stdin) as host,
+            asyncio.TaskGroup() as group,
+        ):
+            group.create_task(serve(server, handler=handle))
+            await host.write_line(request_line(1))
+            loop = asyncio.get_running_loop()
+            readable = asyncio.Event()
+            loop.add_reader(stdout.fileno(), readable.set)
+            try:
+                await readable.wait()
+                first = os.read(stdout.fileno(), 1)
+            finally:
+                loop.remove_reader(stdout.fileno())
+            await host.write_line(cancel_line(1))
+            await cleaned.wait()
+            await host.write_line(request_line(2, "system.shutdown"))
+            assert first + await host.read_line() == payload
+            assert json.loads(await host.read_line()) == {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {"code": -32002, "message": "Request cancelled"},
+            }
+            assert json.loads(await host.read_line()) == {"jsonrpc": "2.0", "id": 2, "result": {}}
+        assert all(os.get_blocking(file.fileno()) for file in (source, stdin, stdout, sink))
 
 
 async def test_regular_file_redirection(tmp_path: Path) -> None:

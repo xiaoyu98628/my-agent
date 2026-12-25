@@ -20,7 +20,7 @@ from app.bootstrap.model_registry import load_model_metadata
 from app.config import settings
 from app.config.database import DatabaseSettings
 from app.storage.database import open_database
-from app.storage.schema import check_schema_version
+from tests.storage.schema_checks import check_schema_version
 
 _INI = str(Path(__file__).resolve().parents[2] / "app/storage/alembic.ini")
 

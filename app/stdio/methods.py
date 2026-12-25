@@ -1,5 +1,6 @@
 """集中声明 stdio 方法，并将已校验的请求绑定到业务服务。"""
 
+import json
 from collections.abc import Awaitable, Callable
 from enum import StrEnum, unique
 
@@ -13,12 +14,18 @@ from app.model_provider.provider_service import ProviderService
 from app.stdio import params, responses
 from app.stdio.codes import RpcCode
 from app.stdio.protocol import (
+    MAX_OUTPUT_BYTES,
     Handler,
+    OutputLimitError,
     Request,
     Result,
     encode_notification,
 )
 from app.workspace.service import WorkspaceService
+
+_TEXT_CHARS = 64 * 1024
+
+_STREAM_BYTES = 8 * 1024 * 1024
 
 
 @unique
@@ -87,6 +94,20 @@ def _bind[T: params.Params](
             arguments = schema.model_validate(request.params)
 
         except ValidationError:
+            return RpcCode.INVALID_PARAMS
+
+        payload = json.dumps(
+            arguments.model_dump(
+                mode="json",
+                exclude_unset=True,
+            ),
+            ensure_ascii=True,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+
+        # 为响应标识、版本、时间戳等元数据预留空间。
+        if len(payload) > MAX_OUTPUT_BYTES - 64 * 1024:
             return RpcCode.INVALID_PARAMS
 
         result = await operation(arguments)
@@ -337,6 +358,7 @@ async def _stream(
     client: ModelClient,
     request: Request,
 ) -> Result:
+    """执行文本流式推理，并在协议边界控制事件大小和顺序。"""
     emit = request.emit
 
     if emit is None:
@@ -351,7 +373,9 @@ async def _stream(
         return RpcCode.INVALID_PARAMS
 
     issues: list[ParameterIssue] = []
+
     sequence = 0
+    remaining = _STREAM_BYTES
 
     async with client.stream(
         arguments.model_id,
@@ -360,33 +384,53 @@ async def _stream(
         on_issues=issues.extend,
     ) as chunks:
         async for chunk in chunks:
-            if not isinstance(chunk.content, str):
+            text = chunk.content
+
+            if not isinstance(text, str):
                 raise TypeError("流式分片必须为文本")
 
-            token_usage = responses.usage(chunk)
+            usage = responses.usage(chunk)
 
-            # 部分结束分片只包含协议结束信息，无需发送空文本。
-            if not chunk.content and token_usage is None:
+            if not text and usage is None:
                 continue
 
-            payload = encode_notification(
-                Event.INFERENCE_DELTA,
-                {
-                    "request_id": request.request_id,
-                    "sequence": sequence,
-                    "text": chunk.content,
-                    "usage": token_usage,
-                },
-            )
+            # 按 Python 字符边界切分。
+            # 只有用量而没有正文时仍然生成一次事件。
+            for start in range(
+                0,
+                max(1, len(text)),
+                _TEXT_CHARS,
+            ):
+                end = start + _TEXT_CHARS
 
-            # 当前帧写完后才继续读取模型流，限制待发送数据积压。
-            await emit(payload)
+                try:
+                    payload = encode_notification(
+                        Event.INFERENCE_DELTA,
+                        {
+                            "request_id": request.request_id,
+                            "sequence": sequence,
+                            "text": text[start:end],
+                            "usage": (usage if end >= len(text) else None),
+                        },
+                    )
 
-            sequence += 1
+                except OutputLimitError:
+                    return RpcCode.OUTPUT_LIMIT
+
+                if len(payload) > remaining:
+                    return RpcCode.OUTPUT_LIMIT
+
+                # 收到写入确认后才继续消费模型输出。
+                await emit(payload)
+
+                remaining -= len(payload)
+                sequence += 1
 
     return {
         "event_count": sequence,
-        "unconfirmed": responses.parameter_issues(issues),
+        "unconfirmed": responses.parameter_issues(
+            issues,
+        ),
     }
 
 

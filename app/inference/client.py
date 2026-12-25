@@ -1,5 +1,6 @@
 """按模型 ID 解析运行配置并执行异步文本对话。"""
 
+import asyncio
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -48,17 +49,12 @@ def _text_messages(
         if not isinstance(message.content, str):
             raise InferenceError(InferenceCode.UNSUPPORTED)
 
-        empty_refusal = (
-            isinstance(message, AIMessage)
-            and message.additional_kwargs == {"refusal": None}
-        )
+        empty_refusal = isinstance(message, AIMessage) and message.additional_kwargs == {"refusal": None}
 
         if message.additional_kwargs and not empty_refusal:
             raise InferenceError(InferenceCode.UNSUPPORTED)
 
-        if isinstance(message, AIMessage) and (
-            message.tool_calls or message.invalid_tool_calls
-        ):
+        if isinstance(message, AIMessage) and (message.tool_calls or message.invalid_tool_calls):
             raise InferenceError(InferenceCode.UNSUPPORTED)
 
         result.append(
@@ -183,14 +179,12 @@ class ModelClient:
             yield chunks
 
         except BaseException as primary:
-            # 清理失败不能替换消费方异常或取消信号。
+            # 消费方已经失败时，关闭期间到达的取消不能覆盖原始异常。
             try:
                 await chunks.aclose()
 
-            except Exception as cleanup:
-                primary.add_note(
-                    f"模型流关闭失败（{type(cleanup).__name__}）"
-                )
+            except (Exception, asyncio.CancelledError) as cleanup:
+                primary.add_note(f"模型流关闭失败（{type(cleanup).__name__}）")
 
             raise
 

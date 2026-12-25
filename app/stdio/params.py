@@ -291,7 +291,4 @@ class InferenceParams(Params):
 
     def to_messages(self) -> list[BaseMessage]:
         """生成本次调用独占的消息列表。"""
-        return [
-            message.to_message()
-            for message in self.messages
-        ]
+        return [message.to_message() for message in self.messages]
