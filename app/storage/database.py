@@ -48,33 +48,59 @@ class Database:
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[AsyncSession]:
-        """独立短事务，成功提交，异常回滚。PostgreSQL 进入时取连接，SQLite 按需取连接。"""
+        """提供独立短事务，成功提交，异常回滚。
+
+        异常转换覆盖连接获取、事务体执行和提交阶段。
+        调用方直接抛出的 DBAPI 异常也会按相同规则进行分类。
+        普通业务异常和任务取消保持原有传播行为。
+        """
         if self._closed:
             raise DatabaseError(DatabaseCode.CLOSED)
 
         try:
             async with (
-                preserve_primary_error(self._sessions(), name="数据库会话") as session,
-                preserve_primary_error(session.begin(), name="数据库事务"),
+                preserve_primary_error(
+                    self._sessions(),
+                    name="数据库会话",
+                ) as session,
+                preserve_primary_error(
+                    session.begin(),
+                    name="数据库事务",
+                ),
             ):
-                # asyncpg 建连时可能直接抛出网络异常。
-                # SQLite 保留首次取连接时的迁移选项。
+                # PostgreSQL 提前获取连接，以便区分连接错误和 SQL 执行错误。
+                # SQLite 保留首次连接时指定迁移选项的能力。
                 if session.get_bind().dialect.name == "postgresql":
                     try:
                         await session.connection()
+
                     except _CONNECT_ERRORS as exc:
-                        raise DatabaseConnectionError(_connection_code(exc)) from exc
+                        raise DatabaseConnectionError(
+                            _connection_code(exc),
+                        ) from exc
 
                 yield session
 
         except PoolTimeoutError as exc:
-            raise DatabaseOperationError(DatabaseCode.POOL_TIMEOUT) from exc
+            raise DatabaseOperationError(
+                DatabaseCode.POOL_TIMEOUT,
+            ) from exc
 
         except IntegrityError as exc:
-            raise DatabaseConstraintError(DatabaseCode.CONSTRAINT_VIOLATION) from exc
+            try:
+                driver = exc.driver_exception
+            except ValueError:
+                driver = None
+
+            raise DatabaseConstraintError(
+                DatabaseCode.CONSTRAINT_VIOLATION,
+                driver_exception=driver,
+            ) from exc
 
         except (DBAPIError, DisconnectionError) as exc:
-            raise DatabaseOperationError(DatabaseCode.OPERATION_FAILED) from exc
+            raise DatabaseOperationError(
+                DatabaseCode.OPERATION_FAILED,
+            ) from exc
 
 
 def _connection_code(exc: Exception) -> DatabaseCode:

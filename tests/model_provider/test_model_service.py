@@ -26,8 +26,8 @@ from app.model_provider.model_types import ModelInfo, ModelInput, ModelPage
 from app.model_provider.parameters import ModelParameters
 from app.model_provider.persistence.model_repository import ModelRepository
 from app.model_provider.persistence.models import Model
-from app.model_provider.persistence.repository import ProviderRepository
-from app.model_provider.types import ProviderInput
+from app.model_provider.persistence.provider_repository import ProviderRepository
+from app.model_provider.provider_types import ProviderInput
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseConstraintError, DatabaseError, DatabaseOperationError
@@ -88,7 +88,9 @@ def test_remote_id_not_silently_trimmed() -> None:
 def test_known_conflicts_only() -> None:
     params = ModelParameters(version=1, temperature=0, max_tokens=512, stop=("end",))
     config = replace(_input(uuid7()), default_parameters=params, max_output_tokens=512)
-    assert config.parameter_issues() == (ParameterIssue("temperature", "unknown"), ParameterIssue("stop", "unknown"))
+    resolved, issues = config.resolve_parameters()
+    assert resolved == params
+    assert issues == (ParameterIssue("temperature", "unknown"), ParameterIssue("stop", "unknown"))
     with pytest.raises(ModelValidationError) as invalid:
         replace(config, max_output_tokens=511, capabilities=ModelCapabilities(version=1, supports_stop=False))
     assert invalid.value.error is ModelCode.PARAMETERS

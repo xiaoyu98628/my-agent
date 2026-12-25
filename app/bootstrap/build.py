@@ -17,7 +17,7 @@ from app.credentials.key_store import SystemKeyStore
 from app.credentials.service import CredentialService
 from app.inference.client import ModelClient
 from app.model_provider.model_service import ModelService
-from app.model_provider.service import ProviderService
+from app.model_provider.provider_service import ProviderService
 from app.runtime.paths import default_config_file
 from app.runtime.resources import preserve_primary_error
 from app.storage.database import Database, open_database

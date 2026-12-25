@@ -3,6 +3,7 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID, uuid7
 
 from app.credentials.service import CredentialService
@@ -20,6 +21,7 @@ from app.model_provider.model_types import (
 from app.model_provider.parameters import ModelParameters
 from app.model_provider.persistence.constraints import model_constraint
 from app.model_provider.persistence.model_repository import ModelRepository
+from app.pagination import DEFAULT_PAGE_SIZE, is_valid_page_size
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError
 
@@ -40,7 +42,7 @@ class ModelService:
         """创建模型，供应商停用时也允许维护模型配置。"""
         _check_config(config)
 
-        async with self._repository(writing_config=True) as repo:
+        async with self._repository(operation="write_config") as repo:
             return await repo.add(
                 uuid7(),
                 config=config,
@@ -65,10 +67,13 @@ class ModelService:
         provider_id: UUID | None = None,
         selectable_only: bool = False,
         after_id: UUID | None = None,
-        limit: int = 100,
+        limit: int = DEFAULT_PAGE_SIZE,
     ) -> ModelPage:
-        """按 ID 升序分页。可选仅表示双方已启用，不保证远端可用。"""
-        if type(limit) is not int or not 1 <= limit <= 200 or not isinstance(selectable_only, bool):
+        """按模型 ID 升序分页，可选择只返回已启用的模型和供应商。"""
+        if not is_valid_page_size(limit):
+            raise ModelValidationError(ModelCode.INVALID)
+
+        if not isinstance(selectable_only, bool):
             raise ModelValidationError(ModelCode.INVALID)
 
         if provider_id is not None:
@@ -97,7 +102,7 @@ class ModelService:
         check_revision(expected_revision)
         _check_config(config)
 
-        async with self._repository(writing_config=True) as repo:
+        async with self._repository(operation="write_config") as repo:
             saved = await repo.update(
                 model_id,
                 config=config,
@@ -220,13 +225,21 @@ class ModelService:
             raise ModelError(ModelCode.CONFLICT)
 
     @asynccontextmanager
-    async def _repository(self, *, writing_config: bool = False) -> AsyncGenerator[ModelRepository]:
+    async def _repository(
+        self,
+        *,
+        operation: Literal["other", "write_config"] = "other",
+    ) -> AsyncGenerator[ModelRepository]:
+        """仅翻译完整模型配置写入产生的已知约束。"""
         try:
             async with self._database.transaction() as session:
                 yield ModelRepository(session)
 
         except DatabaseConstraintError as exc:
-            code = model_constraint(exc) if writing_config else None
+            if operation != "write_config":
+                raise
+
+            code = model_constraint(exc)
 
             if code is None:
                 raise

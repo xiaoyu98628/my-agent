@@ -5,8 +5,10 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID, uuid7
 
+from app.pagination import DEFAULT_PAGE_SIZE, is_valid_page_size
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError
 from app.workspace.codes import WorkspaceCode
@@ -15,6 +17,8 @@ from app.workspace.paths import normalize_directories
 from app.workspace.persistence.constraints import workspace_constraint
 from app.workspace.persistence.repository import WorkspaceRepository
 from app.workspace.types import (
+    WORKSPACE_ACTIONS,
+    WORKSPACE_VIEWS,
     GroupInfo,
     WorkspaceAction,
     WorkspaceInfo,
@@ -33,7 +37,7 @@ def _check_config(config: WorkspaceInput) -> None:
 
 
 def _check_limit(limit: int) -> None:
-    if type(limit) is not int or not 1 <= limit <= 200:
+    if not is_valid_page_size(limit):
         raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
 
@@ -58,7 +62,7 @@ class WorkspaceService:
         self,
         *,
         after_id: UUID | None = None,
-        limit: int = 100,
+        limit: int = DEFAULT_PAGE_SIZE,
     ) -> tuple[GroupInfo, ...]:
         """按 ID 升序查询分组，用本页最后一个 ID 继续。"""
         _check_limit(limit)
@@ -125,7 +129,7 @@ class WorkspaceService:
         if config.root_path is not None:
             config = await asyncio.to_thread(normalize_directories, config)
 
-        async with self._repository(writing_config=True) as repo:
+        async with self._repository(operation="write_config") as repo:
             return await repo.add(
                 uuid7(),
                 config=config,
@@ -151,7 +155,7 @@ class WorkspaceService:
         group_id: UUID | None = None,
         ungrouped: bool = False,
         offset: int = 0,
-        limit: int = 100,
+        limit: int = DEFAULT_PAGE_SIZE,
     ) -> WorkspacePage:
         """默认查询所有活动工作区，ungrouped=True 仅查未分组工作区。"""
         _check_limit(limit)
@@ -159,7 +163,7 @@ class WorkspaceService:
         if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
             raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
-        if view not in ("active", "archived", "deleted") or type(ungrouped) is not bool:
+        if view not in WORKSPACE_VIEWS or type(ungrouped) is not bool:
             raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
         if group_id is not None:
@@ -216,15 +220,8 @@ class WorkspaceService:
         action: WorkspaceAction,
         expected_revision: int,
     ) -> WorkspaceInfo:
-        """置顶、归档、软删除及其逆操作，恢复时保留原归档和置顶状态。"""
-        if action not in (
-            "pin",
-            "unpin",
-            "archive",
-            "unarchive",
-            "delete",
-            "restore",
-        ):
+        """调整工作区状态，恢复时保留原归档和置顶信息。"""
+        if action not in WORKSPACE_ACTIONS:
             raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
         restoring = action == "restore"
@@ -262,7 +259,10 @@ class WorkspaceService:
             case _:
                 raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
-        return await self._save(updated, restoring=restoring)
+        return await self._save(
+            updated,
+            restoring=restoring,
+        )
 
     async def _snapshot(
         self,
@@ -289,7 +289,7 @@ class WorkspaceService:
         restoring: bool = False,
     ) -> WorkspaceInfo:
         # 读事务已结束，读取后发生的并发修改由数据库的条件更新识别。
-        async with self._repository(writing_config=True) as repo:
+        async with self._repository(operation="write_config") as repo:
             saved = await repo.update(
                 info,
                 restoring=restoring,
@@ -304,14 +304,18 @@ class WorkspaceService:
     async def _repository(
         self,
         *,
-        writing_config: bool = False,
+        operation: Literal["other", "write_config"] = "other",
     ) -> AsyncGenerator[WorkspaceRepository]:
+        """管理工作区短事务，仅翻译完整配置写入产生的约束。"""
         try:
             async with self._database.transaction() as session:
                 yield WorkspaceRepository(session)
 
         except DatabaseConstraintError as exc:
-            code = workspace_constraint(exc) if writing_config else None
+            if operation != "write_config":
+                raise
+
+            code = workspace_constraint(exc)
 
             if code is None:
                 raise

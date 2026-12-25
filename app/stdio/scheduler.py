@@ -8,8 +8,12 @@ from dataclasses import dataclass
 from app.errors.base import AppError
 from app.runtime.resources import wait_for_cleanup
 from app.stdio.codes import RpcCode, StdioCode
-from app.stdio.protocol import Request, RequestId, Result
-from app.stdio.router import Handler
+from app.stdio.protocol import (
+    Handler,
+    Request,
+    RequestId,
+    Result,
+)
 
 _logger = logging.getLogger(__name__)
 

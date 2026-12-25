@@ -11,7 +11,10 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_openai import ChatOpenAI
 from langsmith import tracing_context
 
-from app.inference.chat_transport import ChatTransport
+from app.inference.chat_transport import (
+    ChatTransport,
+    chat_completions_url,
+)
 from app.inference.codes import InferenceCode
 from app.inference.errors import InferenceError
 from app.model_provider.model_types import AuthorizedRuntime, PreparedRuntime
@@ -30,20 +33,36 @@ _STATUS_CODES = {
 }
 
 
-def validate(prepared: PreparedRuntime, *, streaming: bool) -> None:
-    """当前适配器只处理文本、可选流式输出和支持的 Chat Completions 参数。"""
+def validate(
+    prepared: PreparedRuntime,
+    *,
+    streaming: bool,
+) -> None:
+    """检查当前文本适配器能够在本地确认的请求条件。"""
     if prepared.provider.config.protocol != "chat_completions":
         raise InferenceError(InferenceCode.UNSUPPORTED)
+
+    chat_completions_url(prepared)
 
     caps = prepared.model.config.capabilities
 
     if caps is not None:
         if streaming and caps.streaming is False:
-            raise InferenceError(InferenceCode.UNSUPPORTED)
+            raise InferenceError(
+                InferenceCode.UNSUPPORTED,
+            )
 
-        for modalities in (caps.input_modalities, caps.output_modalities):
-            if modalities is not None and "text" not in modalities:
-                raise InferenceError(InferenceCode.UNSUPPORTED)
+        for modalities in (
+            caps.input_modalities,
+            caps.output_modalities,
+        ):
+            if (
+                modalities is not None
+                and "text" not in modalities
+            ):
+                raise InferenceError(
+                    InferenceCode.UNSUPPORTED,
+                )
 
     params = prepared.parameters
 
@@ -51,10 +70,17 @@ def validate(prepared: PreparedRuntime, *, streaming: bool) -> None:
         return
 
     if params.top_k is not None:
-        raise InferenceError(InferenceCode.UNSUPPORTED)
+        raise InferenceError(
+            InferenceCode.UNSUPPORTED,
+        )
 
-    if params.reasoning is not None and params.reasoning.budget_tokens is not None:
-        raise InferenceError(InferenceCode.UNSUPPORTED)
+    if (
+        params.reasoning is not None
+        and params.reasoning.budget_tokens is not None
+    ):
+        raise InferenceError(
+            InferenceCode.UNSUPPORTED,
+        )
 
 
 async def _placeholder() -> str:

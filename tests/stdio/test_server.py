@@ -47,6 +47,7 @@ def test_rpc_codes_have_unique_numbers_and_fixed_public_messages() -> None:
         -32001: "Server busy",
         -32002: "Request cancelled",
         -32003: "Request timed out",
+        -32004: "Application error",
     }
 
 
@@ -77,7 +78,7 @@ def test_dispatch_does_not_swallow_fatal_errors_or_cancellation(failure: type[Ba
 
 @pytest.mark.parametrize("code", [CredentialCode.CONFLICT, CredentialCode.NOT_FOUND])
 def test_credential_error_keeps_diagnostics_private(code: CredentialCode, caplog: pytest.LogCaptureFixture) -> None:
-    # 在凭据接口接入前，直接在分发边界模拟业务异常和底层原因。
+    # 模拟绕过路由映射的异常，调度器只能返回固定内部错误。
     error = CredentialError(code, detail="private-credential-marker")
     error.add_note("private-note-marker")
     error.__cause__ = ValueError("private-cause-marker")

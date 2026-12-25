@@ -1,5 +1,6 @@
 """在调用方的事务中读写凭据，密文仅通过专用查询读取。"""
 
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
@@ -70,21 +71,72 @@ def _check_stored_kind(kind: str) -> None:
         ) from exc
 
 
-def _check_source_metadata(info: CredentialInfo) -> None:
-    """校验凭据来源与存储字段是否一致，不额外读取密文。"""
+@dataclass(frozen=True, slots=True)
+class _EncryptedMetadata:
+    """只包含密钥标识和格式版本，不持有凭据密文。"""
+
+    key_id: str
+    format_version: int
+
+
+def _invalid_source() -> DatabaseOperationError:
+    return DatabaseOperationError(
+        DatabaseCode.OPERATION_FAILED,
+        detail="凭据来源与存储字段不一致",
+    )
+
+
+def _decode_source_metadata(
+    *,
+    source: str,
+    env_name: str | None,
+    key_id: str | None,
+    format_version: int | None,
+) -> EnvReference | _EncryptedMetadata:
+    """统一检查凭据来源对应的元信息，不读取密文。"""
     try:
-        match info.source, info.env_name, info.key_id, info.format_version:
+        match source, env_name, key_id, format_version:
             case "env", str(name), None, None:
-                EnvReference(name)
+                return EnvReference(name)
 
             case "encrypted", None, str(key), int(version):
                 check_encrypted_metadata(key, version)
 
-            case _:
-                raise DatabaseOperationError(
-                    DatabaseCode.OPERATION_FAILED,
-                    detail="凭据来源与存储字段不一致",
+                return _EncryptedMetadata(
+                    key_id=key,
+                    format_version=version,
                 )
+
+            case _:
+                raise _invalid_source()
+
+    except CredentialValidationError as exc:
+        raise DatabaseOperationError(
+            DatabaseCode.OPERATION_FAILED,
+            detail="凭据存储数据无效",
+        ) from exc
+
+
+def _decode_value(
+    metadata: EnvReference | _EncryptedMetadata,
+    sealed_secret: bytes | None,
+) -> CredentialValue:
+    """对完整凭据查询进行额外检查，拒绝来源和密文不一致的记录。"""
+    if isinstance(metadata, EnvReference):
+        if sealed_secret is not None:
+            raise _invalid_source()
+
+        return metadata
+
+    if not isinstance(sealed_secret, bytes):
+        raise _invalid_source()
+
+    try:
+        return EncryptedSecret(
+            key_id=metadata.key_id,
+            format_version=metadata.format_version,
+            sealed_secret=sealed_secret,
+        )
 
     except CredentialValidationError as exc:
         raise DatabaseOperationError(
@@ -127,8 +179,11 @@ class CredentialRepository:
 
         return CredentialInfo(**row)
 
-    async def get_info(self, credential_id: UUID) -> CredentialInfo | None:
-        """按标识读取元信息，不加载密文。"""
+    async def get_info(
+        self,
+        credential_id: UUID,
+    ) -> CredentialInfo | None:
+        """按标识读取凭据元信息，不加载密文。"""
         stmt = select(*_INFO_COLUMNS).where(
             Credential.id == credential_id,
         )
@@ -142,12 +197,21 @@ class CredentialRepository:
         info = CredentialInfo(**row)
 
         _check_stored_kind(info.kind)
-        _check_source_metadata(info)
+
+        _decode_source_metadata(
+            source=info.source,
+            env_name=info.env_name,
+            key_id=info.key_id,
+            format_version=info.format_version,
+        )
 
         return info
 
-    async def get_for_use(self, credential_id: UUID) -> tuple[StoredCredential, int] | None:
-        """在同一条 SQL 中读取凭据内容和对应的记录版本。"""
+    async def get_for_use(
+        self,
+        credential_id: UUID,
+    ) -> tuple[StoredCredential, int] | None:
+        """在同一条查询中读取凭据来源、密文和记录版本。"""
         stmt = select(
             Credential.kind,
             Credential.source,
@@ -156,7 +220,9 @@ class CredentialRepository:
             Credential.format_version,
             Credential.sealed_secret,
             Credential.revision,
-        ).where(Credential.id == credential_id)
+        ).where(
+            Credential.id == credential_id,
+        )
 
         with reading_rows("凭据"):
             row = (await self._session.execute(stmt)).one_or_none()
@@ -164,33 +230,29 @@ class CredentialRepository:
         if row is None:
             return None
 
-        kind, source, env_name, key_id, format_version, sealed_secret, revision = row
+        (
+            kind,
+            source,
+            env_name,
+            key_id,
+            format_version,
+            sealed_secret,
+            revision,
+        ) = row
 
         _check_stored_kind(kind)
 
-        try:
-            match source, env_name, key_id, format_version, sealed_secret:
-                case "env", str(name), None, None, None:
-                    value = EnvReference(name)
+        metadata = _decode_source_metadata(
+            source=source,
+            env_name=env_name,
+            key_id=key_id,
+            format_version=format_version,
+        )
 
-                case "encrypted", None, str(key), int(version), bytes(data):
-                    value = EncryptedSecret(
-                        key_id=key,
-                        format_version=version,
-                        sealed_secret=data,
-                    )
-
-                case _:
-                    raise DatabaseOperationError(
-                        DatabaseCode.OPERATION_FAILED,
-                        detail="凭据来源与存储字段不一致",
-                    )
-
-        except CredentialValidationError as exc:
-            raise DatabaseOperationError(
-                DatabaseCode.OPERATION_FAILED,
-                detail="凭据存储数据无效",
-            ) from exc
+        value = _decode_value(
+            metadata,
+            sealed_secret,
+        )
 
         record = StoredCredential(
             id=credential_id,

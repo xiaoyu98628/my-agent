@@ -2,7 +2,6 @@
 
 import pytest
 from asyncpg.exceptions import PostgresError
-from sqlalchemy.exc import IntegrityError
 
 from app.model_provider.codes import ModelCode
 from app.model_provider.persistence.constraints import model_constraint
@@ -28,6 +27,5 @@ _FK = "fk_models_provider_id_model_providers_id"
 )
 def test_model_constraint(state: str, table: str, name: str, expected: ModelCode | None) -> None:
     driver = PostgresError.new({"C": state, "M": "constraint violation", "t": table, "n": name})
-    error = DatabaseConstraintError(DatabaseCode.CONSTRAINT_VIOLATION)
-    error.__cause__ = IntegrityError(None, None, driver)
+    error = DatabaseConstraintError(DatabaseCode.CONSTRAINT_VIOLATION, driver_exception=driver)
     assert model_constraint(error) is expected

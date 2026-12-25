@@ -28,10 +28,11 @@ from app.inference.codes import InferenceCode
 from app.inference.errors import InferenceError
 from app.model_provider.capabilities import ModelCapabilities
 from app.model_provider.codes import ModelCode
-from app.model_provider.errors import ModelError
+from app.model_provider.compatibility import ParameterIssue
+from app.model_provider.errors import ModelError, ModelValidationError
 from app.model_provider.model_types import ModelInput
 from app.model_provider.parameters import ModelParameters, ReasoningParameters
-from app.model_provider.types import ProviderInput
+from app.model_provider.provider_types import ProviderInput
 
 pytestmark = pytest.mark.asyncio
 _USAGE = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
@@ -662,6 +663,30 @@ async def test_refusal_after_partial_text_is_not_a_success(app: Application) -> 
     assert failed.value.error is InferenceCode.REFUSED
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_parameter_conflicts_reach_caller_before_authorization(app: Application, streaming: bool) -> None:
+    model_id = await _model(app, auth=True, caps=ModelCapabilities(version=1, supports_stop=False))
+    messages = [HumanMessage("你好")]
+    # 模型未声明温度范围，只有明确不支持的停止序列属于冲突。
+    overrides = ModelParameters(version=1, temperature=0, stop=("end",))
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        pytest.fail("参数冲突时不应发送请求")
+
+    client = ModelClient(app.models, httpx.MockTransport(unexpected))
+    with patch.object(app.credentials, "resolve", wraps=app.credentials.resolve) as read:
+        with pytest.raises(ModelValidationError) as failed:
+            if streaming:
+                async with client.stream(model_id, messages, overrides=overrides):
+                    pytest.fail("进入流上下文前应当拒绝参数冲突")
+            else:
+                await client.ainvoke(model_id, messages, overrides=overrides)
+
+        assert failed.value.error is ModelCode.PARAMETERS
+        assert failed.value.issues == (ParameterIssue("stop", "unsupported"),)
+        read.assert_not_called()
+
+
 @pytest.mark.parametrize("reason", ["streaming", "input", "output", "top_k", "budget", "temperature"])
 async def test_unsupported_before_missing_credential(app: Application, reason: str) -> None:
     ref = await app.credentials.create(kind="api_key", source=EnvReference("MISSING_TOKEN"))
@@ -900,3 +925,98 @@ async def test_missing_usage_field_does_not_invent_counts(app: Application, miss
     assert reply.content == "好"
     assert reply.usage_metadata is None
     assert all(reply.response_metadata["token_usage"][key] == count for key, count in usage.items())
+
+
+@pytest.mark.parametrize("exit_mode", ["stop", "break"])
+async def test_cancellation_during_response_close_waits_for_release(app: Application, exit_mode: str) -> None:
+    """取消命中已经开始的响应关闭时，必须等底层流释放完毕再退出。"""
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+    closed_at_exit: list[bool] = []
+    attempts = 0
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _event("part")
+            yield _event(reason="stop")
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self) -> None:
+            nonlocal attempts
+            attempts += 1
+            closing.set()
+            await release.wait()
+            closed.set()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=Body())
+
+    model_id = await _model(app)
+    async with httpx.MockTransport(handle) as pool:
+        client = ModelClient(app.models, pool)
+
+        async def consume() -> None:
+            try:
+                async with client.stream(model_id, [HumanMessage("test")]) as chunks:
+                    async for chunk in chunks:
+                        if exit_mode == "break" and chunk.content:
+                            break
+            finally:
+                # 即便后台任务稍后释放成功，也不能在响应关闭前交还请求所有权。
+                closed_at_exit.append(closed.is_set())
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            task = group.create_task(consume())
+            try:
+                await closing.wait()
+                task.cancel()
+                # 让取消先到达正在等待的协程，再允许底层释放资源。
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+        assert task.cancelled()
+        assert attempts == 1
+        assert closed.is_set(), "请求已退出，但底层响应的 aclose 被中断"
+        assert closed_at_exit == [True]
+
+
+async def test_cancel_pending_read_preserves_cancellation_if_close_fails(app: Application) -> None:
+    """取消命中 SDK 正在读取的分片时，清理异常不能替换取消原因。"""
+    reading = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _event("part")
+            reading.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            closed.set()
+            raise httpx.CloseError("private-close-marker")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=Body())
+
+    model_id = await _model(app)
+    async with httpx.MockTransport(handle) as pool:
+        client = ModelClient(app.models, pool)
+
+        async def consume() -> None:
+            async with client.stream(model_id, [HumanMessage("test")]) as chunks:
+                assert (await anext(chunks)).text == "part"
+                await anext(chunks)
+
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(consume())
+            try:
+                await reading.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            assert closed.is_set()

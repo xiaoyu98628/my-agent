@@ -1,9 +1,10 @@
-"""解析单条 JSON-RPC 消息，将公开结果一次编码为完整的 UTF-8 行。"""
+"""解析 JSON-RPC 消息，编码响应和服务端通知。"""
 
 import json
 import logging
 import math
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Never, TypeGuard
 
 from app.stdio.codes import RpcCode, StdioCode
@@ -11,26 +12,45 @@ from app.stdio.codes import RpcCode, StdioCode
 _logger = logging.getLogger(__name__)
 
 type RequestId = str | int | None
-type Result = dict[str, object] | RpcCode
+type Emit = Callable[[bytes], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class RpcFailure:
+    """携带已完成安全筛选的公开错误数据。"""
+
+    error: RpcCode
+    data: dict[str, object]
+
+
+type Result = dict[str, object] | RpcCode | RpcFailure
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
 class Request:
-    """显式 null 仍是请求，只有缺少 id 字段才是通知。"""
+    """一次请求，缺少 id 表示通知，显式 null 仍表示请求。"""
 
     method: str
     params: object
     request_id: RequestId
     notification: bool
 
+    emit: Emit | None = field(
+        default=None,
+        compare=False,
+    )
+
+
+type Handler = Callable[[Request], Awaitable[Result]]
+
 
 def is_request_id(value: object) -> TypeGuard[RequestId]:
-    """请求和取消目标使用相同的标识规则，布尔值不能与整数共用键。"""
+    """请求和取消操作接受相同类型的标识，排除布尔值。"""
     return value is None or type(value) in (str, int)
 
 
 class _DuplicateFieldError(ValueError):
-    """同一 JSON 对象不允许出现重复字段。"""
+    """同一 JSON 对象中出现重复字段。"""
 
 
 def _unique_fields(
@@ -61,7 +81,7 @@ def _finite_float(value: str) -> float:
 
 
 def decode_request(line: bytes) -> Request | RpcCode:
-    """外层格式错误单独响应，具体方法负责参数校验。"""
+    """检查 JSON-RPC 外层结构，业务参数交给对应方法处理。"""
     try:
         data = json.loads(
             line.decode("utf-8"),
@@ -76,13 +96,19 @@ def decode_request(line: bytes) -> Request | RpcCode:
     except ValueError, RecursionError:
         return RpcCode.PARSE_ERROR
 
-    if not isinstance(data, dict) or data.get("jsonrpc") != "2.0":
+    if not isinstance(data, dict):
+        return RpcCode.INVALID_REQUEST
+
+    if data.get("jsonrpc") != "2.0":
         return RpcCode.INVALID_REQUEST
 
     method = data.get("method")
     request_id = data.get("id")
 
-    if not isinstance(method, str) or not is_request_id(request_id):
+    if not isinstance(method, str):
+        return RpcCode.INVALID_REQUEST
+
+    if not is_request_id(request_id):
         return RpcCode.INVALID_REQUEST
 
     return Request(
@@ -93,25 +119,76 @@ def decode_request(line: bytes) -> Request | RpcCode:
     )
 
 
-def _encode(request_id: RequestId, result: Result) -> bytes:
-    response: dict[str, object] = {"jsonrpc": "2.0", "id": request_id}
+def _encode_message(message: dict[str, object]) -> bytes:
+    payload = json.dumps(
+        message,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
 
-    if isinstance(result, RpcCode):
-        response["error"] = {"code": result.code, "message": result.message}
-    else:
-        response["result"] = result
-
-    payload = json.dumps(response, allow_nan=False, separators=(",", ":"))
     return (payload + "\n").encode("utf-8")
 
 
-def encode_response(request_id: RequestId, result: Result) -> bytes:
-    """写出任何字节前完成编码，失败时只返回固定错误和原始标识。"""
+def _encode(
+    request_id: RequestId,
+    result: Result,
+) -> bytes:
+    response: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+    }
+
+    if isinstance(result, RpcCode):
+        response["error"] = {
+            "code": result.code,
+            "message": result.message,
+        }
+
+    elif isinstance(result, RpcFailure):
+        response["error"] = {
+            "code": result.error.code,
+            "message": result.error.message,
+            "data": result.data,
+        }
+
+    else:
+        response["result"] = result
+
+    return _encode_message(response)
+
+
+def encode_response(
+    request_id: RequestId,
+    result: Result,
+) -> bytes:
+    """编码完整响应，编码失败时只返回固定内部错误。"""
     try:
         return _encode(request_id, result)
+
     except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         _logger.error(
             "stdio.encode_failed",
-            extra={"error_type": type(exc).__name__, "diagnostic": StdioCode.ENCODE_FAILED},
+            extra={
+                "error_type": type(exc).__name__,
+                "diagnostic": StdioCode.ENCODE_FAILED,
+            },
         )
-        return _encode(request_id, RpcCode.INTERNAL_ERROR)
+
+        return _encode(
+            request_id,
+            RpcCode.INTERNAL_ERROR,
+        )
+
+
+def encode_notification(
+    method: str,
+    params: dict[str, object],
+) -> bytes:
+    """编码服务端通知，编码失败由当前请求处理边界转换。"""
+    return _encode_message(
+        {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }
+    )

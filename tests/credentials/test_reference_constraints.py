@@ -3,7 +3,6 @@
 import pytest
 from asyncpg.exceptions import PostgresError
 from sqlalchemy import Column, ForeignKey, Table, Uuid
-from sqlalchemy.exc import IntegrityError
 
 from app.bootstrap.model_registry import load_model_metadata
 from app.credentials.persistence.constraints import is_credential_reference_error
@@ -12,15 +11,13 @@ from app.storage.errors import DatabaseConstraintError
 
 
 def _constraint_error(state: str, table: str | None, name: str | None) -> DatabaseConstraintError:
-    # 使用 asyncpg 的错误字段构造驱动异常，保留 SQLAlchemy 和应用的异常链。
+    # 使用 asyncpg 的公开字段构造事务入口已提取的驱动异常。
     fields = {"C": state, "M": "constraint violation"}
     if table is not None:
         fields["t"] = table
     if name is not None:
         fields["n"] = name
-    error = DatabaseConstraintError(DatabaseCode.CONSTRAINT_VIOLATION)
-    error.__cause__ = IntegrityError(None, None, PostgresError.new(fields))
-    return error
+    return DatabaseConstraintError(DatabaseCode.CONSTRAINT_VIOLATION, driver_exception=PostgresError.new(fields))
 
 
 @pytest.mark.parametrize("state", ["23503", "23001"], ids=["foreign-key", "restrict"])

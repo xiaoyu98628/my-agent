@@ -12,44 +12,14 @@ from app.stdio.protocol import Request, RequestId, Result
 from app.stdio.scheduler import Limits, Scheduler
 from app.stdio.server import serve
 from app.stdio.transport import StreamTransport
+from tests.stdio.duplex import Duplex, cancel_line, request_line
 
 pytestmark = pytest.mark.asyncio
 
 
-def _request(uid: RequestId, method: str = "wait", **params: object) -> bytes:
-    return (json.dumps({"jsonrpc": "2.0", "id": uid, "method": method, "params": params}) + "\n").encode()
-
-
-def _cancel(uid: object) -> bytes:
-    return (json.dumps({"jsonrpc": "2.0", "method": "request.cancel", "params": {"id": uid}}) + "\n").encode()
-
-
-class _Duplex:
-    def __init__(self) -> None:
-        self.input = asyncio.Queue[bytes](maxsize=32)
-        self.output = asyncio.Queue[bytes](maxsize=32)
-        self.writing = False
-        self.waiting = asyncio.Event()
-
-    async def read_line(self) -> bytes:
-        if self.input.empty():
-            self.waiting.set()
-        return await self.input.get()
-
-    async def write_line(self, payload: bytes) -> None:
-        assert not self.writing
-        self.writing = True
-        await asyncio.sleep(0)
-        await self.output.put(payload)
-        self.writing = False
-
-    async def receive(self) -> dict[str, object]:
-        return json.loads(await self.output.get())
-
-
 @pytest.mark.parametrize("uid", [0, None, "", "a"])
 async def test_full_connection_still_accepts_cancellation(uid: RequestId) -> None:
-    transport = _Duplex()
+    transport = Duplex()
     started: list[RequestId] = []
     cleaned = asyncio.Event()
 
@@ -63,18 +33,18 @@ async def test_full_connection_still_accepts_cancellation(uid: RequestId) -> Non
 
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
         task = group.create_task(serve(transport, handler=handle, limits=Limits(max_in_flight=1)))
-        await transport.input.put(_request(uid))
-        await transport.input.put(_cancel(False))
-        await transport.input.put(_cancel("unknown"))
-        await transport.input.put(_request(23))
+        await transport.input.put(request_line(uid))
+        await transport.input.put(cancel_line(False))
+        await transport.input.put(cancel_line("unknown"))
+        await transport.input.put(request_line(23))
         assert await transport.receive() == {
             "jsonrpc": "2.0",
             "id": 23,
             "error": {"code": -32001, "message": "Server busy"},
         }
         assert not cleaned.is_set()
-        await transport.input.put(_cancel(uid))
-        await transport.input.put(_cancel(uid))
+        await transport.input.put(cancel_line(uid))
+        await transport.input.put(cancel_line(uid))
         assert await transport.receive() == {
             "jsonrpc": "2.0",
             "id": uid,
@@ -88,7 +58,7 @@ async def test_full_connection_still_accepts_cancellation(uid: RequestId) -> Non
 
 
 async def test_fast_request_overtakes_slow_and_duplicate_does_not_replace_it() -> None:
-    transport = _Duplex()
+    transport = Duplex()
     release = asyncio.Event()
     calls = []
 
@@ -100,16 +70,16 @@ async def test_fast_request_overtakes_slow_and_duplicate_does_not_replace_it() -
 
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
         group.create_task(serve(transport, handler=handle))
-        await transport.input.put(_request(1))
-        await transport.input.put(_request(1, "duplicate"))
-        await transport.input.put(_request("1", "fast"))
+        await transport.input.put(request_line(1))
+        await transport.input.put(request_line(1, "duplicate"))
+        await transport.input.put(request_line("1", "fast"))
         duplicate = await transport.receive()
         assert duplicate["id"] is None and duplicate["error"] == {"code": -32600, "message": "Invalid Request"}
         assert (await transport.receive())["id"] == "1"
         release.set()
         assert (await transport.receive())["id"] == 1
 
-        await transport.input.put(_request(1, "reuse"))
+        await transport.input.put(request_line(1, "reuse"))
         assert (await transport.receive())["id"] == 1
         await transport.input.put(b"")
 
@@ -140,7 +110,7 @@ async def test_handler_timeout_is_distinct_from_application_timeout(caplog: pyte
         await asyncio.Event().wait()
         return {}
 
-    reader = BytesIO(_request(1) + _request(2, "backend"))
+    reader = BytesIO(request_line(1) + request_line(2, "backend"))
     writer = BytesIO()
     async with asyncio.timeout(3):
         await serve(StreamTransport(reader, writer), handler=handle, limits=Limits(request_timeout=0.03))
@@ -150,9 +120,9 @@ async def test_handler_timeout_is_distinct_from_application_timeout(caplog: pyte
     assert "private-detail" not in caplog.text
 
 
-@pytest.mark.parametrize("stop", [b"", _request(9, "system.shutdown")])
+@pytest.mark.parametrize("stop", [b"", request_line(9, "system.shutdown")])
 async def test_stop_grace_expires_and_cleanup_precedes_ack(stop: bytes) -> None:
-    transport = _Duplex()
+    transport = Duplex()
     cleaned = asyncio.Event()
 
     async def handle(request: Request) -> Result:
@@ -164,9 +134,9 @@ async def test_stop_grace_expires_and_cleanup_precedes_ack(stop: bytes) -> None:
             cleaned.set()
         return {}
 
-    await transport.input.put(_request(1))
+    await transport.input.put(request_line(1))
     await transport.input.put(stop)
-    await transport.input.put(_request(2))
+    await transport.input.put(request_line(2))
     async with asyncio.timeout(3):
         await serve(transport, handler=handle, limits=Limits(max_in_flight=1, drain_timeout=0.03))
     assert cleaned.is_set()
@@ -182,11 +152,11 @@ async def test_control_messages_never_reach_dispatch() -> None:
         pytest.fail("控制消息不能进入业务路由")
 
     reader = BytesIO(
-        _request(2, "request.cancel", id=12)
-        + _request(3, "system.shutdown", invalid=True)
+        request_line(2, "request.cancel", id=12)
+        + request_line(3, "system.shutdown", invalid=True)
         + b'{"jsonrpc":"2.0","method":"request.cancel","params":{}}\n'
         + b'{"jsonrpc":"2.0","method":"system.shutdown"}\n'
-        + _request(4)
+        + request_line(4)
     )
     writer = BytesIO()
     await serve(StreamTransport(reader, writer), handler=handle)
@@ -194,7 +164,7 @@ async def test_control_messages_never_reach_dispatch() -> None:
         (2, -32600),
         (3, -32602),
     ]
-    assert reader.read() == _request(4)
+    assert reader.read() == request_line(4)
 
 
 @pytest.mark.parametrize("fault", ["host", "read", "write"])
@@ -202,7 +172,7 @@ async def test_abnormal_stop_joins_handlers_without_extra_output(fault: str) -> 
     cleaned = asyncio.Event()
     started = asyncio.Event()
 
-    class Broken(_Duplex):
+    class Broken(Duplex):
         async def read_line(self) -> bytes:
             if fault == "read" and started.is_set():
                 raise StdioError(StdioCode.READ_FAILED)
@@ -223,7 +193,7 @@ async def test_abnormal_stop_joins_handlers_without_extra_output(fault: str) -> 
         return {}
 
     transport = Broken()
-    await transport.input.put(_request(1))
+    await transport.input.put(request_line(1))
     async with asyncio.timeout(3):
         if fault == "host":
             task = asyncio.create_task(serve(transport, handler=handle))
@@ -233,7 +203,7 @@ async def test_abnormal_stop_joins_handlers_without_extra_output(fault: str) -> 
                 await task
         else:
             if fault == "write":
-                await transport.input.put(_request(2, "fast"))
+                await transport.input.put(request_line(2, "fast"))
             with pytest.raises(StdioError) as failed:
                 await serve(transport, handler=handle)
             assert failed.value.error is (StdioCode.READ_FAILED if fault == "read" else StdioCode.OUTPUT_CLOSED)
@@ -242,7 +212,7 @@ async def test_abnormal_stop_joins_handlers_without_extra_output(fault: str) -> 
 
 
 async def test_duplicate_cancel_does_not_interrupt_timeout_cleanup() -> None:
-    transport = _Duplex()
+    transport = Duplex()
     cleaning = asyncio.Event()
     release = asyncio.Event()
     finished = asyncio.Event()
@@ -260,10 +230,10 @@ async def test_duplicate_cancel_does_not_interrupt_timeout_cleanup() -> None:
 
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
         group.create_task(serve(transport, handler=handle, limits=Limits(request_timeout=0.05)))
-        await transport.input.put(_request(1))
+        await transport.input.put(request_line(1))
         await cleaning.wait()
-        await transport.input.put(_cancel(1))
-        await transport.input.put(_request(2, "fast"))
+        await transport.input.put(cancel_line(1))
+        await transport.input.put(request_line(2, "fast"))
         assert (await transport.receive())["id"] == 2
         release.set()
         assert (await transport.receive())["error"] == {"code": -32003, "message": "Request timed out"}
@@ -272,7 +242,7 @@ async def test_duplicate_cancel_does_not_interrupt_timeout_cleanup() -> None:
 
 
 async def test_eof_drains_instead_of_cancelling_valid_work() -> None:
-    transport = _Duplex()
+    transport = Duplex()
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -283,7 +253,7 @@ async def test_eof_drains_instead_of_cancelling_valid_work() -> None:
 
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
         group.create_task(serve(transport, handler=handle))
-        await transport.input.put(_request(1))
+        await transport.input.put(request_line(1))
         await started.wait()
         await transport.input.put(b"")
         await asyncio.sleep(0)
@@ -294,7 +264,7 @@ async def test_eof_drains_instead_of_cancelling_valid_work() -> None:
 
 
 async def test_first_cancel_wins_even_when_cleanup_outlives_deadline() -> None:
-    transport = _Duplex()
+    transport = Duplex()
     started = asyncio.Event()
     cleaned = asyncio.Event()
 
@@ -310,9 +280,9 @@ async def test_first_cancel_wins_even_when_cleanup_outlives_deadline() -> None:
 
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
         group.create_task(serve(transport, handler=handle, limits=Limits(request_timeout=0.1)))
-        await transport.input.put(_request(1))
+        await transport.input.put(request_line(1))
         await started.wait()
-        await transport.input.put(_cancel(1))
+        await transport.input.put(cancel_line(1))
         assert (await transport.receive())["error"] == {"code": -32002, "message": "Request cancelled"}
         assert cleaned.is_set()
         await transport.input.put(b"")
@@ -325,7 +295,7 @@ async def test_host_cancel_during_disconnect_waits_for_handler_cleanup() -> None
 
     failure = StdioError(StdioCode.READ_FAILED)
 
-    class Disconnected(_Duplex):
+    class Disconnected(Duplex):
         async def read_line(self) -> bytes:
             if self.input.empty():
                 raise failure
@@ -341,7 +311,7 @@ async def test_host_cancel_during_disconnect_waits_for_handler_cleanup() -> None
         return {}
 
     transport = Disconnected()
-    await transport.input.put(_request(1))
+    await transport.input.put(request_line(1))
     async with asyncio.timeout(3):
         owner = asyncio.create_task(serve(transport, handler=handle))
         try:
@@ -362,7 +332,7 @@ async def test_read_error_stops_output_even_when_a_result_is_ready() -> None:
     ready = asyncio.Event()
     failure = StdioError(StdioCode.READ_FAILED)
 
-    class Disconnected(_Duplex):
+    class Disconnected(Duplex):
         async def read_line(self) -> bytes:
             if self.input.empty():
                 ready.set()
@@ -374,7 +344,7 @@ async def test_read_error_stops_output_even_when_a_result_is_ready() -> None:
         return {"done": True}
 
     transport = Disconnected()
-    await transport.input.put(_request(1))
+    await transport.input.put(request_line(1))
     async with asyncio.timeout(3):
         with pytest.raises(StdioError) as caught:
             await serve(transport, handler=handle)
@@ -394,12 +364,12 @@ async def test_handler_that_completed_despite_cancellation_keeps_result() -> Non
             return {"committed": True}
         pytest.fail("处理器应收到取消通知")
 
-    transport = _Duplex()
+    transport = Duplex()
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
         group.create_task(serve(transport, handler=handle))
-        await transport.input.put(_request(1))
+        await transport.input.put(request_line(1))
         await started.wait()
-        await transport.input.put(_cancel(1))
+        await transport.input.put(cancel_line(1))
         assert await transport.receive() == {"jsonrpc": "2.0", "id": 1, "result": {"committed": True}}
         await transport.input.put(b"")
 

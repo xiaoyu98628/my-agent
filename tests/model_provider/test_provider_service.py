@@ -25,9 +25,9 @@ from app.credentials.types import CredentialInfo, EnvReference
 from app.model_provider.codes import ProviderCode
 from app.model_provider.errors import ProviderError, ProviderValidationError
 from app.model_provider.persistence.models import Model, Provider
-from app.model_provider.persistence.repository import ProviderRepository
-from app.model_provider.service import ProviderService
-from app.model_provider.types import ProviderInfo, ProviderInput
+from app.model_provider.persistence.provider_repository import ProviderRepository
+from app.model_provider.provider_service import ProviderService
+from app.model_provider.provider_types import ProviderInfo, ProviderInput
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseConstraintError, DatabaseError, DatabaseOperationError
@@ -144,7 +144,7 @@ async def test_anonymous_and_pagination(providers: ProviderService) -> None:
     config = replace(_DRAFT, auth_type="none", enabled=True)
     # 插入顺序故意不同于 ID 顺序，避免无排序的查询碰巧通过。
     ids = [uuid7() for _ in range(3)]
-    with patch("app.model_provider.service.uuid7", side_effect=[ids[2], ids[0], ids[1]]):
+    with patch("app.model_provider.provider_service.uuid7", side_effect=[ids[2], ids[0], ids[1]]):
         rows = [await providers.create(config) for _ in range(3)]
     rows.sort(key=lambda row: row.id)
     first = await providers.list_providers(limit=2)
@@ -348,7 +348,10 @@ async def test_deleted_credential_between_check_and_insert(
 @pytest.mark.asyncio
 async def test_unknown_constraint_propagates(providers: ProviderService) -> None:
     original = await providers.create(_DRAFT)
-    with patch("app.model_provider.service.uuid7", return_value=original.id), pytest.raises(DatabaseConstraintError):
+    with (
+        patch("app.model_provider.provider_service.uuid7", return_value=original.id),
+        pytest.raises(DatabaseConstraintError),
+    ):
         await providers.create(_DRAFT)
     assert await providers.get(original.id) == original
 

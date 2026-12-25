@@ -34,8 +34,7 @@ _GROUP = "fk_workspaces_group_id_workspace_groups_id"
 )
 def test_workspace_constraint(state: str, table: str, name: str, expected: WorkspaceCode | None) -> None:
     driver = PostgresError.new({"C": state, "M": "constraint violation", "t": table, "n": name})
-    error = DatabaseConstraintError(DatabaseCode.CONSTRAINT_VIOLATION)
-    error.__cause__ = IntegrityError(None, None, driver)
+    error = DatabaseConstraintError(DatabaseCode.CONSTRAINT_VIOLATION, driver_exception=driver)
     assert workspace_constraint(error) is expected
 
 

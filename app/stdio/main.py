@@ -9,6 +9,7 @@ from app.bootstrap.runner import run_process
 from app.errors.base import AppError
 from app.stdio.codes import StdioCode
 from app.stdio.errors import StdioError
+from app.stdio.methods import build_methods
 from app.stdio.router import Router
 from app.stdio.server import serve
 from app.stdio.transport import open_stdio
@@ -39,13 +40,32 @@ def _report_error(exc: AppError) -> bool:
 
 
 async def _serve(app: Application) -> int:
-    router = Router(app_name=app.name)
+    handlers = build_methods(
+        workspaces=app.workspaces,
+        credentials=app.credentials,
+        providers=app.providers,
+        models=app.models,
+        inference=app.inference,
+    )
 
-    async with open_stdio(sys.stdin.buffer, sys.stdout.buffer) as transport:
+    router = Router(
+        app_name=app.name,
+        handlers=handlers,
+    )
+
+    async with open_stdio(
+        sys.stdin.buffer,
+        sys.stdout.buffer,
+    ) as transport:
         _logger.debug("stdio.started")
-        await serve(transport, handler=router.dispatch)
+
+        await serve(
+            transport,
+            handler=router.dispatch,
+        )
 
     _logger.debug("stdio.stopped")
+
     return 0
 
 

@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.model_provider.errors import ProviderValidationError
 from app.model_provider.persistence.models import Provider
-from app.model_provider.types import ProviderInfo, ProviderInput, ProviderPage
+from app.model_provider.provider_types import ProviderInfo, ProviderInput, ProviderPage
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
 from app.storage.orm.reading import reading_rows

@@ -3,15 +3,35 @@
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
 from app.storage.versioning import is_valid_revision
 from app.workspace.codes import WorkspaceCode
 from app.workspace.errors import WorkspaceValidationError
 
-type WorkspaceView = Literal["active", "archived", "deleted"]
-type WorkspaceAction = Literal["pin", "unpin", "archive", "unarchive", "delete", "restore"]
+type WorkspaceView = Literal[
+    "active",
+    "archived",
+    "deleted",
+]
+
+type WorkspaceAction = Literal[
+    "pin",
+    "unpin",
+    "archive",
+    "unarchive",
+    "delete",
+    "restore",
+]
+
+WORKSPACE_VIEWS: tuple[str, ...] = get_args(
+    WorkspaceView.__value__,
+)
+
+WORKSPACE_ACTIONS: tuple[str, ...] = get_args(
+    WorkspaceAction.__value__,
+)
 
 
 def check_name(name: str) -> None:

@@ -2,14 +2,13 @@
 
 import asyncio
 from datetime import UTC, datetime
-from unittest.mock import PropertyMock, patch
+from unittest.mock import patch
 from uuid import UUID, uuid7
 
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import event, select, update
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import IntegrityError
 
 from app.bootstrap.build import open_application_database
 from app.config.database import DatabaseSettings
@@ -467,9 +466,7 @@ async def test_concurrent_edit_while_waiting_for_key(
 async def test_unknown_constraint_preserves_original_error(service: CredentialService) -> None:
     info = await service.create(kind=_KIND, source=_ENV)
     error = DatabaseConstraintError(DatabaseCode.CONSTRAINT_VIOLATION)
-    error.__cause__ = IntegrityError(None, None, RuntimeError("private-marker"))
     with (
-        patch.object(IntegrityError, "driver_exception", new_callable=PropertyMock, side_effect=ValueError),
         patch.object(CredentialRepository, "delete", side_effect=error),
         pytest.raises(DatabaseConstraintError) as caught,
     ):

@@ -20,7 +20,7 @@ class StdioCode(ErrorCode):
 
 @unique
 class RpcCode(Enum):
-    """允许通过 JSON-RPC 返回的整数错误码及固定公开消息。"""
+    """允许通过 JSON-RPC 返回的整数错误码和固定公开消息。"""
 
     PARSE_ERROR = -32700, "Parse error"
     INVALID_REQUEST = -32600, "Invalid Request"
@@ -28,10 +28,10 @@ class RpcCode(Enum):
     INVALID_PARAMS = -32602, "Invalid params"
     INTERNAL_ERROR = -32603, "Internal error"
 
-    # 本项目约定的服务端错误，不依赖客户端使用某种语言或 SDK。
     BUSY = -32001, "Server busy"
     CANCELLED = -32002, "Request cancelled"
     TIMEOUT = -32003, "Request timed out"
+    APPLICATION_ERROR = -32004, "Application error"
 
     def __init__(self, code: int, message: str) -> None:
         self.code = code

@@ -16,7 +16,7 @@ type IssueCode = Literal["unknown", "unsupported", "below_min", "above_max", "un
 
 @dataclass(frozen=True, slots=True)
 class ParameterIssue:
-    """指出参数路径和原因，数值越界时附带模型声明的边界。"""
+    """模型参数兼容性问题，unknown 表示模型能力尚未声明。"""
 
     field: str
     code: IssueCode
@@ -24,7 +24,7 @@ class ParameterIssue:
 
     @property
     def is_conflict(self) -> bool:
-        """区分已确认的冲突和仍需适配器确认的参数。"""
+        """已确认的冲突必须拒绝，能力未知允许继续协议校验。"""
         return self.code != "unknown"
 
 

@@ -12,7 +12,7 @@ from app.model_provider.codes import ModelCode
 from app.model_provider.compatibility import ParameterIssue, check_model_parameters
 from app.model_provider.errors import ModelValidationError
 from app.model_provider.parameters import ModelParameters
-from app.model_provider.types import ProviderInfo
+from app.model_provider.provider_types import ProviderInfo
 from app.storage.versioning import is_valid_revision
 
 
@@ -65,23 +65,21 @@ class ModelInput:
 
         self.resolve_parameters()
 
-    def parameter_issues(self) -> tuple[ParameterIssue, ...]:
-        """返回默认参数中仍需适配器确认的项目。"""
-        _, issues = self.resolve_parameters()
-        return issues
-
     def resolve_parameters(
         self,
         overrides: ModelParameters | None = None,
     ) -> tuple[ModelParameters | None, tuple[ParameterIssue, ...]]:
-        """合并本次覆盖项，拒绝已知冲突，保留能力未知的项目。"""
+        """合并本次参数，拒绝已知冲突，并返回能力尚未声明的项目。"""
         parameters = self.default_parameters
 
         if overrides is not None:
             if not isinstance(overrides, ModelParameters):
                 raise ModelValidationError(ModelCode.INVALID)
 
-            parameters = parameters.with_overrides(overrides) if parameters is not None else overrides
+            if parameters is None:
+                parameters = overrides
+            else:
+                parameters = parameters.with_overrides(overrides)
 
         issues = check_model_parameters(
             parameters,
@@ -92,7 +90,10 @@ class ModelInput:
         conflicts = tuple(issue for issue in issues if issue.is_conflict)
 
         if conflicts:
-            raise ModelValidationError(ModelCode.PARAMETERS, issues=conflicts)
+            raise ModelValidationError(
+                ModelCode.PARAMETERS,
+                issues=conflicts,
+            )
 
         return parameters, issues
 
@@ -118,7 +119,11 @@ class ModelPage:
 
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
 class PreparedRuntime:
-    """合并参数后的配置快照，仅包含凭据引用，供协议适配器做本地校验。"""
+    """单次调用准备快照。
+
+    issues 只包含模型未明确声明支持情况的参数。
+    该快照不包含授权密钥，不能直接作为协议响应。
+    """
 
     model: ModelInfo
     provider: ProviderInfo

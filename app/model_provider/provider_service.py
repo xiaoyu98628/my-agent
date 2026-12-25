@@ -12,8 +12,9 @@ from app.credentials.service import CredentialService
 from app.model_provider.codes import ProviderCode
 from app.model_provider.errors import ProviderError, ProviderValidationError
 from app.model_provider.persistence.constraints import provider_constraint
-from app.model_provider.persistence.repository import ProviderRepository
-from app.model_provider.types import ProviderInfo, ProviderInput, ProviderPage, check_id, check_revision
+from app.model_provider.persistence.provider_repository import ProviderRepository
+from app.model_provider.provider_types import ProviderInfo, ProviderInput, ProviderPage, check_id, check_revision
+from app.pagination import DEFAULT_PAGE_SIZE, is_valid_page_size
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError
 from app.storage.versioning import MAX_REVISION
@@ -36,7 +37,7 @@ class ProviderService:
         _check_config(config)
         await self._check_credential(config)
 
-        async with self._repository(operation="write") as repo:
+        async with self._repository(operation="write_config") as repo:
             return await repo.add(
                 uuid7(),
                 config=config,
@@ -55,16 +56,24 @@ class ProviderService:
 
         return info
 
-    async def list_providers(self, *, after_id: UUID | None = None, limit: int = 100) -> ProviderPage:
-        """按 ID 升序分页，包含已停用的供应商。"""
-        if type(limit) is not int or not 1 <= limit <= 200:
+    async def list_providers(
+        self,
+        *,
+        after_id: UUID | None = None,
+        limit: int = DEFAULT_PAGE_SIZE,
+    ) -> ProviderPage:
+        """按供应商 ID 升序分页，包含停用的供应商。"""
+        if not is_valid_page_size(limit):
             raise ProviderValidationError(ProviderCode.INVALID)
 
         if after_id is not None:
             check_id(after_id)
 
         async with self._repository() as repo:
-            return await repo.list_after(after_id=after_id, limit=limit)
+            return await repo.list_after(
+                after_id=after_id,
+                limit=limit,
+            )
 
     async def update(
         self,
@@ -83,7 +92,7 @@ class ProviderService:
 
         await self._check_credential(config)
 
-        async with self._repository(operation="write") as repo:
+        async with self._repository(operation="write_config") as repo:
             saved = await repo.update(
                 provider_id,
                 config=config,
@@ -127,17 +136,25 @@ class ProviderService:
     async def _repository(
         self,
         *,
-        operation: Literal["read", "write", "delete"] = "read",
+        operation: Literal[
+            "other",
+            "write_config",
+            "delete",
+        ] = "other",
     ) -> AsyncGenerator[ProviderRepository]:
+        """根据供应商配置写入或删除操作翻译数据库约束。"""
         try:
             async with self._database.transaction() as session:
                 yield ProviderRepository(session)
 
         except DatabaseConstraintError as exc:
-            if operation == "read":
+            if operation == "other":
                 raise
 
-            code = provider_constraint(exc, deleting=operation == "delete")
+            code = provider_constraint(
+                exc,
+                deleting=operation == "delete",
+            )
 
             if code is None:
                 raise

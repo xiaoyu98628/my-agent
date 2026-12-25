@@ -1,33 +1,74 @@
-"""识别数据库驱动能够确认的约束信息，业务含义由调用方判断。"""
+"""识别数据库驱动提供的约束信息，业务含义由领域持久化模块判断。"""
 
 import sqlite3
+from dataclasses import dataclass
+from typing import Literal
 
-from sqlalchemy.exc import IntegrityError
+from asyncpg.exceptions import (
+    ForeignKeyViolationError,
+    RestrictViolationError,
+    UniqueViolationError,
+)
 
 from app.storage.errors import DatabaseConstraintError
 
+type ConstraintKind = Literal["unique", "foreign_key", "restrict"]
 
-def constraint_driver_error(
+
+@dataclass(frozen=True, slots=True)
+class NamedConstraint:
+    """数据库明确报告的表名、约束名和约束类型。"""
+
+    kind: ConstraintKind
+    table: str
+    name: str
+
+
+def named_constraint(
     error: DatabaseConstraintError,
-) -> BaseException | None:
-    """从事务异常链获取原始驱动错误，无法确认时返回 None。"""
-    cause = error.__cause__
+) -> NamedConstraint | None:
+    """读取 PostgreSQL 能明确识别的约束身份。"""
+    driver = error.driver_exception
 
-    if not isinstance(cause, IntegrityError):
+    kind: ConstraintKind
+
+    match driver:
+        case UniqueViolationError():
+            kind = "unique"
+
+        case ForeignKeyViolationError():
+            kind = "foreign_key"
+
+        case RestrictViolationError():
+            kind = "restrict"
+
+        case _:
+            return None
+
+    table = getattr(driver, "table_name", None)
+    name = getattr(driver, "constraint_name", None)
+
+    if not isinstance(table, str) or not table:
         return None
 
-    try:
-        return cause.driver_exception
-    except ValueError:
+    if not isinstance(name, str) or not name:
         return None
+
+    return NamedConstraint(
+        kind=kind,
+        table=table,
+        name=name,
+    )
 
 
 def is_sqlite_foreign_key_error(
-    driver: BaseException | None,
+    error: DatabaseConstraintError,
     *,
     allow_restrict: bool = False,
 ) -> bool:
-    """仅在删除受引用记录时允许识别 SQLite 的 RESTRICT 触发器。"""
+    """识别 SQLite 外键冲突，删除操作可额外识别 RESTRICT。"""
+    driver = error.driver_exception
+
     if not isinstance(driver, sqlite3.IntegrityError):
         return False
 
@@ -44,11 +85,13 @@ def is_sqlite_foreign_key_error(
 
 
 def is_sqlite_unique_error(
-    driver: BaseException | None,
+    error: DatabaseConstraintError,
     *,
     columns: tuple[str, ...],
 ) -> bool:
-    """按完整列名和列顺序匹配已知唯一约束，排除主键及其他约束。"""
+    """按完整列名和列顺序识别已知唯一约束。"""
+    driver = error.driver_exception
+
     if not isinstance(driver, sqlite3.IntegrityError) or not columns:
         return False
 

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from app.credentials.service import CredentialService
 from app.inference.client import ModelClient
 from app.model_provider.model_service import ModelService
-from app.model_provider.service import ProviderService
+from app.model_provider.provider_service import ProviderService
 from app.workspace.service import WorkspaceService
 
 

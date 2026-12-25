@@ -12,8 +12,8 @@ from app.model_provider.errors import ModelValidationError
 from app.model_provider.model_types import ModelInfo, ModelInput, ModelPage
 from app.model_provider.parameters import ModelParameters
 from app.model_provider.persistence.models import Model, Provider
-from app.model_provider.persistence.repository import provider_info
-from app.model_provider.types import ProviderInfo
+from app.model_provider.persistence.provider_repository import provider_info
+from app.model_provider.provider_types import ProviderInfo
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
 from app.storage.orm.reading import reading_rows

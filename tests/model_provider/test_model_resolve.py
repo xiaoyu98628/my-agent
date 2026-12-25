@@ -28,7 +28,7 @@ from app.model_provider.errors import ModelError, ModelValidationError
 from app.model_provider.model_types import AuthorizedRuntime, ModelInfo, ModelInput
 from app.model_provider.parameters import ModelParameters, ReasoningParameters
 from app.model_provider.persistence.models import Model, Provider
-from app.model_provider.types import ProviderInfo, ProviderInput
+from app.model_provider.provider_types import ProviderInfo, ProviderInput
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseOperationError
@@ -358,7 +358,7 @@ async def test_stale_or_mixed_snapshot_rejected_before_key_lookup(app: Applicati
             clock.now.return_value = model.updated_at
             await app.models.update(model.id, config=model.config, expected_revision=model.revision)
     elif change == "provider":
-        with patch("app.model_provider.service.datetime") as clock:
+        with patch("app.model_provider.provider_service.datetime") as clock:
             clock.now.return_value = provider.updated_at
             await app.providers.update(provider.id, config=provider.config, expected_revision=provider.revision)
     else:

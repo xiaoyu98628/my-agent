@@ -13,7 +13,7 @@ from alembic.script import ScriptDirectory
 from asyncpg.exceptions import InvalidCatalogNameError, InvalidPasswordError
 from sqlalchemy import event, text
 from sqlalchemy.engine.interfaces import AdaptedConnection
-from sqlalchemy.exc import DBAPIError, EmulatedDBAPIException
+from sqlalchemy.exc import DBAPIError, EmulatedDBAPIException, IntegrityError, InvalidRequestError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
@@ -21,7 +21,7 @@ from app.config.database import DatabaseSettings, PostgreSQLSettings
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.engine import _configure_postgresql, _configure_sqlite, create_database_engine
-from app.storage.errors import DatabaseConnectionError, DatabaseOperationError
+from app.storage.errors import DatabaseConnectionError, DatabaseConstraintError, DatabaseOperationError
 from app.storage.migration import acquire_migration_connection, ensure_database_schema
 from app.storage.schema import load_migration_history
 from app.storage.session import create_session_factory
@@ -91,7 +91,9 @@ async def test_sqlite_reconnect_after_dispose(tmp_path: Path) -> None:
         await engine.dispose()
 
 
-@pytest.mark.parametrize("source", [TimeoutError, PermissionError, ValueError, MemoryError, asyncio.CancelledError])
+@pytest.mark.parametrize(
+    "source", [TimeoutError, PermissionError, ValueError, MemoryError, asyncio.CancelledError, InvalidRequestError]
+)
 async def test_no_translation_in_business_body(tmp_path: Path, source: type[BaseException]) -> None:
     original = source("private-body")
     async with open_database(DatabaseSettings(data_dir=tmp_path)) as db:
@@ -102,6 +104,31 @@ async def test_no_translation_in_business_body(tmp_path: Path, source: type[Base
         assert caught.value is original
         async with db.transaction() as session:
             assert await session.scalar(text("SELECT 1")) == 1
+
+
+@pytest.mark.parametrize(
+    ("source", "expected", "code"),
+    [
+        (IntegrityError, DatabaseConstraintError, DatabaseCode.CONSTRAINT_VIOLATION),
+        (OperationalError, DatabaseOperationError, DatabaseCode.OPERATION_FAILED),
+    ],
+)
+async def test_transaction_translates_dbapi_errors_raised_by_caller(
+    tmp_path: Path,
+    source: type[DBAPIError],
+    expected: type[DatabaseOperationError],
+    code: DatabaseCode,
+) -> None:
+    # 模拟调用方直接抛错。事务边界按异常类型分类，无法根据来源区分连接。
+    original = source(None, None, sqlite3.Error("private-body"))
+    async with open_database(DatabaseSettings(data_dir=tmp_path)) as db:
+        with pytest.raises(expected) as caught:
+            async with db.transaction():
+                raise original
+
+        assert caught.value.error is code
+        assert caught.value.__cause__ is original
+        assert "private-body" not in str(caught.value)
 
 
 @pytest.mark.parametrize("where", ["history", "upgrade"])

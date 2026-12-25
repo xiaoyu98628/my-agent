@@ -18,27 +18,64 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"system.info"}' | uv run --no-sy
 当前 stdio 主要支持 macOS 和 Linux。每行一条 UTF-8 JSON-RPC 消息，
 标准输出只写协议消息，诊断写入标准错误。对象内字段名不能重复，包括嵌套参数。
 
-### 当前协议方法
+## 功能
 
-- `system.info` 返回应用名称。
-- `request.cancel` 只接受通知，在 `params.id` 中指定要取消的请求。
-- `system.shutdown` 停止接收新请求并等待未完成的任务退出。
-
-默认最多同时处理 16 个请求。单个请求到达 60 秒时发出取消请求。
-关闭时先等待 5 秒，再请求取消剩余任务。取消采用协作方式，清理仍可能需要时间。
-
-### 内部业务服务
-
-当前已经实现以下内部 Python 服务。
-
-- 工作区与工作区分组管理
-- 环境变量凭据与加密凭据管理
+- 工作区和工作区分组管理
+- 环境变量凭据和加密凭据管理
 - 模型供应商管理
-- 模型配置管理
-- 文本模型的流式和非流式推理
+- 模型配置和生成参数管理
+- 模型能力与调用参数检查
+- 流式和非流式文本推理
+- 并发请求调度、请求取消和超时控制
+- SQLite 和 PostgreSQL 自动迁移
 
-上述业务服务暂未全部接入 stdio 协议。
+## 通信协议
+
+应用通过 stdio 提供 JSON-RPC 2.0 接口。
+
+每行一条 UTF-8 JSON 消息，标准输出只包含协议消息，
+诊断日志写入标准错误。
+
+默认最多同时处理 16 个请求。单个请求达到 60 秒时请求取消。
+正常关闭时等待 5 秒，之后取消剩余任务并等待资源清理。
+
+模型流式调用通过 inference.delta 通知发送增量文本，
+最终响应表示本次请求的完成状态。
+
+管理接口仅供可信本地宿主使用。
+
+完整接口与请求示例见 [stdio 通信协议](docs/stdio.md)。
+
+## 数据安全
+
+凭据支持环境变量引用和本地加密保存。
+
+凭据查询接口不返回明文或密文。
 携带 API Key 的模型调用要求使用 HTTPS。
+
+不要将真实凭据保存到版本控制文件、示例请求或测试数据中。
+
+## 开发与测试
+
+项目使用 Python 3.15+ 和 uv。
+
+安装开发依赖：
+
+    uv sync --locked --group dev
+
+执行测试：
+
+    uv run --no-sync python -m pytest -q
+
+代码质量检查：
+
+    uv run --no-sync ruff check app tests main.py
+    uv run --no-sync ruff format --check app tests main.py
+    uv run --no-sync ty check app tests main.py
+    git diff --check
+
+PostgreSQL 集成测试需要专用的隔离测试库。
+禁止使用实际业务数据库执行集成测试。
 
 ## 数据库迁移
 

@@ -5,7 +5,7 @@ from app.storage.codes import DatabaseCode
 
 
 class DatabaseError(AppError[DatabaseCode], RuntimeError):
-    """数据库资源或操作失败。"""
+    """数据库资源、连接、版本、迁移和事务错误。"""
 
     code_type = DatabaseCode
 
@@ -31,4 +31,15 @@ class DatabaseOperationError(DatabaseError):
 
 
 class DatabaseConstraintError(DatabaseOperationError):
-    """写入违反数据库完整性约束。"""
+    """数据库完整性约束冲突，驱动异常仅用于持久化层分类。"""
+
+    def __init__(
+        self,
+        error: DatabaseCode,
+        *,
+        driver_exception: Exception | None = None,
+        detail: str | None = None,
+    ) -> None:
+        super().__init__(error, detail=detail)
+
+        self.driver_exception = driver_exception
