@@ -63,6 +63,28 @@ async def test_read_contract(database: Database, value: CredentialValue) -> None
         assert await repo.get_for_use(info.id) == (StoredCredential(info.id, "api_key", value), 1)
 
 
+async def test_use_reads_source_and_revision_without_timestamps(database: Database) -> None:
+    """使用凭据只查询一次，改动元信息列不能扩大使用时读取的字段。"""
+    info = await _create(database, _SECRET)
+    async with database.transaction() as session:
+        connection = await session.connection()
+        sql: list[str] = []
+
+        def track(_conn: Connection, _cursor: object, statement: str, *_args: object) -> None:
+            sql.append(statement.lower())
+
+        event.listen(connection.sync_connection, "before_cursor_execute", track)
+        try:
+            result = await CredentialRepository(session).get_for_use(info.id)
+        finally:
+            event.remove(connection.sync_connection, "before_cursor_execute", track)
+
+    assert result == (StoredCredential(info.id, info.kind, _SECRET), info.revision)
+    (query,) = sql
+    assert query.count("revision") == query.count("sealed_secret") == 1
+    assert "created_at" not in query and "updated_at" not in query and "*" not in query
+
+
 async def test_writes_return_metadata_without_selecting_ciphertext(database: Database) -> None:
     async with database.transaction() as session:
         repo = CredentialRepository(session)

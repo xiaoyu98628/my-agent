@@ -1,6 +1,7 @@
 """验证 SQLite 引擎、PostgreSQL 连接参数及显式启用的 PostgreSQL 测试连接。"""
 
 import asyncio
+import logging
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -59,6 +60,23 @@ async def engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
         yield resource
     finally:
         await resource.dispose()
+
+
+async def test_pool_warning_forwarded_once_across_engines(
+    engine: AsyncEngine, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """多个引擎共享日志过滤规则，释放其中一个后其他池的日志仍需脱敏。"""
+    other = create_database_engine(DatabaseSettings(data_dir=tmp_path))
+    with caplog.at_level(logging.WARNING, logger="app.storage.engine"):
+        try:
+            engine.pool.logger.warning("private-pool-detail")
+            assert caplog.messages == ["database.pool_error"]
+        finally:
+            await other.dispose()
+
+        caplog.clear()
+        engine.pool.logger.warning("private-pool-detail")
+        assert caplog.messages == ["database.pool_error"]
 
 
 async def test_sqlite_opens_lazily(engine: AsyncEngine, tmp_path: Path) -> None:

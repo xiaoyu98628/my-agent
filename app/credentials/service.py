@@ -1,9 +1,7 @@
 """管理凭据元信息、来源变更和运行时解析。"""
 
-from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Literal
 from uuid import UUID, uuid7
 
 from pydantic import SecretStr
@@ -22,7 +20,7 @@ from app.credentials.types import (
     check_revision,
     encode_credential_kind,
 )
-from app.storage.database import Database
+from app.storage.database import Database, repository_transaction
 from app.storage.errors import DatabaseConstraintError
 from app.storage.versioning import MAX_REVISION
 
@@ -30,6 +28,18 @@ from app.storage.versioning import MAX_REVISION
 def _check_source(source: CredentialInput) -> None:
     if not isinstance(source, EnvReference | SecretStr):
         raise TypeError("凭据来源必须是 EnvReference 或 SecretStr")
+
+
+def _translate_delete(
+    exc: DatabaseConstraintError,
+) -> CredentialError | None:
+    """只将明确的凭据引用冲突转换为正在使用。"""
+    if is_credential_reference_error(exc):
+        return CredentialError(
+            CredentialCode.IN_USE,
+        )
+
+    return None
 
 
 class CredentialService:
@@ -54,7 +64,11 @@ class CredentialService:
         credential_id = uuid7()
         value = await self._prepare(credential_id, kind=kind, source=source)
 
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            CredentialRepository,
+            final_write=True,
+        ) as repo:
             return await repo.add(
                 credential_id,
                 kind=kind,
@@ -66,7 +80,10 @@ class CredentialService:
         """查询不含密文的凭据快照。"""
         check_id(credential_id)
 
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            CredentialRepository,
+        ) as repo:
             info = await repo.get_info(credential_id)
 
         if info is None:
@@ -94,7 +111,11 @@ class CredentialService:
         value = await self._prepare(current.id, kind=current.kind, source=source)
 
         # 等待密钥期间记录仍可能被修改，最终以数据库的条件更新为准。
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            CredentialRepository,
+            final_write=True,
+        ) as repo:
             saved = await repo.replace_source(
                 current,
                 value=value,
@@ -116,7 +137,11 @@ class CredentialService:
         check_id(credential_id)
         check_revision(expected_revision)
 
-        async with self._repository(operation="delete") as repo:
+        async with repository_transaction(
+            self._database,
+            CredentialRepository,
+            final_write=True,
+        ) as repo:
             deleted = await repo.delete(
                 credential_id,
                 expected_revision=expected_revision,
@@ -130,7 +155,10 @@ class CredentialService:
         check_id(credential_id)
         encode_credential_kind(expected_kind)
 
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            CredentialRepository,
+        ) as repo:
             snapshot = await repo.get_for_use(credential_id)
 
         if snapshot is None:
@@ -153,7 +181,10 @@ class CredentialService:
         return secret
 
     async def _snapshot(self, credential_id: UUID, expected_revision: int) -> CredentialInfo:
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            CredentialRepository,
+        ) as repo:
             current = await repo.get_info(credential_id)
 
         if current is None or current.revision != expected_revision:
@@ -187,23 +218,3 @@ class CredentialService:
             raise CredentialEnvUnavailableError(CredentialCode.ENV_EMPTY)
 
         return SecretStr(text)
-
-    @asynccontextmanager
-    async def _repository(
-        self,
-        *,
-        operation: Literal["other", "delete"] = "other",
-    ) -> AsyncGenerator[CredentialRepository]:
-        """管理凭据短事务，删除时识别外键引用冲突。"""
-        try:
-            async with self._database.transaction() as session:
-                yield CredentialRepository(session)
-
-        except DatabaseConstraintError as exc:
-            if operation != "delete":
-                raise
-
-            if not is_credential_reference_error(exc):
-                raise
-
-            raise CredentialError(CredentialCode.IN_USE) from exc

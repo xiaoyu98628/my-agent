@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal, get_args
 from uuid import UUID
 
-from app.storage.versioning import is_valid_revision
+from app.validation import make_revision_check, make_type_check
 from app.workspace.codes import WorkspaceCode
 from app.workspace.errors import WorkspaceValidationError
 
@@ -40,16 +40,18 @@ def check_name(name: str) -> None:
         raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
 
-def check_id(value: UUID) -> None:
-    """在调用数据库之前检查标识类型。"""
-    if not isinstance(value, UUID):
-        raise WorkspaceValidationError(WorkspaceCode.INVALID)
+check_id = make_type_check(
+    UUID,
+    lambda: WorkspaceValidationError(
+        WorkspaceCode.INVALID,
+    ),
+)
 
-
-def check_revision(value: int) -> None:
-    """只接受数据库 BIGINT 能表示的正整数，拒绝 bool 和隐式类型转换。"""
-    if not is_valid_revision(value):
-        raise WorkspaceValidationError(WorkspaceCode.INVALID)
+check_revision = make_revision_check(
+    lambda: WorkspaceValidationError(
+        WorkspaceCode.INVALID,
+    ),
+)
 
 
 @dataclass(frozen=True, slots=True)

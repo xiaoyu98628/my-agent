@@ -292,6 +292,54 @@ async def test_cancellation_disposes_engine(tmp_path: Path, disposed: list[Async
     assert len(disposed) == 1
 
 
+@pytest.mark.parametrize("failed", [False, True], ids=["normal", "business"])
+async def test_late_cancel_waits_for_database_disposal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: bool
+) -> None:
+    """释放过程不应被二次取消中断，先发生的业务异常优先。"""
+    closing, release = asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+    pending: list[AsyncEngine] = []
+    original = AsyncEngine.dispose
+    primary = ValueError("business")
+
+    async def delayed(engine: AsyncEngine) -> None:
+        calls.append("start")
+        pending.append(engine)
+        closing.set()
+        await release.wait()
+        await original(engine)
+        pending.remove(engine)
+        calls.append("done")
+
+    monkeypatch.setattr(AsyncEngine, "dispose", delayed)
+
+    async def run() -> None:
+        async with open_database(DatabaseSettings(data_dir=tmp_path)):
+            if failed:
+                raise primary
+
+    async with asyncio.timeout(5):
+        owner = asyncio.create_task(run())
+        try:
+            await closing.wait()
+            for reason in ("late", "again"):
+                owner.cancel(reason)
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+            (outcome,) = await asyncio.gather(owner, return_exceptions=True)
+            # 在测试任务内兜底，防止重复取消打断真实的 SQLite 连接清理。
+            for engine in pending:
+                await original(engine)
+
+    assert calls == ["start", "done"]
+    if failed:
+        assert outcome is primary
+    else:
+        assert isinstance(outcome, asyncio.CancelledError)
+
+
 @pytest.mark.parametrize("body_failed", [False, True])
 async def test_disposal_failure_keeps_primary_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, body_failed: bool

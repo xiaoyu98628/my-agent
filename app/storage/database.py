@@ -1,8 +1,9 @@
 """管理单个数据库的启动检查、事务入口和连接池释放。"""
 
+import asyncio
 import logging
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from socket import gaierror
 
@@ -21,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.config.database import DatabaseSettings
 from app.runtime.resources import (
-    acquire_in_thread,
+    open_in_thread,
     preserve_primary_error,
 )
 from app.storage.codes import DatabaseCode
@@ -105,6 +106,68 @@ class Database:
             ) from exc
 
 
+def _create_engine(settings: DatabaseSettings) -> AsyncEngine:
+    """只转换引擎构造阶段的已知异常。"""
+    try:
+        return create_database_engine(settings)
+
+    except PermissionError as exc:
+        raise DatabaseSetupError(
+            DatabaseCode.PERMISSION_DENIED,
+        ) from exc
+
+    except (
+        OSError,
+        ValueError,
+        ModuleNotFoundError,
+        NoSuchModuleError,
+    ) as exc:
+        raise DatabaseSetupError(
+            DatabaseCode.SETUP_FAILED,
+        ) from exc
+
+
+@asynccontextmanager
+async def _engine_scope(
+    engine: AsyncEngine,
+) -> AsyncGenerator[AsyncEngine]:
+    """释放数据库引擎，区分独立释放失败和已有业务异常。"""
+    failed = False
+
+    try:
+        yield engine
+
+    except BaseException:
+        failed = True
+        raise
+
+    finally:
+        try:
+            await engine.dispose()
+
+        except Exception as exc:
+            if failed:
+                # 原始异常继续传播，额外清理错误只记录安全诊断。
+                _logger.error(
+                    "database.dispose_failed",
+                    extra={
+                        "error_type": type(exc).__name__,
+                        "diagnostic": DatabaseCode.DISPOSE_FAILED,
+                    },
+                )
+
+            elif isinstance(
+                exc,
+                (*DRIVER_ERRORS, SQLAlchemyError),
+            ):
+                raise DatabaseOperationError(
+                    DatabaseCode.DISPOSE_FAILED,
+                ) from exc
+
+            else:
+                raise
+
+
 def _connection_code(exc: Exception) -> DatabaseCode:
     # 读取原始驱动异常进行分类，保留最外层 SQLAlchemy 异常作为 cause。
     if isinstance(exc, DBAPIError | EmulatedDBAPIException):
@@ -144,40 +207,73 @@ async def _check_connection(engine: AsyncEngine) -> None:
 
 
 @asynccontextmanager
-async def open_database(settings: DatabaseSettings) -> AsyncGenerator[Database]:
-    """检查连接后提供数据库资源，退出前调用方应先结束所有使用任务。"""
-    try:
-        engine = await acquire_in_thread(
-            lambda: create_database_engine(settings),
-            lambda engine: engine.dispose(),
-            name="database_engine",
-        )
-    except PermissionError as exc:
-        raise DatabaseSetupError(DatabaseCode.PERMISSION_DENIED) from exc
-    except (OSError, ValueError, ModuleNotFoundError, NoSuchModuleError) as exc:
-        raise DatabaseSetupError(DatabaseCode.SETUP_FAILED) from exc
-
-    try:
+async def open_database(
+    settings: DatabaseSettings,
+) -> AsyncGenerator[Database]:
+    """检查连接并提供数据库资源，退出前调用方应结束所有使用任务。"""
+    async with open_in_thread(
+        lambda: _create_engine(settings),
+        lambda engine: engine.dispose(),
+        manage=_engine_scope,
+        name="database_engine",
+    ) as engine:
         sessions = create_session_factory(engine)
+
         await _check_connection(engine)
+
         database = Database(sessions)
+
         try:
             yield database
+
         finally:
             database._closed = True
-    except BaseException:
-        # 保留启动、业务或取消异常，额外的清理故障单独记录。
-        try:
-            await engine.dispose()
-        except Exception as exc:
-            _logger.error(
-                "database.dispose_failed",
-                extra={"error_type": type(exc).__name__, "diagnostic": DatabaseCode.DISPOSE_FAILED},
+
+
+@asynccontextmanager
+async def repository_transaction[R](
+    database: Database,
+    factory: Callable[[AsyncSession], R],
+    *,
+    final_write: bool = False,
+    translate: Callable[
+        [DatabaseConstraintError],
+        Exception | None,
+    ]
+    | None = None,
+) -> AsyncGenerator[R]:
+    """管理仓储事务，保护最终写入的提交和资源释放。"""
+    try:
+        async with AsyncExitStack() as stack:
+            session = await stack.enter_async_context(
+                database.transaction(),
             )
 
-        raise
-    else:
-        try:
-            await engine.dispose()
-        except (*DRIVER_ERRORS, SQLAlchemyError) as exc:
-            raise DatabaseOperationError(DatabaseCode.DISPOSE_FAILED) from exc
+            yield factory(session)
+
+            if final_write:
+                # 提交前最后一次响应取消，仍然允许事务回滚。
+                await asyncio.sleep(0)
+
+                # 将事务退出责任完整转交给独立任务。
+                ending = asyncio.create_task(
+                    stack.pop_all().aclose(),
+                    name="database.commit",
+                )
+
+                while not ending.done():
+                    try:
+                        await asyncio.wait((ending,))
+                    except asyncio.CancelledError:
+                        # 提交已经开始，等待数据库给出实际结果。
+                        continue
+
+                ending.result()
+
+    except DatabaseConstraintError as exc:
+        mapped = translate(exc) if translate is not None else None
+
+        if mapped is None:
+            raise
+
+        raise mapped from exc

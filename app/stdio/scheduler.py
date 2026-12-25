@@ -6,7 +6,10 @@ import math
 from dataclasses import dataclass
 
 from app.errors.base import AppError
-from app.runtime.resources import wait_for_cleanup
+from app.runtime.resources import (
+    DEFAULT_CLEANUP_WARNING_SECONDS,
+    wait_for_cleanup,
+)
 from app.stdio.codes import RpcCode, StdioCode
 from app.stdio.protocol import (
     Handler,
@@ -17,7 +20,7 @@ from app.stdio.protocol import (
 
 _logger = logging.getLogger(__name__)
 
-_CLEANUP_WARNING_SECONDS = 10.0
+_CLEANUP_WARNING_SECONDS = DEFAULT_CLEANUP_WARNING_SECONDS
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -178,16 +181,23 @@ class Scheduler:
         for task in self.tasks:
             self._cancel(task, RpcCode.CANCELLED)
 
-    async def close(self, *, primary: BaseException | None = None) -> None:
-        """连接异常或宿主取消时等待清理，不再向失效的连接写入。"""
+    async def close(self) -> None:
+        """连接中止时取消并等待所有未完成的请求。"""
         self.cancel_all()
 
-        if self._pending:
-            for pending in self._pending.values():
-                pending.timer.cancel()
+        if not self._pending:
+            return
 
-            try:
-                joined = asyncio.gather(*self.tasks, return_exceptions=True)
-                await wait_for_cleanup(joined, primary=primary)
-            finally:
-                self._pending.clear()
+        for pending in self._pending.values():
+            pending.timer.cancel()
+
+        try:
+            joined = asyncio.gather(
+                *self.tasks,
+                return_exceptions=True,
+            )
+
+            await wait_for_cleanup(joined)
+
+        finally:
+            self._pending.clear()

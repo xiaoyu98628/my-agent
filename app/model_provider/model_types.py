@@ -13,19 +13,20 @@ from app.model_provider.compatibility import ParameterIssue, check_model_paramet
 from app.model_provider.errors import ModelValidationError
 from app.model_provider.parameters import ModelParameters
 from app.model_provider.provider_types import ProviderInfo
-from app.storage.versioning import is_valid_revision
+from app.validation import make_revision_check, make_type_check
 
+check_id = make_type_check(
+    UUID,
+    lambda: ModelValidationError(
+        ModelCode.INVALID,
+    ),
+)
 
-def check_id(value: UUID) -> None:
-    """在访问数据库前检查模型操作的标识。"""
-    if not isinstance(value, UUID):
-        raise ModelValidationError(ModelCode.INVALID)
-
-
-def check_revision(value: int) -> None:
-    """将非法版本转换为模型参数错误。"""
-    if not is_valid_revision(value):
-        raise ModelValidationError(ModelCode.INVALID)
+check_revision = make_revision_check(
+    lambda: ModelValidationError(
+        ModelCode.INVALID,
+    ),
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

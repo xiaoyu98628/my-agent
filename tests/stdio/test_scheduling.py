@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from collections.abc import Callable
+from contextvars import Context
 from io import BytesIO
 
 import pytest
@@ -186,6 +188,46 @@ async def test_stop_grace_expires_and_cleanup_precedes_ack(stop: bytes) -> None:
         assert await transport.receive() == {"jsonrpc": "2.0", "id": 9, "result": {}}
     assert transport.output.empty()
     assert transport.input.qsize() == 1
+
+
+@pytest.mark.parametrize("trailing", [request_line(3, "system.shutdown"), b""], ids=["second-shutdown", "eof"])
+async def test_shutdown_keeps_first_ack_and_one_grace_timer(trailing: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    """排空期间停止读取，后续关闭或 EOF 不能替换首次确认，也不能重置宽限期。"""
+    transport = Duplex()
+    limits = Limits(drain_timeout=17.0)
+    draining = asyncio.Event()
+    timers: list[asyncio.TimerHandle] = []
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+
+    def track_timer(
+        delay: float, callback: Callable[..., object], *args: object, context: Context | None = None
+    ) -> asyncio.TimerHandle:
+        timer = call_later(delay, callback, *args, context=context)
+        if delay == limits.drain_timeout:
+            timers.append(timer)
+            draining.set()
+        return timer
+
+    async def handle(request: Request) -> Result:
+        assert request.request_id == 1
+        # 让首个请求跨过关闭边界，避免空闲连接直接退出掩盖排空期间的额外读取。
+        await draining.wait()
+        return {"finished": True}
+
+    await transport.input.put(request_line(1))
+    await transport.input.put(request_line(2, "system.shutdown"))
+    await transport.input.put(trailing)
+    async with asyncio.timeout(3):
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "call_later", track_timer)
+            await serve(transport, handler=handle, limits=limits)
+
+    assert len(timers) == 1 and timers[0].cancelled()
+    assert transport.input.get_nowait() == trailing
+    assert transport.output.qsize() == 2
+    assert await transport.receive() == {"jsonrpc": "2.0", "id": 1, "result": {"finished": True}}
+    assert await transport.receive() == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
 
 async def test_control_messages_never_reach_dispatch() -> None:

@@ -1,9 +1,6 @@
 """管理模型配置，分步准备调用快照并按需授权。"""
 
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Literal
 from uuid import UUID, uuid7
 
 from app.credentials.service import CredentialService
@@ -22,13 +19,28 @@ from app.model_provider.parameters import ModelParameters
 from app.model_provider.persistence.constraints import model_constraint
 from app.model_provider.persistence.model_repository import ModelRepository
 from app.pagination import DEFAULT_PAGE_SIZE, is_valid_page_size
-from app.storage.database import Database
+from app.storage.database import Database, repository_transaction
 from app.storage.errors import DatabaseConstraintError
+from app.validation import make_type_check
+
+_check_config = make_type_check(
+    ModelInput,
+    lambda: ModelValidationError(
+        ModelCode.INVALID,
+    ),
+)
 
 
-def _check_config(config: ModelInput) -> None:
-    if not isinstance(config, ModelInput):
-        raise ModelValidationError(ModelCode.INVALID)
+def _translate_write_config(
+    exc: DatabaseConstraintError,
+) -> ModelError | None:
+    """翻译模型配置写入时的供应商引用和唯一性约束。"""
+    code = model_constraint(exc)
+
+    if code is None:
+        return None
+
+    return ModelError(code)
 
 
 class ModelService:
@@ -42,7 +54,12 @@ class ModelService:
         """创建模型，供应商停用时也允许维护模型配置。"""
         _check_config(config)
 
-        async with self._repository(operation="write_config") as repo:
+        async with repository_transaction(
+            self._database,
+            ModelRepository,
+            final_write=True,
+            translate=_translate_write_config,
+        ) as repo:
             return await repo.add(
                 uuid7(),
                 config=config,
@@ -53,7 +70,10 @@ class ModelService:
         """读取模型配置，不受启用状态限制。"""
         check_id(model_id)
 
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            ModelRepository,
+        ) as repo:
             info = await repo.get(model_id)
 
         if info is None:
@@ -82,7 +102,10 @@ class ModelService:
         if after_id is not None:
             check_id(after_id)
 
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            ModelRepository,
+        ) as repo:
             return await repo.list_after(
                 provider_id=provider_id,
                 selectable_only=selectable_only,
@@ -102,7 +125,12 @@ class ModelService:
         check_revision(expected_revision)
         _check_config(config)
 
-        async with self._repository(operation="write_config") as repo:
+        async with repository_transaction(
+            self._database,
+            ModelRepository,
+            final_write=True,
+            translate=_translate_write_config,
+        ) as repo:
             saved = await repo.update(
                 model_id,
                 config=config,
@@ -129,7 +157,11 @@ class ModelService:
         if not isinstance(enabled, bool):
             raise ModelValidationError(ModelCode.INVALID)
 
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            ModelRepository,
+            final_write=True,
+        ) as repo:
             saved = await repo.set_enabled(
                 model_id,
                 enabled=enabled,
@@ -147,7 +179,11 @@ class ModelService:
         check_id(model_id)
         check_revision(expected_revision)
 
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            ModelRepository,
+            final_write=True,
+        ) as repo:
             deleted = await repo.delete(model_id, expected_revision=expected_revision)
 
             if not deleted:
@@ -165,7 +201,10 @@ class ModelService:
         if overrides is not None and not isinstance(overrides, ModelParameters):
             raise ModelValidationError(ModelCode.INVALID)
 
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            ModelRepository,
+        ) as repo:
             snapshot = await repo.load_runtime(model_id)
 
         if snapshot is None:
@@ -218,30 +257,11 @@ class ModelService:
         return AuthorizedRuntime(prepared=prepared, auth=secret)
 
     async def _check_current(self, prepared: PreparedRuntime) -> None:
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            ModelRepository,
+        ) as repo:
             current = await repo.runtime_is_current(prepared.model, prepared.provider)
 
         if not current:
             raise ModelError(ModelCode.CONFLICT)
-
-    @asynccontextmanager
-    async def _repository(
-        self,
-        *,
-        operation: Literal["other", "write_config"] = "other",
-    ) -> AsyncGenerator[ModelRepository]:
-        """仅翻译完整模型配置写入产生的已知约束。"""
-        try:
-            async with self._database.transaction() as session:
-                yield ModelRepository(session)
-
-        except DatabaseConstraintError as exc:
-            if operation != "write_config":
-                raise
-
-            code = model_constraint(exc)
-
-            if code is None:
-                raise
-
-            raise ModelError(code) from exc

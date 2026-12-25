@@ -23,14 +23,20 @@ from app.storage.errors import DatabaseOperationError
 from app.storage.orm.reading import reading_rows
 from app.storage.versioning import MAX_REVISION
 
-# 创建、查询和替换共用同一份元信息列清单，避免 RETURNING 带回密文。
-_INFO_COLUMNS = (
-    Credential.id,
+# 凭据来源及解码所需的公共元信息。
+# 此处禁止包含 sealed_secret。
+_SOURCE_COLUMNS = (
     Credential.kind,
     Credential.source,
     Credential.env_name,
     Credential.key_id,
     Credential.format_version,
+)
+
+# 普通查询和写入返回的公开元信息。
+_INFO_COLUMNS = (
+    Credential.id,
+    *_SOURCE_COLUMNS,
     Credential.created_at,
     Credential.updated_at,
     Credential.revision,
@@ -213,11 +219,7 @@ class CredentialRepository:
     ) -> tuple[StoredCredential, int] | None:
         """在同一条查询中读取凭据来源、密文和记录版本。"""
         stmt = select(
-            Credential.kind,
-            Credential.source,
-            Credential.env_name,
-            Credential.key_id,
-            Credential.format_version,
+            *_SOURCE_COLUMNS,
             Credential.sealed_secret,
             Credential.revision,
         ).where(

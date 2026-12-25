@@ -10,6 +10,8 @@ from unittest.mock import patch
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy import event as sql_event
+from sqlalchemy.orm import Session
 
 from app.bootstrap import build
 from app.bootstrap.application import Application
@@ -163,6 +165,31 @@ async def rpc(application: Application) -> AsyncIterator[_Rpc]:
         await transport.input.put(b"")
         await asyncio.wait_for(task, timeout=10)
         assert transport.output.empty()
+
+
+async def test_group_create_keeps_result_when_cancel_arrives_after_commit(rpc: _Rpc, application: Application) -> None:
+    """数据库已经确认提交时，归还连接期间到达的取消不能抹掉创建回执。"""
+    committed = asyncio.Event()
+
+    def after_commit(_session: Session) -> None:
+        committed.set()
+        rpc.input.put_nowait(cancel_line(41))
+
+    # 只控制取消通知的到达时机，使用真实的调度器、事务提交和连接归还。
+    sql_event.listen(Session, "after_commit", after_commit)
+    try:
+        async with asyncio.timeout(10):
+            await rpc.input.put(request_line(41, "workspace.group.create", name="提交后取消"))
+            response = await rpc.receive()
+    finally:
+        sql_event.remove(Session, "after_commit", after_commit)
+
+    assert committed.is_set()
+    (group,) = await application.workspaces.list_groups(limit=2)
+    assert group.name == "提交后取消"
+    assert response["id"] == 41 and "result" in response, response
+    result = response["result"]
+    assert isinstance(result, dict) and result["id"] == str(group.id) and result["revision"] == group.revision
 
 
 async def test_group_create_does_not_commit_an_unreportable_result(rpc: _Rpc, application: Application) -> None:

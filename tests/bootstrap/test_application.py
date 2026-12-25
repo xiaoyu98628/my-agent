@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 from typing import Never
 from unittest.mock import Mock
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 import httpx
 import pytest
@@ -17,13 +17,17 @@ from app.bootstrap.application import Application
 from app.config.database import DatabaseSettings
 from app.config.settings import Settings
 from app.credentials.codes import CredentialCode
-from app.credentials.errors import CredentialEnvUnavailableError, CredentialKeyNotFoundError
+from app.credentials.errors import CredentialEnvUnavailableError, CredentialKeyNotFoundError, CredentialValidationError
 from app.credentials.key_store import SystemKeyStore
 from app.credentials.types import EnvReference
+from app.model_provider.codes import ModelCode, ProviderCode
+from app.model_provider.errors import ModelValidationError, ProviderValidationError
 from app.runtime.codes import RuntimeCode
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.errors import DatabaseError
+from app.workspace.codes import WorkspaceCode
+from app.workspace.errors import WorkspaceValidationError
 from app.workspace.types import WorkspaceInput
 from tests.credentials.memory_keyring import MemoryKeyring
 
@@ -182,6 +186,99 @@ async def test_cancel_during_pool_construction_closes_completed_pool(
         assert isinstance(outcome, asyncio.CancelledError)
         assert await asyncio.to_thread(built.wait, 2)
         assert closes == [pool]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uid", [None, "01900000-0000-7000-8000-000000000001"])
+async def test_services_keep_domain_validation_before_io(settings: Settings, uid: UUID) -> None:
+    """协议可解析字符串 UUID，直接调用服务时仍必须携带 UUID 对象。"""
+    async with build.open_application(settings, environment={}) as app:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Database, "transaction", Mock(side_effect=AssertionError("非法参数不应开始事务")))
+            with pytest.raises(WorkspaceValidationError) as workspace:
+                await app.workspaces.get(uid)
+            with pytest.raises(CredentialValidationError) as credential:
+                await app.credentials.get_info(uid)
+            with pytest.raises(ProviderValidationError) as provider:
+                await app.providers.get(uid)
+            with pytest.raises(ModelValidationError) as model:
+                await app.models.get(uid)
+
+    assert workspace.value.error is WorkspaceCode.INVALID
+    assert credential.value.error is CredentialCode.ID_INVALID
+    assert provider.value.error is ProviderCode.INVALID
+    assert model.value.error is ModelCode.INVALID
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_entering_pool_closes_it_once(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """已构造的连接池尚未完成进入，此时取消仍要释放它。"""
+    entering = asyncio.Event()
+    calls: list[str] = []
+
+    class Pool(httpx.AsyncBaseTransport):
+        async def __aenter__(self) -> Pool:
+            entering.set()
+            await asyncio.Event().wait()
+            return self
+
+        async def aclose(self) -> None:
+            calls.append("close")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda *, trust_env: Pool())
+
+    async def start() -> None:
+        async with build.open_application(settings, environment={}):
+            pytest.fail("取消后不应交出应用")
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        owner = group.create_task(start())
+        await entering.wait()
+        owner.cancel()
+
+    assert owner.cancelled()
+    assert calls == ["close"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True], ids=["normal", "business"])
+async def test_pool_close_waits_through_late_cancellation(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, failed: bool
+) -> None:
+    """直接使用应用上下文时，清理不应依赖进程入口额外提供的保护。"""
+    closing, release = asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+    primary = ValueError("business")
+
+    class Pool(httpx.AsyncBaseTransport):
+        async def aclose(self) -> None:
+            calls.append("start")
+            closing.set()
+            await release.wait()
+            calls.append("done")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda *, trust_env: Pool())
+
+    async def run() -> None:
+        async with build.open_application(settings, environment={}):
+            if failed:
+                raise primary
+
+    async with asyncio.timeout(5):
+        owner = asyncio.create_task(run())
+        try:
+            await closing.wait()
+            owner.cancel("late")
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            (outcome,) = await asyncio.gather(owner, return_exceptions=True)
+
+    assert calls == ["start", "done"]
+    if failed:
+        assert outcome is primary
+    else:
+        assert isinstance(outcome, asyncio.CancelledError)
 
 
 @pytest.mark.asyncio

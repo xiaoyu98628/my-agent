@@ -9,19 +9,20 @@ from pydantic import SecretStr
 
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialValidationError
-from app.storage.versioning import is_valid_revision
+from app.validation import make_revision_check, make_type_check
 
+check_id = make_type_check(
+    UUID,
+    lambda: CredentialValidationError(
+        CredentialCode.ID_INVALID,
+    ),
+)
 
-def check_id(value: UUID) -> None:
-    """在访问数据库前校验凭据标识。"""
-    if not isinstance(value, UUID):
-        raise CredentialValidationError(CredentialCode.ID_INVALID)
-
-
-def check_revision(value: int) -> None:
-    """只接受 BIGINT 能表示的正整数，拒绝 bool 和隐式类型转换。"""
-    if not is_valid_revision(value):
-        raise CredentialValidationError(CredentialCode.REVISION_INVALID)
+check_revision = make_revision_check(
+    lambda: CredentialValidationError(
+        CredentialCode.REVISION_INVALID,
+    ),
+)
 
 
 def _encode_name(value: str, code: CredentialCode) -> bytes:

@@ -1,9 +1,6 @@
 """管理供应商连接、认证引用和启用状态，不解析密钥或访问远端。"""
 
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Literal
 from uuid import UUID, uuid7
 
 from app.credentials.codes import CredentialCode
@@ -15,14 +12,47 @@ from app.model_provider.persistence.constraints import provider_constraint
 from app.model_provider.persistence.provider_repository import ProviderRepository
 from app.model_provider.provider_types import ProviderInfo, ProviderInput, ProviderPage, check_id, check_revision
 from app.pagination import DEFAULT_PAGE_SIZE, is_valid_page_size
-from app.storage.database import Database
+from app.storage.database import Database, repository_transaction
 from app.storage.errors import DatabaseConstraintError
 from app.storage.versioning import MAX_REVISION
+from app.validation import make_type_check
+
+_check_config = make_type_check(
+    ProviderInput,
+    lambda: ProviderValidationError(
+        ProviderCode.INVALID,
+    ),
+)
 
 
-def _check_config(config: ProviderInput) -> None:
-    if not isinstance(config, ProviderInput):
-        raise ProviderValidationError(ProviderCode.INVALID)
+def _translate_write_config(
+    exc: DatabaseConstraintError,
+) -> ProviderError | None:
+    """翻译供应商配置写入时的凭据关联约束。"""
+    code = provider_constraint(
+        exc,
+        deleting=False,
+    )
+
+    if code is None:
+        return None
+
+    return ProviderError(code)
+
+
+def _translate_delete(
+    exc: DatabaseConstraintError,
+) -> ProviderError | None:
+    """翻译删除供应商时的模型引用约束。"""
+    code = provider_constraint(
+        exc,
+        deleting=True,
+    )
+
+    if code is None:
+        return None
+
+    return ProviderError(code)
 
 
 class ProviderService:
@@ -37,7 +67,12 @@ class ProviderService:
         _check_config(config)
         await self._check_credential(config)
 
-        async with self._repository(operation="write_config") as repo:
+        async with repository_transaction(
+            self._database,
+            ProviderRepository,
+            final_write=True,
+            translate=_translate_write_config,
+        ) as repo:
             return await repo.add(
                 uuid7(),
                 config=config,
@@ -48,7 +83,10 @@ class ProviderService:
         """查询可用于编辑的完整配置快照。"""
         check_id(provider_id)
 
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            ProviderRepository,
+        ) as repo:
             info = await repo.get(provider_id)
 
         if info is None:
@@ -69,7 +107,10 @@ class ProviderService:
         if after_id is not None:
             check_id(after_id)
 
-        async with self._repository() as repo:
+        async with repository_transaction(
+            self._database,
+            ProviderRepository,
+        ) as repo:
             return await repo.list_after(
                 after_id=after_id,
                 limit=limit,
@@ -92,7 +133,12 @@ class ProviderService:
 
         await self._check_credential(config)
 
-        async with self._repository(operation="write_config") as repo:
+        async with repository_transaction(
+            self._database,
+            ProviderRepository,
+            final_write=True,
+            translate=_translate_write_config,
+        ) as repo:
             saved = await repo.update(
                 provider_id,
                 config=config,
@@ -110,7 +156,12 @@ class ProviderService:
         check_id(provider_id)
         check_revision(expected_revision)
 
-        async with self._repository(operation="delete") as repo:
+        async with repository_transaction(
+            self._database,
+            ProviderRepository,
+            final_write=True,
+            translate=_translate_delete,
+        ) as repo:
             deleted = await repo.delete(provider_id, expected_revision=expected_revision)
 
             if not deleted:
@@ -131,32 +182,3 @@ class ProviderService:
 
         if info.kind != "api_key":
             raise ProviderError(ProviderCode.CREDENTIAL_KIND_MISMATCH)
-
-    @asynccontextmanager
-    async def _repository(
-        self,
-        *,
-        operation: Literal[
-            "other",
-            "write_config",
-            "delete",
-        ] = "other",
-    ) -> AsyncGenerator[ProviderRepository]:
-        """根据供应商配置写入或删除操作翻译数据库约束。"""
-        try:
-            async with self._database.transaction() as session:
-                yield ProviderRepository(session)
-
-        except DatabaseConstraintError as exc:
-            if operation == "other":
-                raise
-
-            code = provider_constraint(
-                exc,
-                deleting=operation == "delete",
-            )
-
-            if code is None:
-                raise
-
-            raise ProviderError(code) from exc

@@ -19,7 +19,7 @@ from app.model_provider.model_service import ModelService
 from app.model_provider.provider_service import ProviderService
 from app.runtime.paths import default_config_file
 from app.runtime.resources import (
-    acquire_in_thread,
+    open_in_thread,
     preserve_primary_error,
 )
 from app.storage.database import Database, open_database
@@ -94,10 +94,12 @@ async def open_application(
     *,
     environment: Mapping[str, str],
 ) -> AsyncGenerator[Application]:
-    """迁移完成后装配服务，装配失败或使用结束时释放连接池和数据库。"""
+    """装配应用服务，退出时先释放 HTTP 连接池，再释放数据库。"""
     async with open_application_database(settings.database) as database:
-        # 主密钥索引属于本机数据目录，与数据库类型和位置无关。
-        key_store = SystemKeyStore(data_dir=settings.config_file.parent)
+        key_store = SystemKeyStore(
+            data_dir=settings.config_file.parent,
+        )
+
         cipher = CredentialCipher(key_store)
 
         credentials = CredentialService(
@@ -109,16 +111,19 @@ async def open_application(
         providers = ProviderService(database, credentials)
         models = ModelService(database, credentials)
 
-        # TLS 初始化会读取证书文件。应用共享连接池，每次调用独立解析模型和凭据。
-        pool = await acquire_in_thread(
+        # TLS 初始化可能读取证书文件，在线程中完成构造。
+        # HTTP 连接池属于整个应用，各次推理只持有独立响应。
+        async with open_in_thread(
             lambda: httpx.AsyncHTTPTransport(
                 trust_env=False,
             ),
             lambda pool: pool.aclose(),
+            manage=lambda pool: preserve_primary_error(
+                pool,
+                name="HTTP 连接池",
+            ),
             name="http_pool",
-        )
-
-        async with preserve_primary_error(pool, name="HTTP 连接池"):
+        ) as pool:
             yield Application(
                 name=settings.app.name,
                 credentials=credentials,

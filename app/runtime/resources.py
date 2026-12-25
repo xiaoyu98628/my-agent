@@ -11,7 +11,9 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 _logger = logging.getLogger(__name__)
 
-_CLEANUP_WARNING_SECONDS = 10.0
+DEFAULT_CLEANUP_WARNING_SECONDS = 10.0
+
+_CLEANUP_WARNING_SECONDS = DEFAULT_CLEANUP_WARNING_SECONDS
 
 
 @asynccontextmanager
@@ -124,24 +126,20 @@ async def wait_for_resource_cleanup[T](
         warning.cancel()
 
 
-async def acquire_in_thread[T](
+async def _acquire_in_thread[T](
     factory: Callable[[], T],
     release: Callable[[T], Awaitable[None]],
     *,
     name: str,
 ) -> T:
-    """在线程中构造资源。
-
-    调用方取消时，等待工作线程完成构造，
-    并释放尚未交付给调用方的资源。
-    """
+    """在线程中构造资源，取消时回收尚未交付的资源。"""
     worker = asyncio.create_task(
         asyncio.to_thread(factory),
         name=f"{name}.acquire",
     )
 
     try:
-        # 只取消等待操作，避免取消负责接收线程结果的任务。
+        # 取消等待动作时，工作任务仍负责接收线程返回的资源。
         await asyncio.wait((worker,))
 
     except asyncio.CancelledError as primary:
@@ -164,3 +162,78 @@ async def acquire_in_thread[T](
         raise
 
     return worker.result()
+
+
+@asynccontextmanager
+async def open_in_thread[T](
+    factory: Callable[[], T],
+    abandon: Callable[[T], Awaitable[None]],
+    *,
+    manage: Callable[[T], AbstractAsyncContextManager[T]],
+    name: str,
+) -> AsyncGenerator[T]:
+    """管理在线程中构造、允许跨任务关闭的资源。
+
+    abandon 负责回收尚未成功进入上下文的资源。
+    manage 负责进入成功后的完整生命周期。
+
+    仅适用于不会主动抑制业务异常的资源上下文。
+    """
+    resource = await _acquire_in_thread(
+        factory,
+        abandon,
+        name=name,
+    )
+
+    async def discard() -> None:
+        await abandon(resource)
+
+    try:
+        scope = manage(resource)
+        value = await scope.__aenter__()
+
+    except BaseException as exc:
+        # 进入上下文失败时，Python 不会自动调用 __aexit__。
+        # 此时资源已经构造完成，需要由当前持有者主动回收。
+        closing = asyncio.create_task(
+            discard(),
+            name=f"{name}.discard",
+        )
+
+        await wait_for_cleanup(
+            closing,
+            primary=exc,
+        )
+
+        raise
+
+    primary: BaseException | None = None
+
+    async def finish() -> None:
+        if primary is None:
+            await scope.__aexit__(None, None, None)
+        else:
+            await scope.__aexit__(
+                type(primary),
+                primary,
+                primary.__traceback__,
+            )
+
+    try:
+        yield value
+
+    except BaseException as exc:
+        primary = exc
+        raise
+
+    finally:
+        # 应用入口统一记录慢退出，这里保护实际的资源释放操作。
+        closing = asyncio.create_task(
+            finish(),
+            name=f"{name}.close",
+        )
+
+        await wait_for_cleanup(
+            closing,
+            primary=primary,
+        )

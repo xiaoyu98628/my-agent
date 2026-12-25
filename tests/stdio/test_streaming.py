@@ -35,6 +35,43 @@ class _BlockedOutput(Duplex):
         await super().write_line(payload)
 
 
+async def test_busy_reply_holds_id_until_delivery_then_allows_reuse() -> None:
+    """阻塞中的拒绝响应占用 ID，重复请求不能覆盖它，写完后 ID 可以复用。"""
+    transport = _BlockedOutput()
+    cancelled = asyncio.Event()
+    calls = []
+
+    async def handle(request: Request) -> Result:
+        calls.append(request.request_id)
+        if request.request_id == 1:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        return {}
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        group.create_task(serve(transport, handler=handle, limits=Limits(max_in_flight=1)))
+        await transport.input.put(request_line(1))
+        await transport.input.put(request_line(2))
+        await transport.started.wait()
+        await transport.input.put(request_line(2))
+        await transport.input.put(cancel_line(1))
+        await cancelled.wait()
+        transport.release.set()
+        frames = [await transport.receive() for _ in range(3)]
+        assert [frame["id"] for frame in frames] == [2, None, 1]
+        for frame, code in zip(frames, (-32001, -32600, -32002), strict=True):
+            error = frame["error"]
+            assert isinstance(error, dict) and error["code"] == code
+        await transport.input.put(request_line(2))
+        await transport.input.put(b"")
+
+    assert calls == [1, 2]
+    assert await transport.receive() == {"jsonrpc": "2.0", "id": 2, "result": {}}
+    assert transport.output.empty()
+
+
 @pytest.mark.parametrize("mode", ["delta", "result"])
 async def test_cancel_behind_ordinary_requests_during_blocked_output(mode: str) -> None:
     transport = _BlockedOutput()

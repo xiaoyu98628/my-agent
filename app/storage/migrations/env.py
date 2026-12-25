@@ -1,6 +1,8 @@
 """配置应用数据库的 Alembic 离线和异步在线迁移环境。"""
 
 import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from logging.config import fileConfig
 from typing import Literal
 
@@ -8,12 +10,13 @@ from alembic import command, context
 from alembic.autogenerate.api import AutogenContext
 from alembic.util import CommandError
 from sqlalchemy.engine import Connection
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings, PostgreSQLSettings
 from app.config.settings import Settings
 from app.runtime.resources import (
-    acquire_in_thread,
+    open_in_thread,
     preserve_primary_error,
 )
 from app.storage.engine import create_database_engine
@@ -98,20 +101,41 @@ def _requires_migration_lock() -> bool:
             return True
 
 
-async def run_async_migrations(database: DatabaseSettings) -> None:
-    """创建本次命令专用的引擎，迁移结束后释放。"""
-    engine = await acquire_in_thread(
+@asynccontextmanager
+async def _migration_engine(
+    engine: AsyncEngine,
+) -> AsyncGenerator[AsyncEngine]:
+    """释放独立迁移命令创建的数据库引擎。"""
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+async def run_async_migrations(
+    database: DatabaseSettings,
+) -> None:
+    """创建迁移专用引擎，在事务结束后释放全部资源。"""
+    async with open_in_thread(
         lambda: create_database_engine(database),
         lambda engine: engine.dispose(),
+        manage=lambda engine: preserve_primary_error(
+            _migration_engine(engine),
+            name="迁移引擎",
+        ),
         name="database_engine",
-    )
-
-    try:
+    ) as engine:
         sessions = create_session_factory(engine)
 
         async with (
-            preserve_primary_error(sessions(), name="数据库会话") as session,
-            preserve_primary_error(session.begin(), name="数据库事务"),
+            preserve_primary_error(
+                sessions(),
+                name="数据库会话",
+            ) as session,
+            preserve_primary_error(
+                session.begin(),
+                name="数据库事务",
+            ),
         ):
             if _requires_migration_lock():
                 connection = await acquire_migration_connection(session)
@@ -119,17 +143,6 @@ async def run_async_migrations(database: DatabaseSettings) -> None:
                 connection = await session.connection()
 
             await connection.run_sync(do_run_migrations)
-
-    except BaseException as exc:
-        try:
-            await engine.dispose()
-        except Exception as cleanup:
-            exc.add_note(f"释放迁移引擎失败（{type(cleanup).__name__}）")
-
-        raise
-
-    else:
-        await engine.dispose()
 
 
 def run_migrations_online() -> None:
