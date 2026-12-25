@@ -141,6 +141,7 @@ class CredentialService:
             self._database,
             CredentialRepository,
             final_write=True,
+            translate=_translate_delete,
         ) as repo:
             deleted = await repo.delete(
                 credential_id,
