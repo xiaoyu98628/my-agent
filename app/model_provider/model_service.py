@@ -21,14 +21,12 @@ from app.model_provider.persistence.model_repository import ModelRepository
 from app.pagination import DEFAULT_PAGE_SIZE, is_valid_page_size
 from app.storage.database import Database, repository_transaction
 from app.storage.errors import DatabaseConstraintError
-from app.validation import make_type_check
+from app.validation import MAX_DISPLAY_NAME_CHARS
 
-_check_config = make_type_check(
-    ModelInput,
-    lambda: ModelValidationError(
-        ModelCode.INVALID,
-    ),
-)
+
+def _check_config(config: ModelInput) -> None:
+    if not isinstance(config, ModelInput) or len(config.display_name) > MAX_DISPLAY_NAME_CHARS:
+        raise ModelValidationError(ModelCode.INVALID)
 
 
 def _translate_write_config(

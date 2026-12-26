@@ -193,7 +193,7 @@ async def test_group_create_keeps_result_when_cancel_arrives_after_commit(rpc: _
 
 
 async def test_group_create_does_not_commit_an_unreportable_result(rpc: _Rpc, application: Application) -> None:
-    """合法 UTF-8 输入可能在响应转义后超限，失败时不能遗留客户端无法定位的分组。"""
+    """即使未超出输入字节限制，超长名称也必须在写入前被拒绝。"""
     name = "组" * 180_000
     request = {"jsonrpc": "2.0", "id": 1, "method": "workspace.group.create", "params": {"name": name}}
     line = (json.dumps(request, ensure_ascii=False) + "\n").encode()
@@ -204,16 +204,41 @@ async def test_group_create_does_not_commit_an_unreportable_result(rpc: _Rpc, ap
         page = await rpc.call("workspace.group.list", limit=1)
         groups = await application.workspaces.list_groups(limit=1)
 
-    assert response["id"] == 1
-    if "error" in response:
-        count = len(groups)
-        assert count == 0, f"创建报错但已有分组，创建和查询分别返回 {response['error']}、{page.get('error')}"
-        assert page["result"] == {"items": []}
-    else:
-        (group,) = groups
-        result = response["result"]
-        assert isinstance(result, dict) and result["id"] == str(group.id)
-        assert page["result"] == {"items": [result]}
+    assert response == {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "Invalid params"}}
+    assert not groups
+    assert page["result"] == {"items": []}
+
+
+async def test_model_create_rejects_unreportable_config_before_writing(rpc: _Rpc, application: Application) -> None:
+    """使用不受显示名称限制的字段验证响应转义预算仍然在写入前生效。"""
+    provider = await rpc.result("provider.create", config={**_CONFIG, "auth_type": "none"})
+    config = {**_MODEL, "provider_id": provider["id"], "remote_model_id": "模" * 180_000}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "model.create", "params": {"config": config}}
+    line = (json.dumps(request, ensure_ascii=False) + "\n").encode()
+    assert len(line) <= MAX_LINE_BYTES
+    assert len(json.dumps(config, ensure_ascii=True)) > protocol.MAX_OUTPUT_BYTES
+
+    with patch.object(application.models, "create", wraps=application.models.create) as create:
+        await rpc.input.put(line)
+        response = await asyncio.wait_for(rpc.receive(), timeout=10)
+        create.assert_not_called()
+    assert response == {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "Invalid params"}}
+    assert await rpc.result("model.list") == {"items": [], "next_after_id": None}
+
+
+async def test_group_list_can_retry_with_smaller_pages_after_output_limit(
+    rpc: _Rpc, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = await rpc.result("workspace.group.create", name="分组一")
+    second = await rpc.result("workspace.group.create", name="分组二")
+
+    # 每条记录单独能返回，合并后超出一行的字节预算。拒绝整页，允许客户端缩小分页重试。
+    page = protocol.encode_response(0, {"items": [first, second]})
+    monkeypatch.setattr(protocol, "MAX_OUTPUT_BYTES", len(page) - 1)
+    reply = await rpc.call("workspace.group.list")
+    assert reply == {"jsonrpc": "2.0", "id": 0, "error": {"code": -32005, "message": "Output limit exceeded"}}
+    assert await rpc.result("workspace.group.list", limit=1) == {"items": [first]}
+    assert await rpc.result("workspace.group.list", limit=1, after_id=first["id"]) == {"items": [second]}
 
 
 async def test_group_and_workspace_revision(rpc: _Rpc) -> None:

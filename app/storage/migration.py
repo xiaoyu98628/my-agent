@@ -117,9 +117,9 @@ def _ensure_schema(
 async def ensure_database_schema(
     database: Database,
     *,
-    metadata: MetaData | None = None,
+    metadata: MetaData,
 ) -> None:
-    """在业务服务启动前准备数据库，失败时回滚本次迁移。"""
+    """在同一事务中完成迁移和必要表列检查，失败时回滚。"""
     history = await load_migration_history()
 
     async with database.transaction() as session:
@@ -130,8 +130,7 @@ async def ensure_database_schema(
             history,
         )
 
-        if metadata is not None:
-            await connection.run_sync(
-                require_application_columns,
-                metadata,
-            )
+        await connection.run_sync(
+            require_application_columns,
+            metadata,
+        )

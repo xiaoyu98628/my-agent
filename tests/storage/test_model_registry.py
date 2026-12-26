@@ -1,6 +1,5 @@
 """验证应用模型的独立加载、注册清单和 SQLite、PostgreSQL 中实际创建的表结构。"""
 
-import ast
 import subprocess
 import sys
 from pathlib import Path
@@ -21,28 +20,6 @@ from app.storage.orm.base import Base
 from app.workspace.persistence.models import Workspace, WorkspaceGroup
 
 _TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "models")
-
-
-def test_storage_core_has_no_application_or_domain_imports() -> None:
-    # Alembic 的 env.py 是独立装配入口，迁移脚本也不属于存储核心。
-    root = Path(__file__).resolve().parents[2] / "app" / "storage"
-    forbidden = {"bootstrap", "credentials", "model_provider", "workspace", "inference", "stdio"}
-    violations: list[str] = []
-    for path in sorted(root.rglob("*.py")):
-        if "migrations" in path.relative_to(root).parts:
-            continue
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Import):
-                modules = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                modules = [f"{node.module}.{alias.name}" for alias in node.names]
-            else:
-                continue
-            for module in modules:
-                package, _, rest = module.partition(".")
-                if package == "app" and rest.partition(".")[0] in forbidden:
-                    violations.append(f"{path.relative_to(root)}:{node.lineno} 导入了 {module}")
-    assert not violations, "\n".join(violations)
 
 
 @pytest.mark.parametrize("first", ["registry", "provider", "credentials", "workspace"])

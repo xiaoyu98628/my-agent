@@ -2,7 +2,10 @@
 
 from collections.abc import Callable
 
-from app.storage.versioning import is_valid_revision
+from app.versioning import is_valid_revision
+
+# 仅限制新写入的显示名称，保留历史记录的读取能力。
+MAX_DISPLAY_NAME_CHARS = 256
 
 
 def make_type_check[T](

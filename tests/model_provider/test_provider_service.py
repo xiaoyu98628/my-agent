@@ -53,6 +53,26 @@ def providers(database: Database, credentials: CredentialService) -> ProviderSer
     return ProviderService(database, credentials)
 
 
+@pytest.mark.asyncio
+async def test_provider_name_write_limit_preserves_legacy_reads(database: Database, providers: ProviderService) -> None:
+    config = replace(_DRAFT, name="源" * 256)
+    legacy = replace(config, name=config.name + "字")
+    with pytest.raises(ProviderValidationError) as creating:
+        await providers.create(legacy)
+    assert creating.value.error is ProviderCode.INVALID
+    item = await providers.create(config)
+    with pytest.raises(ProviderValidationError) as updating:
+        await providers.update(item.id, config=legacy, expected_revision=item.revision)
+    assert updating.value.error is ProviderCode.INVALID
+    assert (await providers.list_providers()).items == (item,)
+
+    async with database.transaction() as session:
+        await session.execute(update(Provider).where(Provider.id == item.id).values(name=legacy.name))
+    assert (await providers.get(item.id)).config == legacy
+    saved = await providers.update(item.id, config=config, expected_revision=item.revision)
+    assert saved.config == config and saved.revision == item.revision + 1
+
+
 @pytest.mark.parametrize(
     "url",
     [

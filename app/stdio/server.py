@@ -8,9 +8,9 @@ from dataclasses import dataclass, replace
 from app.runtime.resources import wait_for_cleanup
 from app.stdio.codes import RpcCode, StdioCode
 from app.stdio.errors import StdioError
-from app.stdio.methods import ControlMethod
 from app.stdio.protocol import (
     MAX_OUTPUT_BYTES,
+    ControlMethod,
     Handler,
     Request,
     RequestId,

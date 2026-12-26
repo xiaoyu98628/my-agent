@@ -20,6 +20,8 @@ from app.stdio.codes import RpcCode, StdioCode
 from app.stdio.errors import StdioError
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseConnectionError, DatabaseError
+from app.workspace.codes import WorkspaceCode
+from app.workspace.errors import WorkspaceError, WorkspaceValidationError
 
 
 def test_application_codes_are_unique_and_complete() -> None:
@@ -32,6 +34,7 @@ def test_application_codes_are_unique_and_complete() -> None:
         ProviderCode,
         ModelCode,
         InferenceCode,
+        WorkspaceCode,
         StdioCode,
     ):
         # 枚举迭代会跳过别名，同一个错误码不能通过别名重复定义。
@@ -52,6 +55,8 @@ def test_application_codes_are_unique_and_complete() -> None:
         (InferenceError, RuntimeError, ModelCode.INVALID),
         (ModelError, RuntimeError, ProviderCode.NOT_FOUND),
         (ModelValidationError, ValueError, ProviderCode.INVALID),
+        (WorkspaceError, RuntimeError, ModelCode.INVALID),
+        (WorkspaceValidationError, ValueError, ProviderCode.INVALID),
         (DatabaseError, RuntimeError, RuntimeCode.HOME),
         (StdioError, Exception, RpcCode.INTERNAL_ERROR),
         (DataDirError, ValueError, ConfigCode.DATA_DIR),

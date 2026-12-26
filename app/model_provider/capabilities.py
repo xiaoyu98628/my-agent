@@ -2,17 +2,13 @@
 
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BeforeValidator, Field, model_validator
+
+from app.model_provider.schema import ModelSchema, ReasoningEffort, as_tuple
 
 type Modality = Literal["text", "image", "audio", "video", "file"]
-type _Effort = Annotated[str, Field(pattern=r"^[^\s\x00-\x1f\x7f-\x9f]+$")]
 type _Probability = Annotated[float, Field(ge=0, le=1)]
 type _TopK = Annotated[int, Field(ge=0)]
-
-
-def _as_tuple(value: object) -> object:
-    # ORM 将 JSON 数组读成 list，业务对象使用不可变的 tuple。
-    return tuple(value) if isinstance(value, list) else value
 
 
 def _unique(items: tuple[str, ...]) -> tuple[str, ...]:
@@ -21,25 +17,15 @@ def _unique(items: tuple[str, ...]) -> tuple[str, ...]:
     return items
 
 
-type _Choices[T: str] = Annotated[tuple[T, ...], BeforeValidator(_as_tuple), AfterValidator(_unique)]
+type _Choices[T: str] = Annotated[tuple[T, ...], BeforeValidator(as_tuple), AfterValidator(_unique)]
 type _Modalities = Annotated[_Choices[Modality], Field(min_length=1)]
 
 
-class _Capability(BaseModel):
-    model_config = ConfigDict(
-        strict=True,
-        extra="forbid",
-        frozen=True,
-        allow_inf_nan=False,
-        hide_input_in_errors=True,
-    )
-
-
-class ReasoningCapabilities(_Capability):
+class ReasoningCapabilities(ModelSchema):
     """描述推理能力、可选的远端等级标识和预算支持情况。"""
 
     supported: bool
-    efforts: _Choices[_Effort] | None = None
+    efforts: _Choices[ReasoningEffort] | None = None
     supports_budget: bool | None = None
 
     @model_validator(mode="after")
@@ -50,7 +36,7 @@ class ReasoningCapabilities(_Capability):
         return self
 
 
-class ParameterLimits[T: int | float](_Capability):
+class ParameterLimits[T: int | float](ModelSchema):
     """描述一个采样参数的支持状态和已知的闭区间边界。"""
 
     supported: bool
@@ -67,7 +53,7 @@ class ParameterLimits[T: int | float](_Capability):
         return self
 
 
-class SamplingCapabilities(_Capability):
+class SamplingCapabilities(ModelSchema):
     """描述模型对各采样参数的支持情况。"""
 
     temperature: ParameterLimits[float] | None = None
@@ -78,7 +64,7 @@ class SamplingCapabilities(_Capability):
     seed: ParameterLimits[int] | None = None
 
 
-class ModelCapabilities(_Capability):
+class ModelCapabilities(ModelSchema):
     """描述当前连接下模型的已知能力，缺失的可选字段表示未知。"""
 
     version: int = Field(ge=1, le=1)

@@ -19,7 +19,7 @@ from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings, SQLiteSettings
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
-from app.storage.errors import DatabaseMigrationError, DatabaseOperationError, DatabaseSchemaError
+from app.storage.errors import DatabaseError, DatabaseMigrationError, DatabaseOperationError, DatabaseSchemaError
 from app.storage.migration import acquire_migration_connection, ensure_database_schema
 from app.storage.schema import load_migration_history
 from app.storage.session import create_session_factory
@@ -100,10 +100,10 @@ async def test_first_start_commits_schema_and_repeat_is_a_noop(
             await check_schema_version(_database(second))
 
     with patch.object(command, "upgrade", wraps=command.upgrade) as upgrade:
-        await ensure_database_schema(_database(first))
+        await ensure_database_schema(_database(first), metadata=load_model_metadata())
         assert await _tables(second) == set(load_model_metadata().tables) | {"alembic_version"}
         assert await _versions(second) == [history.head]
-        await ensure_database_schema(_database(second))
+        await ensure_database_schema(_database(second), metadata=load_model_metadata())
         upgrade.assert_called_once()
         assert upgrade.call_args.args[1] == history.head
 
@@ -112,7 +112,7 @@ async def test_upgrade_preserves_existing_data(startup_engines: Engines, project
     first, second = startup_engines
     previous = await _seed_old_database(first, project_config)
     assert previous in (await load_migration_history()).ancestors
-    await ensure_database_schema(_database(second))
+    await ensure_database_schema(_database(second), metadata=load_model_metadata())
     await check_schema_version(_database(first))
     await _assert_seed_preserved(first)
 
@@ -140,7 +140,7 @@ async def test_unversioned_objects_prevent_initialization(startup_engines: Engin
         patch.object(command, "upgrade") as upgrade,
         pytest.raises(DatabaseSchemaError, match="拒绝自动初始化") as failure,
     ):
-        await ensure_database_schema(_database(second))
+        await ensure_database_schema(_database(second), metadata=load_model_metadata())
     assert failure.value.error is DatabaseCode.UNVERSIONED_OBJECTS
     upgrade.assert_not_called()
     assert await _tables(first) == before
@@ -156,7 +156,7 @@ async def test_empty_version_table_with_other_objects_is_rejected(
         await connection.exec_driver_sql(statement)
     before = await _tables(first)
     with patch.object(command, "upgrade") as upgrade, pytest.raises(DatabaseSchemaError, match="拒绝自动初始化"):
-        await ensure_database_schema(_database(second))
+        await ensure_database_schema(_database(second), metadata=load_model_metadata())
     upgrade.assert_not_called()
     assert await _versions(first) == []
     assert await _tables(first) == before
@@ -172,18 +172,18 @@ async def test_empty_version_table_rollback_and_retry(startup_engines: Engines, 
         raise RuntimeError("模拟建表后提交前失败")
 
     with patch.object(command, "upgrade", side_effect=fail_after_upgrade), pytest.raises(DatabaseMigrationError):
-        await ensure_database_schema(_database(first))
+        await ensure_database_schema(_database(first), metadata=load_model_metadata())
     assert await _tables(second) == {"alembic_version"}
     assert await _versions(second) == []
     async with asyncio.timeout(5):
-        await ensure_database_schema(_database(second))
+        await ensure_database_schema(_database(second), metadata=load_model_metadata())
     await check_schema_version(_database(first))
 
 
 @pytest.mark.parametrize("extra_head", [False, True], ids=["unknown", "multiple"])
 async def test_invalid_versions_are_never_upgraded(startup_engines: Engines, extra_head: bool) -> None:
     first, second = startup_engines
-    await ensure_database_schema(_database(first))
+    await ensure_database_schema(_database(first), metadata=load_model_metadata())
     async with first.begin() as connection:
         if extra_head:
             await connection.exec_driver_sql("INSERT INTO alembic_version VALUES ('other')")
@@ -191,7 +191,7 @@ async def test_invalid_versions_are_never_upgraded(startup_engines: Engines, ext
             await connection.exec_driver_sql("UPDATE alembic_version SET version_num = 'unknown'")
     before = await _versions(first)
     with patch.object(command, "upgrade") as upgrade, pytest.raises(DatabaseSchemaError) as failure:
-        await ensure_database_schema(_database(second))
+        await ensure_database_schema(_database(second), metadata=load_model_metadata())
     expected = DatabaseCode.MULTIPLE_REVISIONS if extra_head else DatabaseCode.UNKNOWN_REVISION
     assert failure.value.error is expected
     upgrade.assert_not_called()
@@ -199,16 +199,21 @@ async def test_invalid_versions_are_never_upgraded(startup_engines: Engines, ext
 
 
 @pytest.mark.parametrize(
-    ("failure", "error"),
+    ("failure", "error", "code"),
     [
-        ("script", DatabaseMigrationError),
-        ("sql", DatabaseOperationError),
-        ("postcheck", DatabaseSchemaError),
-        ("cancel", asyncio.CancelledError),
+        ("script", DatabaseMigrationError, DatabaseCode.MIGRATION_FAILED),
+        ("sql", DatabaseOperationError, DatabaseCode.OPERATION_FAILED),
+        ("postcheck", DatabaseSchemaError, DatabaseCode.MISSING_REVISION),
+        ("missing_column", DatabaseSchemaError, DatabaseCode.INCOMPLETE_SCHEMA),
+        ("cancel", asyncio.CancelledError, None),
     ],
 )
 async def test_failed_upgrade_rolls_back_and_releases_locks(
-    startup_engines: Engines, project_config: Config, failure: str, error: type[BaseException]
+    startup_engines: Engines,
+    project_config: Config,
+    failure: str,
+    error: type[BaseException],
+    code: DatabaseCode | None,
 ) -> None:
     first, second = startup_engines
     previous = await _seed_old_database(first, project_config)
@@ -226,29 +231,28 @@ async def test_failed_upgrade_rolls_back_and_releases_locks(
             raise asyncio.CancelledError
         if failure == "sql":
             connection.exec_driver_sql("SELECT * FROM missing_table")
-        else:
+        elif failure == "postcheck":
             connection.exec_driver_sql("DELETE FROM alembic_version")
+        elif failure == "missing_column":
+            # 保持版本号为 head，单独验证升级后缺列也会回滚整个迁移。
+            connection.exec_driver_sql("ALTER TABLE workspaces RENAME COLUMN name TO old_name")
 
     with patch.object(command, "upgrade", side_effect=fail_after_upgrade), pytest.raises(error) as caught:
-        await ensure_database_schema(_database(first))
+        await ensure_database_schema(_database(first), metadata=load_model_metadata())
+    if code is not None:
+        assert isinstance(caught.value, DatabaseError)
+        assert caught.value.error is code
     if failure == "script":
-        assert isinstance(caught.value, DatabaseMigrationError)
-        assert caught.value.error is DatabaseCode.MIGRATION_FAILED
         assert caught.value.__cause__ is script_error
         assert "private-script-marker" not in str(caught.value)
     elif failure == "sql":
-        assert isinstance(caught.value, DatabaseOperationError)
-        assert caught.value.error is DatabaseCode.OPERATION_FAILED
         assert isinstance(caught.value.__cause__, DBAPIError)
-    elif failure == "postcheck":
-        assert isinstance(caught.value, DatabaseSchemaError)
-        assert caught.value.error is DatabaseCode.MISSING_REVISION
 
     assert await _tables(second) == {"credentials", "alembic_version"}
     assert await _versions(second) == [previous]
     await _assert_seed_preserved(second)
     async with asyncio.timeout(5):
-        await ensure_database_schema(_database(second))
+        await ensure_database_schema(_database(second), metadata=load_model_metadata())
     await check_schema_version(_database(first))
     await _assert_seed_preserved(first)
 
@@ -263,14 +267,14 @@ async def test_upgrade_defers_driver_classification_to_transaction(
     first, second = startup_engines
     original = source("private-driver")
     with patch.object(command, "upgrade", side_effect=original), pytest.raises(DatabaseOperationError) as failure:
-        await ensure_database_schema(_database(first))
+        await ensure_database_schema(_database(first), metadata=load_model_metadata())
     assert failure.value.error is expected
     assert failure.value.__cause__ is original
     assert "private-driver" not in str(failure.value)
 
     # 迁移失败必须同时释放进程内互斥锁和数据库事务锁。
     async with asyncio.timeout(5):
-        await ensure_database_schema(_database(second))
+        await ensure_database_schema(_database(second), metadata=load_model_metadata())
     await check_schema_version(_database(first))
 
 
@@ -299,11 +303,14 @@ async def test_concurrent_startup_reads_committed_version_after_lock(
         if sql == "BEGIN IMMEDIATE" or "pg_advisory_xact_lock" in sql:
             waiting.set()
 
+    metadata = load_model_metadata()
+    paused = PausedCommit(create_session_factory(first))
+
     with patch.object(command, "upgrade", wraps=command.upgrade) as upgrade:
         async with asyncio.timeout(10), asyncio.TaskGroup() as group:
-            group.create_task(ensure_database_schema(PausedCommit(create_session_factory(first))))
+            group.create_task(ensure_database_schema(paused, metadata=metadata))
             await ready.wait()
-            other = group.create_task(ensure_database_schema(_database(second)))
+            other = group.create_task(ensure_database_schema(_database(second), metadata=metadata))
             await waiting.wait()
             done, _ = await asyncio.wait([other], timeout=0.1)
             assert not done
@@ -318,7 +325,7 @@ async def test_startup_options_do_not_leak_to_business_transactions(startup_engi
     if engine.dialect.name == "postgresql":
         async with engine.connect() as connection:
             before = (await connection.exec_driver_sql("SHOW lock_timeout")).scalar_one()
-        await ensure_database_schema(database)
+        await ensure_database_schema(database, metadata=load_model_metadata())
         async with engine.connect() as connection:
             assert (await connection.exec_driver_sql("SHOW lock_timeout")).scalar_one() == before
         return
@@ -330,7 +337,7 @@ async def test_startup_options_do_not_leak_to_business_transactions(startup_engi
         if sql.startswith("BEGIN"):
             begins.append(sql)
 
-    await ensure_database_schema(database)
+    await ensure_database_schema(database, metadata=load_model_metadata())
     await check_schema_version(database)
     assert begins == ["BEGIN IMMEDIATE", "BEGIN"]
 
@@ -343,10 +350,10 @@ async def test_sqlite_lock_timeout_allows_retry(tmp_path: Path) -> None:
             await connection.exec_driver_sql("CREATE TABLE draft (id INTEGER)")
             await connection.exec_driver_sql("DROP TABLE draft")
             with pytest.raises(DatabaseOperationError), patch.object(command, "upgrade") as upgrade:
-                await ensure_database_schema(client)
+                await ensure_database_schema(client, metadata=load_model_metadata())
             upgrade.assert_not_called()
 
-        await ensure_database_schema(client)
+        await ensure_database_schema(client, metadata=load_model_metadata())
         await check_schema_version(writer)
 
 
@@ -379,6 +386,6 @@ async def test_unsafe_postgresql_search_path_is_rejected(postgresql_engines: Eng
             await connection.exec_driver_sql("CREATE TEMPORARY TABLE scratch (id INTEGER)")
 
     with patch.object(command, "upgrade") as upgrade, pytest.raises(DatabaseSchemaError, match="专用 schema"):
-        await ensure_database_schema(_database(engine))
+        await ensure_database_schema(_database(engine), metadata=load_model_metadata())
     upgrade.assert_not_called()
     assert not await _tables(observer)

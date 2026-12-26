@@ -362,28 +362,26 @@ def isolated_process(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.mark.usefixtures("isolated_process")
-@pytest.mark.parametrize(("mode", "expected_code"), [("sync", 7), ("async", 9), ("async_error", 1)])
+@pytest.mark.parametrize(("mode", "expected_code"), [("immediate", 7), ("success", 9), ("error", 1)])
 def test_process_entry_lifetime_and_exit_code(mode: str, expected_code: int, caplog: pytest.LogCaptureFixture) -> None:
     seen: list[Application] = []
 
-    def sync_entry(app: Application) -> int:
+    async def entry(app: Application) -> int:
         seen.append(app)
-        return 7
+        if mode == "immediate":
+            return 7
 
-    async def async_entry(app: Application) -> int:
-        seen.append(app)
         ref = await app.credentials.create(kind="api_key", source=EnvReference("DEMO_C"))
         assert await app.credentials.resolve(ref.id, expected_kind=ref.kind) == SecretStr("fake-c")
-        if mode == "async_error":
+        if mode == "error":
             raise LookupError("private-entry-marker")
         return 9
 
-    entry = sync_entry if mode == "sync" else async_entry
     code = runner.run_process("example", entry, environment={"DEMO_C": "fake-c"})
     assert code == expected_code
     [app] = seen
     assert app.name == "local"
-    if mode == "async_error":
+    if mode == "error":
         [record] = [item for item in caplog.records if item.name == "app.example"]
         assert record.getMessage() == "example.unexpected_error"
         assert getattr(record, "error_type", None) == "LookupError"

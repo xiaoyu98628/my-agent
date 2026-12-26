@@ -1,14 +1,74 @@
 """验证清理完成、失败和重复取消时的异常优先级。"""
 
 import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 import pytest
 
 from app.runtime import resources
-from app.runtime.resources import wait_for_cleanup, wait_for_resource_cleanup
+from app.runtime.resources import preserve_primary_error, wait_for_cleanup, wait_for_resource_cleanup
 from tests.log_events import WarningEvent
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_generator_close_reports_resource_failure() -> None:
+    """提前停止消费没有业务异常，aclose 必须报告资源释放失败。"""
+    failure = OSError("close failed")
+
+    @asynccontextmanager
+    async def resource() -> AsyncGenerator[None]:
+        try:
+            yield
+        finally:
+            raise failure
+
+    async def stream() -> AsyncGenerator[int]:
+        async with preserve_primary_error(resource(), name="测试分片源"):
+            yield 1
+
+    chunks = stream()
+    assert await anext(chunks) == 1
+    with pytest.raises(OSError) as caught:
+        await chunks.aclose()
+    assert caught.value is failure
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["normal-exit", "business-error"])
+async def test_late_cancel_during_scope_exit_preserves_business_error(failed: bool) -> None:
+    primary = ValueError("private-business")
+    closing = asyncio.Event()
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def resource() -> AsyncGenerator[None]:
+        try:
+            yield
+        finally:
+            closing.set()
+            await release.wait()
+
+    async def run() -> None:
+        async with preserve_primary_error(resource(), name="测试资源"):
+            if failed:
+                raise primary
+
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(run())
+        try:
+            await closing.wait()
+            task.cancel("private-cancel")
+        finally:
+            release.set()
+            (result,) = await asyncio.gather(task, return_exceptions=True)
+
+    if failed:
+        assert result is primary
+        assert primary.__context__ is None
+        assert "private-cancel" not in str(getattr(primary, "__notes__", ()))
+    else:
+        assert task.cancelled()
 
 
 async def test_slow_resource_cleanup_warns_once_and_rethrows_first_cancellation(

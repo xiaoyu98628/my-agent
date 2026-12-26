@@ -17,7 +17,7 @@ from app.model_provider.provider_types import ProviderInfo
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
 from app.storage.orm.reading import reading_rows
-from app.storage.versioning import MAX_REVISION
+from app.versioning import MAX_REVISION
 
 
 def _fields(config: ModelInput) -> dict[str, object]:

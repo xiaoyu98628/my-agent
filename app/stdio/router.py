@@ -5,8 +5,7 @@ from collections.abc import Mapping
 from app.errors.base import AppError
 from app.stdio.codes import RpcCode
 from app.stdio.error_mapping import application_error
-from app.stdio.methods import Method
-from app.stdio.protocol import Handler, Request, Result
+from app.stdio.protocol import Handler, Method, Request, Result
 
 
 class Router:
@@ -16,10 +15,10 @@ class Router:
         self,
         *,
         app_name: str,
-        handlers: Mapping[Method, Handler] | None = None,
+        handlers: Mapping[Method, Handler],
     ) -> None:
         self._app_name = app_name
-        self._handlers = dict(handlers or {})
+        self._handlers = dict(handlers)
 
     async def dispatch(
         self,

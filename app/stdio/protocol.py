@@ -1,10 +1,11 @@
-"""解析 JSON-RPC 消息，限制协议标识和输出大小。"""
+"""定义 stdio 方法和事件，处理 JSON-RPC 消息编解码与大小限制。"""
 
 import json
 import logging
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from enum import StrEnum, unique
 from typing import Never, TypeGuard
 
 from app.stdio.codes import RpcCode, StdioCode
@@ -21,6 +22,61 @@ type Emit = Callable[[bytes], Awaitable[None]]
 
 class OutputLimitError(ValueError):
     """当前事件或响应超过协议允许的最大长度。"""
+
+
+@unique
+class ControlMethod(StrEnum):
+    """由连接所有者处理，不占用普通业务任务容量。"""
+
+    CANCEL = "request.cancel"
+    SHUTDOWN = "system.shutdown"
+
+
+@unique
+class Method(StrEnum):
+    """允许客户端调用的普通 RPC 方法。"""
+
+    INFO = "system.info"
+
+    GROUP_CREATE = "workspace.group.create"
+    GROUP_LIST = "workspace.group.list"
+    GROUP_RENAME = "workspace.group.rename"
+    GROUP_DELETE = "workspace.group.delete"
+
+    WORKSPACE_CREATE = "workspace.create"
+    WORKSPACE_GET = "workspace.get"
+    WORKSPACE_LIST = "workspace.list"
+    WORKSPACE_UPDATE = "workspace.update"
+    WORKSPACE_CHANGE_STATE = "workspace.change_state"
+
+    CREDENTIAL_CREATE = "credential.create"
+    CREDENTIAL_GET = "credential.get"
+    CREDENTIAL_REPLACE = "credential.replace_source"
+    CREDENTIAL_DELETE = "credential.delete"
+
+    PROVIDER_CREATE = "provider.create"
+    PROVIDER_GET = "provider.get"
+    PROVIDER_LIST = "provider.list"
+    PROVIDER_UPDATE = "provider.update"
+    PROVIDER_DELETE = "provider.delete"
+
+    MODEL_CREATE = "model.create"
+    MODEL_GET = "model.get"
+    MODEL_LIST = "model.list"
+    MODEL_UPDATE = "model.update"
+    MODEL_ENABLE = "model.set_enabled"
+    MODEL_DELETE = "model.delete"
+    MODEL_CHECK = "model.check"
+
+    INFERENCE_INVOKE = "inference.invoke"
+    INFERENCE_STREAM = "inference.stream"
+
+
+@unique
+class Event(StrEnum):
+    """由服务端主动发出的通知。"""
+
+    INFERENCE_DELTA = "inference.delta"
 
 
 @dataclass(frozen=True, slots=True, repr=False)

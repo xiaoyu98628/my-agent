@@ -22,7 +22,7 @@ _LIMIT = 1024 * 1024
 
 
 def _run(reader: BytesIO, writer: BytesIO, *, app_name: str) -> None:
-    router = Router(app_name=app_name)
+    router = Router(app_name=app_name, handlers={})
     asyncio.run(serve(StreamTransport(reader, writer), handler=router.dispatch))
 
 

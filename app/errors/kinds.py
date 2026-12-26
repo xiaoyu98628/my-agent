@@ -15,6 +15,5 @@ class ErrorKind(StrEnum):
     RESOURCE_EXHAUSTED = "resource_exhausted"
     UNAVAILABLE = "unavailable"
     TIMEOUT = "timeout"
-    CANCELLED = "cancelled"
     UNSUPPORTED = "unsupported"
     INTERNAL = "internal"

@@ -12,6 +12,7 @@ from asyncpg.exceptions import RaiseError
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings, PostgreSQLSettings
 from app.runtime import paths
 from app.storage.database import Database, open_database
@@ -114,7 +115,7 @@ async def test_pool_rejects_switch_to_another_valid_schema(
 ) -> None:
     first, second = postgresql_engines
     database = Database(create_session_factory(first))
-    await ensure_database_schema(database)
+    await ensure_database_schema(database, metadata=load_model_metadata())
     async with first.begin() as connection:
         original = (await connection.exec_driver_sql("SELECT current_schema()")).scalar_one()
         assert original != "public"

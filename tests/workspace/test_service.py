@@ -21,6 +21,47 @@ from app.workspace.types import WorkspaceAction, WorkspaceInput
 pytestmark = pytest.mark.asyncio
 
 
+async def test_group_name_write_limit_preserves_legacy_reads(database: Database) -> None:
+    service = WorkspaceService(database)
+    name = "组" * 256
+    legacy = name + "名"
+    with pytest.raises(WorkspaceValidationError) as creating:
+        await service.create_group(legacy)
+    assert creating.value.error is WorkspaceCode.INVALID
+    group = await service.create_group(name)
+    with pytest.raises(WorkspaceValidationError) as renaming:
+        await service.rename_group(group.id, name=legacy, expected_revision=group.revision)
+    assert renaming.value.error is WorkspaceCode.INVALID
+    assert await service.list_groups() == (group,)
+
+    # 模拟引入长度上限前写入的记录，读取时不截断，允许改回合法名称。
+    async with database.transaction() as session:
+        await session.execute(update(WorkspaceGroup).where(WorkspaceGroup.id == group.id).values(name=legacy))
+    assert await service.list_groups() == (replace(group, name=legacy),)
+    saved = await service.rename_group(group.id, name=name, expected_revision=group.revision)
+    assert saved.name == name and saved.revision == group.revision + 1
+
+
+async def test_workspace_name_write_limit_preserves_legacy_reads(database: Database) -> None:
+    service = WorkspaceService(database)
+    config = WorkspaceInput(name="😀" * 256)
+    legacy = replace(config, name=config.name + "字")
+    with pytest.raises(WorkspaceValidationError) as creating:
+        await service.create(legacy)
+    assert creating.value.error is WorkspaceCode.INVALID
+    item = await service.create(config)
+    with pytest.raises(WorkspaceValidationError) as updating:
+        await service.update(item.id, config=legacy, expected_revision=item.revision)
+    assert updating.value.error is WorkspaceCode.INVALID
+    assert (await service.list_workspaces()).items == (item,)
+
+    async with database.transaction() as session:
+        await session.execute(update(Workspace).where(Workspace.id == item.id).values(name=legacy.name))
+    assert (await service.get(item.id)).config == legacy
+    saved = await service.update(item.id, config=config, expected_revision=item.revision)
+    assert saved.config == config and saved.revision == item.revision + 1
+
+
 async def test_group_removal_preserves_projects_and_advances_versions(database: Database) -> None:
     service = WorkspaceService(database)
     group = await service.create_group("个人")
