@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid7
 
-from app.pagination import DEFAULT_PAGE_SIZE, is_valid_page_size
+from app.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_OFFSET, is_valid_page_size
 from app.storage.database import Database, repository_transaction
 from app.storage.errors import DatabaseConstraintError
 from app.validation import MAX_DISPLAY_NAME_CHARS
@@ -206,7 +206,7 @@ class WorkspaceService:
         """默认查询所有活动工作区，ungrouped=True 仅查未分组工作区。"""
         _check_limit(limit)
 
-        if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
+        if type(offset) is not int or not 0 <= offset <= MAX_PAGE_OFFSET:
             raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
         if view not in WORKSPACE_VIEWS or type(ungrouped) is not bool:

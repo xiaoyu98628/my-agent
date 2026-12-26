@@ -1,7 +1,8 @@
-"""定义应用服务共用的分页大小限制。"""
+"""定义应用服务共用的分页限制。"""
 
 DEFAULT_PAGE_SIZE = 100
 MAX_PAGE_SIZE = 200
+MAX_PAGE_OFFSET = 2**63 - 1
 
 
 def is_valid_page_size(value: object) -> bool:

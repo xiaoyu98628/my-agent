@@ -16,7 +16,7 @@ from app.model_provider.capabilities import ModelCapabilities
 from app.model_provider.model_types import ModelInput
 from app.model_provider.parameters import ModelParameters
 from app.model_provider.provider_types import ProviderInput
-from app.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from app.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_OFFSET, MAX_PAGE_SIZE
 from app.validation import MAX_DISPLAY_NAME_CHARS
 from app.versioning import MAX_REVISION
 from app.workspace.types import (
@@ -118,7 +118,7 @@ class WorkspaceList(Params):
     offset: int = Field(
         default=0,
         ge=0,
-        le=MAX_REVISION,
+        le=MAX_PAGE_OFFSET,
     )
 
     limit: PageSize = DEFAULT_PAGE_SIZE
@@ -174,7 +174,7 @@ class CredentialReplace(Change):
 class ProviderConfig(Params):
     """模型供应商完整配置。"""
 
-    name: str
+    name: DisplayName
     base_url: str
     protocol: Literal["chat_completions"] = "chat_completions"
     auth_type: Literal["none", "api_key"] = "api_key"
@@ -198,7 +198,7 @@ class ModelConfig(Params):
 
     provider_id: EntityId
     remote_model_id: str
-    display_name: str
+    display_name: DisplayName
     enabled: bool
 
     context_window: int | None = None

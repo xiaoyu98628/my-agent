@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack
 from pathlib import Path
 from socket import gaierror
@@ -340,10 +341,11 @@ async def test_late_cancel_waits_for_database_disposal(
         assert isinstance(outcome, asyncio.CancelledError)
 
 
-@pytest.mark.parametrize("body_failed", [False, True])
+@pytest.mark.parametrize("case", ["normal", "business", "generator-close"])
 async def test_disposal_failure_keeps_primary_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, body_failed: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
 ) -> None:
+    body_failed = case == "business"
     original = ValueError("业务失败")
     cleanup = OSError("private-cleanup-marker")
     dispose = AsyncEngine.dispose
@@ -353,11 +355,23 @@ async def test_disposal_failure_keeps_primary_error(
         raise cleanup
 
     monkeypatch.setattr(AsyncEngine, "dispose", fail_after_dispose)
+
+    async def rows() -> AsyncGenerator[int]:
+        async with open_database(DatabaseSettings(data_dir=tmp_path)) as database:
+            async with database.transaction() as session:
+                result = await session.scalar(text("SELECT 1"))
+            yield result
+
     expected = ValueError if body_failed else DatabaseOperationError
     with pytest.raises(expected) as failure:
-        async with open_database(DatabaseSettings(data_dir=tmp_path)):
-            if body_failed:
-                raise original
+        if case == "generator-close":
+            source = rows()
+            assert await anext(source) == 1
+            await source.aclose()
+        else:
+            async with open_database(DatabaseSettings(data_dir=tmp_path)):
+                if body_failed:
+                    raise original
 
     if body_failed:
         assert failure.value is original

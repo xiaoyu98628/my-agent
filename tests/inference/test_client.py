@@ -3,7 +3,7 @@
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -549,7 +549,7 @@ async def test_stream_rejects_text_or_duplicate_finish_after_stop(app: Applicati
     assert "".join(seen) == "first"
 
 
-@pytest.mark.parametrize("action", ["break", "error", "cancel"])
+@pytest.mark.parametrize("action", ["break", "error", "cancel", "generator-close"])
 async def test_response_close_failure_preserves_consumer_outcome(app: Application, action: str) -> None:
     class Body(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -563,6 +563,22 @@ async def test_response_close_failure_preserves_consumer_outcome(app: Applicatio
 
     client = ModelClient(app.models, httpx.MockTransport(handle))
     model_id = await _model(app)
+
+    async def messages() -> AsyncGenerator[AIMessageChunk]:
+        async with client.stream(model_id, [HumanMessage("hi")]) as chunks:
+            async for chunk in chunks:
+                yield chunk
+
+    if action == "generator-close":
+        # 转发分片的调用方只取第一条就关闭外层生成器，仍需收到响应关闭失败的领域错误。
+        source = messages()
+        assert (await anext(source)).text == "part"
+        with pytest.raises(InferenceError) as closed:
+            await source.aclose()
+        assert closed.value.error is InferenceCode.UNAVAILABLE
+        assert "private-close-error" not in str(closed.value)
+        return
+
     primary = asyncio.CancelledError() if action == "cancel" else ValueError("consumer")
     expected = InferenceError if action == "break" else type(primary)
     with pytest.raises(expected) as exc:

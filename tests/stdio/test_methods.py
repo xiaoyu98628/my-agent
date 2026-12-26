@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialError
+from app.pagination import MAX_PAGE_OFFSET
 from app.stdio.codes import RpcCode
 from app.stdio.params import (
     Change,
@@ -22,6 +23,7 @@ from app.stdio.params import (
     Params,
     ProviderConfig,
     WorkspaceConfig,
+    WorkspaceList,
 )
 from app.stdio.protocol import ControlMethod, Event, Method, Request, encode_response
 from app.stdio.router import Router
@@ -44,6 +46,17 @@ def test_documented_protocol() -> None:
 def test_reject_invalid_revision(revision: object) -> None:
     with pytest.raises(ValidationError):
         Change.model_validate({"id": str(uuid4()), "expected_revision": revision})
+
+
+def test_workspace_offset_boundaries() -> None:
+    assert WorkspaceList().offset == 0
+    assert WorkspaceList(offset=0).offset == 0
+    assert WorkspaceList(offset=MAX_PAGE_OFFSET).offset == 2**63 - 1
+
+    for invalid in (-1, 2**63, True, False, 1.0, "1", None):
+        with pytest.raises(ValidationError) as caught:
+            WorkspaceList.model_validate({"offset": invalid})
+        assert caught.value.errors()[0]["loc"] == ("offset",)
 
 
 @pytest.mark.parametrize(

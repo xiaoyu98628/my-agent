@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import threading
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Never
 from unittest.mock import Mock
@@ -282,7 +283,7 @@ async def test_pool_close_waits_through_late_cancellation(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["normal", "error", "cancel"])
+@pytest.mark.parametrize("case", ["normal", "error", "cancel", "generator-close"])
 async def test_pool_close_failure_preserves_exit_reason(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -299,7 +300,18 @@ async def test_pool_close_failure_preserves_exit_reason(
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda *, trust_env: FailingPool())
 
+    async def applications() -> AsyncGenerator[Application]:
+        async with build.open_application(settings, environment={}) as app:
+            yield app
+
     async def run() -> None:
+        if case == "generator-close":
+            # 外层生成器主动结束，调用方仍需知道 HTTP 连接池关闭失败。
+            source = applications()
+            opened.append(await anext(source))
+            await source.aclose()
+            return
+
         async with build.open_application(settings, environment={}) as app:
             opened.append(app)
             if case == "error":
@@ -312,7 +324,7 @@ async def test_pool_close_failure_preserves_exit_reason(
                 await asyncio.sleep(0)
 
     worker = asyncio.create_task(run())
-    if case == "normal":
+    if case in ("normal", "generator-close"):
         with pytest.raises(httpx.CloseError) as failed_close:
             await worker
         assert failed_close.value is close_error

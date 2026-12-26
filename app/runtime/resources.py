@@ -32,8 +32,9 @@ async def preserve_primary_error[T](
                 primary = exc
                 raise
 
-    except Exception as cleanup:
-        if primary is None or cleanup is primary:
+    except (Exception, asyncio.CancelledError) as cleanup:
+        # 主动关闭生成器时，GeneratorExit 只表示停止消费，清理失败需交给调用方。
+        if primary is None or cleanup is primary or isinstance(primary, GeneratorExit):
             raise
 
         primary.add_note(f"{name}清理失败（{type(cleanup).__name__}）")
