@@ -91,3 +91,17 @@
 
 领域错误通过 error.data.code 和 error.data.kind 提供业务语义。
 模型参数冲突通过 error.data.issues 返回具体原因。
+
+## 请求示例
+
+### 查询工作区列表
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"workspace.list","params":{"offset":0,"limit":20}}
+```
+
+没有工作区时返回：
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"items":[],"next_offset":null}}
+```

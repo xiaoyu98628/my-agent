@@ -35,6 +35,36 @@ async def test_generator_close_reports_resource_failure() -> None:
     assert caught.value is failure
 
 
+async def test_late_cancellation_during_generator_close_waits_for_cleanup() -> None:
+    """生成器关闭期间的取消必须等清理完成后传回调用方。"""
+    started = asyncio.Event()
+    released: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    async def stream() -> AsyncGenerator[int]:
+        try:
+            yield 1
+        except GeneratorExit as closing:
+            started.set()
+            await wait_for_cleanup(released, primary=closing)
+            raise
+
+    source = stream()
+    assert await anext(source) == 1
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        task = group.create_task(source.aclose())
+        try:
+            await started.wait()
+            task.cancel("late")
+            await asyncio.sleep(0)
+            assert not task.done() and not released.done()
+        finally:
+            if not released.done():
+                released.set_result(None)
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        assert caught.value.args == ("late",)
+
+
 @pytest.mark.parametrize("failed", [False, True], ids=["normal-exit", "business-error"])
 async def test_late_cancel_during_scope_exit_preserves_business_error(failed: bool) -> None:
     primary = ValueError("private-business")

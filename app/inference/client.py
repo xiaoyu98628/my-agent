@@ -175,24 +175,28 @@ class ModelClient:
             authorize=self._models.authorize,
         )
 
+        primary: BaseException | None = None
+
         try:
             yield chunks
 
-        except BaseException as primary:
-            # 消费方已经失败时，关闭期间到达的取消不能覆盖原始异常。
+        except BaseException as exc:
+            # 转发分片的生成器主动关闭时，仍需向调用方报告响应关闭失败。
+            if not isinstance(exc, GeneratorExit):
+                primary = exc
+
+            raise
+
+        finally:
             try:
                 await chunks.aclose()
 
             except (Exception, asyncio.CancelledError) as cleanup:
-                primary.add_note(f"模型流关闭失败（{type(cleanup).__name__}）")
+                if primary is not None:
+                    primary.add_note(f"模型流关闭失败（{type(cleanup).__name__}）")
 
-            raise
+                elif isinstance(cleanup, httpx.HTTPError):
+                    raise InferenceError(InferenceCode.UNAVAILABLE) from None
 
-        else:
-            try:
-                await chunks.aclose()
-
-            except httpx.HTTPError:
-                raise InferenceError(
-                    InferenceCode.UNAVAILABLE,
-                ) from None
+                else:
+                    raise

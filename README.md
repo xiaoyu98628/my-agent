@@ -44,7 +44,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"system.info"}' | uv run --no-sy
 
 管理接口仅供可信本地宿主使用。
 
-完整接口与请求示例见 [stdio 通信协议](docs/stdio.md)。
+接口列表、数据约定与错误处理见 [stdio 通信协议](docs/stdio.md)。
 
 ## 数据安全
 
@@ -63,6 +63,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"system.info"}' | uv run --no-sy
 
     uv sync --locked --group dev
 
+发行包测试会在离线环境中构建并安装项目，验证安装后的实际运行行为。
+当 uv 内置构建后端不满足项目要求时，需要本地缓存中存在符合
+`pyproject.toml` 版本要求的 `uv_build`。
+
+如果清理过 uv 缓存并遇到构建依赖缺失错误，可在联网环境下执行
+`uv build` 准备构建依赖后重新测试。
+
 执行测试：
 
     uv run --no-sync python -m pytest -q
@@ -74,8 +81,58 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"system.info"}' | uv run --no-sy
     uv run --no-sync ty check app tests main.py
     git diff --check
 
-PostgreSQL 集成测试需要专用的隔离测试库。
+### PostgreSQL 集成测试
+
+默认测试使用临时 SQLite 数据库，依赖 PostgreSQL 的专属测试会自动跳过。
+
+执行 PostgreSQL 集成测试前，需要准备独立的测试数据库。
 禁止使用实际业务数据库执行集成测试。
+
+测试数据库用户需要具备以下权限：
+
+- 连接测试数据库。
+- 在测试数据库中创建临时表。
+- 在测试数据库中创建 schema。
+- 访问配置中指定的已有 schema。
+
+在项目根目录下创建 `.my-agent/test-postgresql.toml`，根据实际测试环境填写连接信息。
+
+```toml
+[database]
+driver = "postgresql"
+
+[database.postgresql]
+host = "127.0.0.1"
+port = 5432
+database = "my_agent_test"
+schema_name = "public"
+username = "my_agent_test"
+password = "your_test_password"
+```
+
+`.my-agent/` 已被 Git 忽略，禁止将包含真实凭据的测试配置提交到版本库。
+
+在项目根目录执行完整测试：
+
+```bash
+uv run --no-sync python -m pytest -q \
+    --orm-postgresql-config=.my-agent/test-postgresql.toml \
+    --migration-postgresql-config=.my-agent/test-postgresql.toml \
+    tests
+```
+
+两个参数可以独立使用：
+
+- `--orm-postgresql-config`：使用 PostgreSQL 执行 ORM 集成测试和部分迁移历史测试，
+  通过临时表、临时命名空间和事务回滚隔离测试数据。
+- `--migration-postgresql-config`：使用 PostgreSQL 执行应用启动、自动迁移、
+  数据库结构检查和迁移并发测试，为相关用例创建独立的随机 schema，
+  测试结束后自动清理。
+
+同时指定两个参数即可启用完整的 PostgreSQL 集成测试。
+无需提前创建业务表或手动执行 Alembic 迁移。
+
+测试配置仅由上述 pytest 参数指定，不影响应用和 Alembic 使用的默认配置。
 
 ## 数据库迁移
 

@@ -241,6 +241,24 @@ async def test_group_list_can_retry_with_smaller_pages_after_output_limit(
     assert await rpc.result("workspace.group.list", limit=1, after_id=first["id"]) == {"items": [second]}
 
 
+async def test_workspace_list_retries_from_same_offset_after_output_limit(
+    rpc: _Rpc, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """缩小分页重试时保留原偏移量，下一页从成功响应的 next_offset 继续。"""
+    await rpc.result("workspace.create", config={"name": "已读"})
+    second = await rpc.result("workspace.create", config={"name": "项目二"})
+    third = await rpc.result("workspace.create", config={"name": "项目三"})
+    page = protocol.encode_response(0, {"items": [second, third], "next_offset": None})
+    monkeypatch.setattr(protocol, "MAX_OUTPUT_BYTES", len(page) - 1)
+
+    reply = await rpc.call("workspace.list", offset=1, limit=2)
+    assert reply["error"] == {"code": -32005, "message": "Output limit exceeded"}
+    retry = await rpc.result("workspace.list", offset=1, limit=1)
+    assert retry == {"items": [second], "next_offset": 2}
+    last = await rpc.result("workspace.list", offset=retry["next_offset"], limit=1)
+    assert last == {"items": [third], "next_offset": None}
+
+
 async def test_group_and_workspace_revision(rpc: _Rpc) -> None:
     group = await rpc.result("workspace.group.create", name="分组")
     uid = group["id"]

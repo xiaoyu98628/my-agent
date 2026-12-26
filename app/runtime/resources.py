@@ -63,6 +63,9 @@ async def wait_for_cleanup[T](
             if cancellation is None:
                 cancellation = exc
 
+    # aclose() 会正常接收 GeneratorExit，不能让它掩盖清理异常或迟到的取消。
+    primary = None if isinstance(primary, GeneratorExit) else primary
+
     # 有原始异常且清理成功时，由外层继续传播原异常。
     pending = primary if primary is not None else cancellation
 
