@@ -28,7 +28,7 @@ from app.model_provider.persistence.models import Provider
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseConstraintError, DatabaseOperationError
-from app.storage.versioning import MAX_REVISION
+from app.versioning import MAX_REVISION
 
 pytestmark = pytest.mark.asyncio
 

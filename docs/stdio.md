@@ -64,6 +64,9 @@
 - 业务 ID 使用 UUID 字符串。
 - expected_revision 为正整数。
 - 配置更新使用完整替换语义。
+- 分组、工作区和供应商的 name 以及模型的 display_name 写入时最多 256 个 Unicode 码点。
+  历史长名称仍可读取，修改名称或完整替换配置时需满足上限。remote_model_id 不受此上限限制。
+- 列表请求返回 -32005 时，保留当前游标或偏移量，减小 limit 后重试。若单条仍超限，停止重试。
 - 未指定的模型调用参数继承模型默认值。
 - 显式 null 清除对应模型默认参数。
 - 凭据查询不返回明文或密文。
@@ -88,3 +91,17 @@
 
 领域错误通过 error.data.code 和 error.data.kind 提供业务语义。
 模型参数冲突通过 error.data.issues 返回具体原因。
+
+## 请求示例
+
+### 查询工作区列表
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"workspace.list","params":{"offset":0,"limit":20}}
+```
+
+没有工作区时返回：
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"items":[],"next_offset":null}}
+```

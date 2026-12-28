@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import threading
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Never
 from unittest.mock import Mock
@@ -282,7 +283,7 @@ async def test_pool_close_waits_through_late_cancellation(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["normal", "error", "cancel"])
+@pytest.mark.parametrize("case", ["normal", "error", "cancel", "generator-close"])
 async def test_pool_close_failure_preserves_exit_reason(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -299,7 +300,18 @@ async def test_pool_close_failure_preserves_exit_reason(
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda *, trust_env: FailingPool())
 
+    async def applications() -> AsyncGenerator[Application]:
+        async with build.open_application(settings, environment={}) as app:
+            yield app
+
     async def run() -> None:
+        if case == "generator-close":
+            # 外层生成器主动结束，调用方仍需知道 HTTP 连接池关闭失败。
+            source = applications()
+            opened.append(await anext(source))
+            await source.aclose()
+            return
+
         async with build.open_application(settings, environment={}) as app:
             opened.append(app)
             if case == "error":
@@ -312,7 +324,7 @@ async def test_pool_close_failure_preserves_exit_reason(
                 await asyncio.sleep(0)
 
     worker = asyncio.create_task(run())
-    if case == "normal":
+    if case in ("normal", "generator-close"):
         with pytest.raises(httpx.CloseError) as failed_close:
             await worker
         assert failed_close.value is close_error
@@ -362,28 +374,26 @@ def isolated_process(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.mark.usefixtures("isolated_process")
-@pytest.mark.parametrize(("mode", "expected_code"), [("sync", 7), ("async", 9), ("async_error", 1)])
+@pytest.mark.parametrize(("mode", "expected_code"), [("immediate", 7), ("success", 9), ("error", 1)])
 def test_process_entry_lifetime_and_exit_code(mode: str, expected_code: int, caplog: pytest.LogCaptureFixture) -> None:
     seen: list[Application] = []
 
-    def sync_entry(app: Application) -> int:
+    async def entry(app: Application) -> int:
         seen.append(app)
-        return 7
+        if mode == "immediate":
+            return 7
 
-    async def async_entry(app: Application) -> int:
-        seen.append(app)
         ref = await app.credentials.create(kind="api_key", source=EnvReference("DEMO_C"))
         assert await app.credentials.resolve(ref.id, expected_kind=ref.kind) == SecretStr("fake-c")
-        if mode == "async_error":
+        if mode == "error":
             raise LookupError("private-entry-marker")
         return 9
 
-    entry = sync_entry if mode == "sync" else async_entry
     code = runner.run_process("example", entry, environment={"DEMO_C": "fake-c"})
     assert code == expected_code
     [app] = seen
     assert app.name == "local"
-    if mode == "async_error":
+    if mode == "error":
         [record] = [item for item in caplog.records if item.name == "app.example"]
         assert record.getMessage() == "example.unexpected_error"
         assert getattr(record, "error_type", None) == "LookupError"

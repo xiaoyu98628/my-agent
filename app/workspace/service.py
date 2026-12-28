@@ -5,10 +5,10 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid7
 
-from app.pagination import DEFAULT_PAGE_SIZE, is_valid_page_size
+from app.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_OFFSET, is_valid_page_size
 from app.storage.database import Database, repository_transaction
 from app.storage.errors import DatabaseConstraintError
-from app.validation import make_type_check
+from app.validation import MAX_DISPLAY_NAME_CHARS
 from app.workspace.codes import WorkspaceCode
 from app.workspace.errors import WorkspaceError, WorkspaceValidationError
 from app.workspace.paths import normalize_directories
@@ -28,12 +28,17 @@ from app.workspace.types import (
     check_revision,
 )
 
-_check_config = make_type_check(
-    WorkspaceInput,
-    lambda: WorkspaceValidationError(
-        WorkspaceCode.INVALID,
-    ),
-)
+
+def _check_config(config: WorkspaceInput) -> None:
+    if not isinstance(config, WorkspaceInput) or len(config.name) > MAX_DISPLAY_NAME_CHARS:
+        raise WorkspaceValidationError(WorkspaceCode.INVALID)
+
+
+def _check_group_name(name: str) -> None:
+    check_name(name)
+
+    if len(name) > MAX_DISPLAY_NAME_CHARS:
+        raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
 
 def _check_limit(limit: int) -> None:
@@ -61,7 +66,7 @@ class WorkspaceService:
 
     async def create_group(self, name: str) -> GroupInfo:
         """创建一级分组。"""
-        check_name(name)
+        _check_group_name(name)
 
         async with repository_transaction(
             self._database,
@@ -104,7 +109,7 @@ class WorkspaceService:
     ) -> GroupInfo:
         """按版本重命名分组，记录已删除或版本失效时返回冲突。"""
         check_id(group_id)
-        check_name(name)
+        _check_group_name(name)
         check_revision(expected_revision)
 
         async with repository_transaction(
@@ -201,7 +206,7 @@ class WorkspaceService:
         """默认查询所有活动工作区，ungrouped=True 仅查未分组工作区。"""
         _check_limit(limit)
 
-        if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
+        if type(offset) is not int or not 0 <= offset <= MAX_PAGE_OFFSET:
             raise WorkspaceValidationError(WorkspaceCode.INVALID)
 
         if view not in WORKSPACE_VIEWS or type(ungrouped) is not bool:

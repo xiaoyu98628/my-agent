@@ -137,8 +137,8 @@ async def _engine_scope(
     try:
         yield engine
 
-    except BaseException:
-        failed = True
+    except BaseException as exc:
+        failed = not isinstance(exc, GeneratorExit)
         raise
 
     finally:

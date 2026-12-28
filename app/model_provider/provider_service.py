@@ -14,15 +14,13 @@ from app.model_provider.provider_types import ProviderInfo, ProviderInput, Provi
 from app.pagination import DEFAULT_PAGE_SIZE, is_valid_page_size
 from app.storage.database import Database, repository_transaction
 from app.storage.errors import DatabaseConstraintError
-from app.storage.versioning import MAX_REVISION
-from app.validation import make_type_check
+from app.validation import MAX_DISPLAY_NAME_CHARS
+from app.versioning import MAX_REVISION
 
-_check_config = make_type_check(
-    ProviderInput,
-    lambda: ProviderValidationError(
-        ProviderCode.INVALID,
-    ),
-)
+
+def _check_config(config: ProviderInput) -> None:
+    if not isinstance(config, ProviderInput) or len(config.name) > MAX_DISPLAY_NAME_CHARS:
+        raise ProviderValidationError(ProviderCode.INVALID)
 
 
 def _translate_write_config(

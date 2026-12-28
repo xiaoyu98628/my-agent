@@ -49,6 +49,7 @@ def test_storage_core_has_no_application_or_domain_imports() -> None:
 
 
 @pytest.mark.parametrize("first", ["registry", "provider", "credentials", "workspace", "conversation"])
+@pytest.mark.parametrize("first", ["registry", "provider", "credentials", "workspace"])
 def test_registry_loads_all_tables_in_a_fresh_interpreter(tmp_path: Path, first: str) -> None:
     # pytest 收集测试时已经导入业务模型，需要新进程来检验注册入口的独立性。
     script = """

@@ -1,8 +1,7 @@
-"""集中声明 stdio 方法，并将已校验的请求绑定到业务服务。"""
+"""校验 stdio 请求参数并将方法绑定到业务服务。"""
 
 import json
 from collections.abc import Awaitable, Callable
-from enum import StrEnum, unique
 
 from pydantic import ValidationError
 
@@ -15,7 +14,9 @@ from app.stdio import params, responses
 from app.stdio.codes import RpcCode
 from app.stdio.protocol import (
     MAX_OUTPUT_BYTES,
+    Event,
     Handler,
+    Method,
     OutputLimitError,
     Request,
     Result,
@@ -26,61 +27,6 @@ from app.workspace.service import WorkspaceService
 _TEXT_CHARS = 64 * 1024
 
 _STREAM_BYTES = 8 * 1024 * 1024
-
-
-@unique
-class ControlMethod(StrEnum):
-    """由连接所有者处理，不占用普通业务任务容量。"""
-
-    CANCEL = "request.cancel"
-    SHUTDOWN = "system.shutdown"
-
-
-@unique
-class Method(StrEnum):
-    """允许客户端调用的普通 RPC 方法。"""
-
-    INFO = "system.info"
-
-    GROUP_CREATE = "workspace.group.create"
-    GROUP_LIST = "workspace.group.list"
-    GROUP_RENAME = "workspace.group.rename"
-    GROUP_DELETE = "workspace.group.delete"
-
-    WORKSPACE_CREATE = "workspace.create"
-    WORKSPACE_GET = "workspace.get"
-    WORKSPACE_LIST = "workspace.list"
-    WORKSPACE_UPDATE = "workspace.update"
-    WORKSPACE_CHANGE_STATE = "workspace.change_state"
-
-    CREDENTIAL_CREATE = "credential.create"
-    CREDENTIAL_GET = "credential.get"
-    CREDENTIAL_REPLACE = "credential.replace_source"
-    CREDENTIAL_DELETE = "credential.delete"
-
-    PROVIDER_CREATE = "provider.create"
-    PROVIDER_GET = "provider.get"
-    PROVIDER_LIST = "provider.list"
-    PROVIDER_UPDATE = "provider.update"
-    PROVIDER_DELETE = "provider.delete"
-
-    MODEL_CREATE = "model.create"
-    MODEL_GET = "model.get"
-    MODEL_LIST = "model.list"
-    MODEL_UPDATE = "model.update"
-    MODEL_ENABLE = "model.set_enabled"
-    MODEL_DELETE = "model.delete"
-    MODEL_CHECK = "model.check"
-
-    INFERENCE_INVOKE = "inference.invoke"
-    INFERENCE_STREAM = "inference.stream"
-
-
-@unique
-class Event(StrEnum):
-    """由服务端主动发出的通知。"""
-
-    INFERENCE_DELTA = "inference.delta"
 
 
 def _bind[T: params.Params](
@@ -194,7 +140,7 @@ def _credential_methods(
             params.CredentialCreate,
             lambda p: service.create(
                 kind=p.kind,
-                source=p.credential_input(),
+                source=p.source.to_input(),
             ),
         ),
         Method.CREDENTIAL_GET: _bind(
@@ -206,7 +152,7 @@ def _credential_methods(
             lambda p: service.replace_source(
                 p.id,
                 expected_revision=p.expected_revision,
-                source=p.credential_input(),
+                source=p.source.to_input(),
             ),
         ),
         Method.CREDENTIAL_DELETE: _bind(

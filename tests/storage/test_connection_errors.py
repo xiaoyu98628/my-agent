@@ -17,6 +17,7 @@ from sqlalchemy.exc import DBAPIError, EmulatedDBAPIException, IntegrityError, I
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
+from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings, PostgreSQLSettings
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database, open_database
@@ -141,9 +142,9 @@ async def test_memory_error_preserves_identity_and_releases_migration_guard(tmp_
                     await load_migration_history()
             else:
                 with patch.object(command, "upgrade", side_effect=original):
-                    await ensure_database_schema(db)
+                    await ensure_database_schema(db, metadata=load_model_metadata())
         assert caught.value is original
-        await ensure_database_schema(db)
+        await ensure_database_schema(db, metadata=load_model_metadata())
 
 
 async def test_cancel_with_cleanup_failure(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

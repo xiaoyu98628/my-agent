@@ -55,6 +55,28 @@ async def provider_id(database: Database) -> UUID:
     return await _provider(database)
 
 
+@pytest.mark.asyncio
+async def test_model_display_name_write_limit_preserves_legacy_reads(
+    database: Database, models: ModelService, provider_id: UUID
+) -> None:
+    config = replace(_input(provider_id, remote="m" * 257), display_name="模" * 256)
+    legacy = replace(config, display_name=config.display_name + "型")
+    with pytest.raises(ModelValidationError) as creating:
+        await models.create(legacy)
+    assert creating.value.error is ModelCode.INVALID
+    item = await models.create(config)
+    with pytest.raises(ModelValidationError) as updating:
+        await models.update(item.id, config=legacy, expected_revision=item.revision)
+    assert updating.value.error is ModelCode.INVALID
+    assert (await models.list_models()).items == (item,)
+
+    async with database.transaction() as session:
+        await session.execute(update(Model).where(Model.id == item.id).values(display_name=legacy.display_name))
+    assert (await models.get(item.id)).config == legacy
+    saved = await models.update(item.id, config=config, expected_revision=item.revision)
+    assert saved.config == config and saved.revision == item.revision + 1
+
+
 @pytest.mark.parametrize("count", [0, -1, True, 2**31])
 def test_token_limits(count: int) -> None:
     config = _input(uuid7())

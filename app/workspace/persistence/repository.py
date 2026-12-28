@@ -10,7 +10,7 @@ from app.storage.codes import DatabaseCode
 from app.storage.engine import SQLITE_BEGIN_IMMEDIATE
 from app.storage.errors import DatabaseOperationError
 from app.storage.orm.reading import reading_rows
-from app.storage.versioning import MAX_REVISION
+from app.versioning import MAX_REVISION
 from app.workspace.codes import WorkspaceCode
 from app.workspace.errors import WorkspaceValidationError
 from app.workspace.persistence.models import Workspace, WorkspaceGroup

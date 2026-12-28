@@ -19,7 +19,7 @@ from app.inference.chat_completions import model_warning_policy
 from app.runtime.codes import RuntimeCode
 from app.runtime.resources import wait_for_resource_cleanup
 
-type Entry = Callable[[Application], int | Awaitable[int]]
+type Entry = Callable[[Application], Awaitable[int]]
 
 
 _STARTUP_EVENTS: dict[StartupStage, str] = {
@@ -79,9 +79,7 @@ async def _run_entry(settings: Settings, entry: Entry, environment: Mapping[str,
 
     try:
         async with _ApplicationScope(settings, environment) as app:
-            # 保留短同步入口。标准流读写一律走异步入口。
-            result = entry(app)
-            return result if isinstance(result, int) else await result
+            return await entry(app)
 
     except asyncio.CancelledError:
         if terminating:

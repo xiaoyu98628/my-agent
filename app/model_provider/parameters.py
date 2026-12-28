@@ -2,26 +2,17 @@
 
 from typing import Annotated, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BeforeValidator, Field, field_validator, model_validator
 
-type _Effort = Annotated[str, Field(pattern=r"^[^\s\x00-\x1f\x7f-\x9f]+$")]
+from app.model_provider.schema import ModelSchema, ReasoningEffort, as_tuple
+
 type _StopSequence = Annotated[str, Field(min_length=1)]
 
 
-class _ParameterModel(BaseModel):
-    model_config = ConfigDict(
-        strict=True,
-        extra="forbid",
-        frozen=True,
-        allow_inf_nan=False,
-        hide_input_in_errors=True,
-    )
-
-
-class ReasoningParameters(_ParameterModel):
+class ReasoningParameters(ModelSchema):
     """通过推理等级或 Token 预算配置推理，第一版每次选择一种方式。"""
 
-    effort: _Effort | None = None
+    effort: ReasoningEffort | None = None
     budget_tokens: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
@@ -32,7 +23,7 @@ class ReasoningParameters(_ParameterModel):
         return self
 
 
-class ModelParameters(_ParameterModel):
+class ModelParameters(ModelSchema):
     """保存第一版生成参数，未提供的字段继承上层配置，显式 None 清除已有值。"""
 
     version: int = Field(ge=1, le=1)
@@ -43,14 +34,8 @@ class ModelParameters(_ParameterModel):
     frequency_penalty: float | None = None
     presence_penalty: float | None = None
     seed: int | None = None
-    stop: tuple[_StopSequence, ...] | None = None
+    stop: Annotated[tuple[_StopSequence, ...], BeforeValidator(as_tuple)] | None = None
     reasoning: ReasoningParameters | None = None
-
-    @field_validator("stop", mode="before")
-    @classmethod
-    def normalize_stop(cls, value: object) -> object:
-        """接收 JSON 数组，保留原始空格和换行符。"""
-        return tuple(value) if isinstance(value, list) else value
 
     @field_validator("stop")
     @classmethod

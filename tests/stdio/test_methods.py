@@ -11,10 +11,21 @@ from pydantic import ValidationError
 
 from app.credentials.codes import CredentialCode
 from app.credentials.errors import CredentialError
+from app.pagination import MAX_PAGE_OFFSET
 from app.stdio.codes import RpcCode
-from app.stdio.methods import ControlMethod, Event, Method
-from app.stdio.params import Change, CredentialCreate, InferenceParams
-from app.stdio.protocol import Request, encode_response
+from app.stdio.params import (
+    Change,
+    CredentialCreate,
+    GroupCreate,
+    GroupRename,
+    InferenceParams,
+    ModelConfig,
+    Params,
+    ProviderConfig,
+    WorkspaceConfig,
+    WorkspaceList,
+)
+from app.stdio.protocol import ControlMethod, Event, Method, Request, encode_response
 from app.stdio.router import Router
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
@@ -35,6 +46,40 @@ def test_documented_protocol() -> None:
 def test_reject_invalid_revision(revision: object) -> None:
     with pytest.raises(ValidationError):
         Change.model_validate({"id": str(uuid4()), "expected_revision": revision})
+
+
+def test_workspace_offset_boundaries() -> None:
+    assert WorkspaceList().offset == 0
+    assert WorkspaceList(offset=0).offset == 0
+    assert WorkspaceList(offset=MAX_PAGE_OFFSET).offset == 2**63 - 1
+
+    for invalid in (-1, 2**63, True, False, 1.0, "1", None):
+        with pytest.raises(ValidationError) as caught:
+            WorkspaceList.model_validate({"offset": invalid})
+        assert caught.value.errors()[0]["loc"] == ("offset",)
+
+
+@pytest.mark.parametrize(
+    ("schema", "field", "other"),
+    [
+        (GroupCreate, "name", {}),
+        (GroupRename, "name", {"id": str(uuid4()), "expected_revision": 1}),
+        (WorkspaceConfig, "name", {}),
+        (ProviderConfig, "name", {"base_url": "https://example.test/v1"}),
+        (ModelConfig, "display_name", {"provider_id": str(uuid4()), "remote_model_id": "m" * 257, "enabled": True}),
+    ],
+    ids=["group-create", "group-rename", "workspace", "provider", "model"],
+)
+def test_display_name_limit_at_protocol_boundary(schema: type[Params], field: str, other: dict[str, object]) -> None:
+    # 按 Unicode 码点计数。远端模型标识不属于本地显示名称。
+    name = "🦊" * 256
+    config = schema.model_validate({**other, field: name})
+    assert config.model_dump(mode="json", exclude_unset=True) == {**other, field: name}
+    with pytest.raises(ValidationError) as caught:
+        schema.model_validate({**other, field: name + "字"})
+    (error,) = caught.value.errors()
+    assert error["loc"] == (field,)
+    assert error["type"] == "string_too_long"
 
 
 @pytest.mark.parametrize(

@@ -21,7 +21,7 @@ from app.credentials.types import (
 from app.storage.codes import DatabaseCode
 from app.storage.errors import DatabaseOperationError
 from app.storage.orm.reading import reading_rows
-from app.storage.versioning import MAX_REVISION
+from app.versioning import MAX_REVISION
 
 # 凭据来源及解码所需的公共元信息。
 # 此处禁止包含 sealed_secret。

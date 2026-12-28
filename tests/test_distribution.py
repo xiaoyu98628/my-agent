@@ -19,7 +19,8 @@ def _install_wheel(tmp_path: Path) -> Path:
     # 由源码包构建 wheel，避免只验证工作树直接打包的路径。
     output = tmp_path / "dist"
     target = tmp_path / "installed"
-    uv = ["uv", "--offline", "--no-config", "--no-cache", "--no-python-downloads"]
+    # 内置后端与项目要求不匹配时，允许 uv 离线读取已缓存的 uv_build。
+    uv = ["uv", "--offline", "--no-config", "--no-python-downloads"]
     subprocess.run(
         [*uv, "build", "--python", sys.executable, "--out-dir", output, _ROOT],
         cwd=tmp_path,
@@ -28,7 +29,7 @@ def _install_wheel(tmp_path: Path) -> Path:
     )
     (wheel,) = output.glob("*.whl")
     subprocess.run(
-        [*uv, "pip", "install", "--python", sys.executable, "--no-deps", "--target", target, wheel],
+        [*uv, "--no-cache", "pip", "install", "--python", sys.executable, "--no-deps", "--target", target, wheel],
         cwd=tmp_path,
         check=True,
         timeout=30,
@@ -44,6 +45,7 @@ def test_installed_command_initializes_home(tmp_path: Path) -> None:
 
     # 普通包优先于开发环境的可编辑安装，缺包时禁止回退到源码入口。
     assert (target / "app/__init__.py").is_file()
+    assert not (target / "tests").exists()
     for script in (_MIGRATIONS / "versions").glob("*.py"):
         assert (target / script.relative_to(_ROOT)).read_bytes() == script.read_bytes()
 

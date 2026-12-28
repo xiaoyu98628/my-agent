@@ -22,7 +22,7 @@ from app.credentials.types import (
 )
 from app.storage.database import Database, repository_transaction
 from app.storage.errors import DatabaseConstraintError
-from app.storage.versioning import MAX_REVISION
+from app.versioning import MAX_REVISION
 
 
 def _check_source(source: CredentialInput) -> None:

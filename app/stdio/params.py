@@ -11,13 +11,14 @@ from langchain_core.messages import (
 )
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from app.credentials.types import CredentialInput, EnvReference
+from app.credentials.types import EnvReference
 from app.model_provider.capabilities import ModelCapabilities
 from app.model_provider.model_types import ModelInput
 from app.model_provider.parameters import ModelParameters
 from app.model_provider.provider_types import ProviderInput
-from app.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
-from app.storage.versioning import MAX_REVISION
+from app.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_OFFSET, MAX_PAGE_SIZE
+from app.validation import MAX_DISPLAY_NAME_CHARS
+from app.versioning import MAX_REVISION
 from app.workspace.types import (
     WorkspaceAction,
     WorkspaceInput,
@@ -27,6 +28,7 @@ from app.workspace.types import (
 type EntityId = Annotated[UUID, Field(strict=False)]
 type Revision = Annotated[int, Field(ge=1, le=MAX_REVISION)]
 type PageSize = Annotated[int, Field(ge=1, le=MAX_PAGE_SIZE)]
+type DisplayName = Annotated[str, Field(max_length=MAX_DISPLAY_NAME_CHARS)]
 
 
 class Params(BaseModel):
@@ -75,19 +77,19 @@ class CursorPage(Params):
 class GroupCreate(Params):
     """创建工作区分组。"""
 
-    name: str
+    name: DisplayName
 
 
 class GroupRename(Change):
     """按版本修改分组名称。"""
 
-    name: str
+    name: DisplayName
 
 
 class WorkspaceConfig(Params):
     """工作区公开配置。"""
 
-    name: str
+    name: DisplayName
     group_id: EntityId | None = None
     root_path: str | None = None
 
@@ -116,7 +118,7 @@ class WorkspaceList(Params):
     offset: int = Field(
         default=0,
         ge=0,
-        le=MAX_REVISION,
+        le=MAX_PAGE_OFFSET,
     )
 
     limit: PageSize = DEFAULT_PAGE_SIZE
@@ -162,25 +164,17 @@ class CredentialCreate(Params):
     kind: Literal["api_key"] = "api_key"
     source: Source
 
-    def credential_input(self) -> CredentialInput:
-        """转换为凭据服务支持的来源类型。"""
-        return self.source.to_input()
-
 
 class CredentialReplace(Change):
     """按版本替换凭据来源。"""
 
     source: Source
 
-    def credential_input(self) -> CredentialInput:
-        """转换为凭据服务支持的来源类型。"""
-        return self.source.to_input()
-
 
 class ProviderConfig(Params):
     """模型供应商完整配置。"""
 
-    name: str
+    name: DisplayName
     base_url: str
     protocol: Literal["chat_completions"] = "chat_completions"
     auth_type: Literal["none", "api_key"] = "api_key"
@@ -204,7 +198,7 @@ class ModelConfig(Params):
 
     provider_id: EntityId
     remote_model_id: str
-    display_name: str
+    display_name: DisplayName
     enabled: bool
 
     context_window: int | None = None
