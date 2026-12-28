@@ -14,7 +14,8 @@ from app.bootstrap.model_registry import load_model_metadata
 from app.runtime import paths
 
 # 固定初始迁移的顺序。将来 ORM 新增表时，这段历史仍应能够独立回放。
-_INITIAL_TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "models")
+_VERSIONED_TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "conversations", "models")
+_INITIAL_TABLES = (*_VERSIONED_TABLES, "conversation_entries")
 
 
 def _history(directory: ScriptDirectory) -> list[Script]:
@@ -55,7 +56,7 @@ def _verify_schema(connection: Connection) -> None:
         expected_unique = {tuple(c.columns.keys()) for c in table.constraints if isinstance(c, UniqueConstraint)}
         assert {tuple(c["column_names"]) for c in inspector.get_unique_constraints(table.name)} == expected_unique
         expected_checks = {c.name for c in table.constraints if isinstance(c, CheckConstraint)}
-        # RevisionMixin 在列上定义约束，Alembic 的自动差异检查可能漏掉它。
+        # 即使以后出现列级约束，也要独立核对，不能只依赖 Alembic 的差异检查。
         expected_checks.update(
             constraint.name
             for column in table.columns
@@ -74,6 +75,8 @@ def _verify_schema(connection: Connection) -> None:
         ("model_providers", "credential_id", "credentials", "RESTRICT"),
         ("models", "provider_id", "model_providers", "RESTRICT"),
         ("workspaces", "group_id", "workspace_groups", "SET NULL"),
+        ("conversations", "workspace_id", "workspaces", "RESTRICT"),
+        ("conversation_entries", "conversation_id", "conversations", "RESTRICT"),
     ):
         (key,) = inspector.get_foreign_keys(child)
         # 凭据删除依赖驱动报告的约束名称与 ORM 中的声明一致。
@@ -148,6 +151,12 @@ def _populate_initial_tables(connection: Connection, config: Config) -> None:
     )
     command.upgrade(config, "+1")
     connection.exec_driver_sql(
+        """INSERT INTO conversations (id, workspace_id, title, model_snapshot, created_at, updated_at)
+           SELECT '00000000000000000000000000000006', id, '测试会话', '{"version":1}',
+                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM workspaces"""
+    )
+    command.upgrade(config, "+1")
+    connection.exec_driver_sql(
         """INSERT INTO models (id, provider_id, remote_model_id, display_name, enabled, created_at, updated_at)
            SELECT '00000000000000000000000000000003', id, 'demo-chat', '测试模型', TRUE,
                   CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM model_providers"""
@@ -157,6 +166,13 @@ def _populate_initial_tables(connection: Connection, config: Config) -> None:
            JOIN model_providers p ON m.provider_id = p.id
            JOIN credentials c ON p.credential_id = c.id"""
     ).one() == ("DEMO_TOKEN", "测试连接", "demo-chat")
+    command.upgrade(config, "+1")
+    connection.exec_driver_sql(
+        """INSERT INTO conversation_entries (id, conversation_id, run_id, sequence, kind, data, created_at, updated_at)
+           SELECT '00000000000000000000000000000007', id, '00000000000000000000000000000008', 1,
+                  'user_message', '{"version":1,"blocks":[{"type":"text","text":"你好"}]}',
+                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM conversations"""
+    )
 
 
 @pytest_asyncio.fixture
@@ -171,21 +187,24 @@ async def test_model_revision_preserves_existing_workspace(
 ) -> None:
     def replay(connection: Connection) -> None:
         project_config.attributes["connection"] = connection
-        # 新链最后创建 models。回退再重建它时，工作区与分组的关联必须保持不变。
-        command.downgrade(project_config, "-1")
+        # 先回退条目和模型，检查较早创建的会话与工作区不受影响。
+        command.downgrade(project_config, "-2")
         assert not inspect(connection).has_table("models")
-        command.upgrade(project_config, "+1")
+        assert not inspect(connection).has_table("conversation_entries")
+        command.upgrade(project_config, "+2")
         assert inspect(connection).has_table("models")
+        assert inspect(connection).has_table("conversation_entries")
         assert connection.exec_driver_sql(
-            """SELECT w.name, g.name FROM workspaces w
+            """SELECT w.name, g.name, c.title FROM workspaces w
+               JOIN conversations c ON c.workspace_id = w.id
                JOIN workspace_groups g ON w.group_id = g.id"""
-        ).one() == ("测试工作区", "测试分组")
+        ).one() == ("测试工作区", "测试分组", "测试会话")
 
     await populated_connection.run_sync(replay)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("table", _INITIAL_TABLES)
+@pytest.mark.parametrize("table", _VERSIONED_TABLES)
 async def test_initial_revision_is_a_positive_integer(populated_connection: AsyncConnection, table: str) -> None:
     # 使用迁移创建的真实表和原生 SQL，避免 ORM 的校验或默认值掩盖数据库缺陷。
     connection = populated_connection
@@ -218,6 +237,13 @@ async def test_initial_revision_is_a_positive_integer(populated_connection: Asyn
         ("UPDATE model_providers SET auth_type = 'bearer'", "ck_model_providers_auth_type_valid"),
         ("UPDATE model_providers SET auth_type = 'x_api_key'", "ck_model_providers_auth_type_valid"),
         ("UPDATE models SET max_output_tokens = 0", "ck_models_max_output_tokens_valid"),
+        ("UPDATE conversations SET title = '   '", "ck_conversations_title_not_blank"),
+        ("UPDATE conversations SET title_source = 'auto'", "ck_conversations_title_source_valid"),
+        ("UPDATE conversations SET last_sequence = -1", "ck_conversations_last_sequence_valid"),
+        ("UPDATE conversation_entries SET sequence = 0", "ck_conversation_entries_sequence_valid"),
+        ("UPDATE conversation_entries SET run_id = NULL", "ck_conversation_entries_kind_run_valid"),
+        ("UPDATE conversation_entries SET kind = 'model_changed'", "ck_conversation_entries_kind_run_valid"),
+        ("UPDATE conversation_entries SET kind = 'unexpected'", "ck_conversation_entries_kind_run_valid"),
     ],
 )
 async def test_initial_check_constraints_reject_invalid_data(
@@ -236,16 +262,27 @@ async def test_downgrade_preserves_rows_in_remaining_tables(
         command.downgrade(project_config, "-1")
 
     # PostgreSQL 发生约束错误后需要回滚到保存点，才能在外层事务中继续回退版本。
-    for statement in ("DELETE FROM credentials", "DELETE FROM model_providers"):
+    for statement in (
+        "DELETE FROM credentials",
+        "DELETE FROM model_providers",
+        "DELETE FROM workspaces",
+        "DELETE FROM conversations",
+    ):
         with pytest.raises(IntegrityError):
             async with populated_connection.begin_nested():
                 await populated_connection.exec_driver_sql(statement)
 
     await populated_connection.run_sync(downgrade)
+    result = await populated_connection.exec_driver_sql("SELECT title FROM conversations")
+    assert result.scalar_one() == "测试会话"
+    await populated_connection.run_sync(downgrade)
     result = await populated_connection.exec_driver_sql(
         "SELECT p.name, c.env_name FROM model_providers p JOIN credentials c ON p.credential_id = c.id"
     )
     assert result.one() == ("测试连接", "DEMO_TOKEN")
+    await populated_connection.run_sync(downgrade)
+    result = await populated_connection.exec_driver_sql("SELECT name FROM workspaces")
+    assert result.scalar_one() == "测试工作区"
     await populated_connection.run_sync(downgrade)
     result = await populated_connection.exec_driver_sql("SELECT name FROM workspace_groups")
     assert result.scalar_one() == "测试分组"

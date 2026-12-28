@@ -1,8 +1,8 @@
 """create model_providers
 
-Revision ID: e062e10bf64d
-Revises: 35be1317f3f4
-Create Date: 2026-12-24 15:54:31.305325
+Revision ID: 87247e5251a0
+Revises: f85928205877
+Create Date: 2026-12-28 13:33:15.942250
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "e062e10bf64d"
-down_revision: str | Sequence[str] | None = "35be1317f3f4"
+revision: str = "87247e5251a0"
+down_revision: str | Sequence[str] | None = "f85928205877"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -40,17 +40,7 @@ def upgrade() -> None:
         ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, comment="更新时间"),
-        sa.Column(
-            "revision",
-            sa.BigInteger(),
-            server_default=sa.text("1"),
-            nullable=False,
-            comment="乐观锁版本号",
-        ),
-        sa.CheckConstraint(
-            "revision >= 1 AND revision = CAST(revision AS BIGINT)",
-            name=op.f("ck_model_providers_revision_valid"),
-        ),
+        sa.Column("revision", sa.BigInteger(), server_default=sa.text("1"), nullable=False, comment="乐观锁版本号"),
         sa.CheckConstraint(
             "NOT enabled OR auth_type = 'none' OR credential_id IS NOT NULL",
             name=op.f("ck_model_providers_enabled_auth_has_credential"),
@@ -62,6 +52,9 @@ def upgrade() -> None:
         sa.CheckConstraint("length(trim(base_url)) > 0", name=op.f("ck_model_providers_base_url_not_blank")),
         sa.CheckConstraint("length(trim(name)) > 0", name=op.f("ck_model_providers_name_not_blank")),
         sa.CheckConstraint("length(trim(protocol)) > 0", name=op.f("ck_model_providers_protocol_not_blank")),
+        sa.CheckConstraint(
+            "revision >= 1 AND revision = CAST(revision AS BIGINT)", name=op.f("ck_model_providers_revision_valid")
+        ),
         sa.ForeignKeyConstraint(
             ["credential_id"],
             ["credentials.id"],

@@ -15,6 +15,7 @@ class Credential(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     __tablename__ = "credentials"
 
     __table_args__ = (
+        RevisionMixin.revision_constraint(),
         CheckConstraint("length(kind) > 0 AND kind = trim(kind)", name="kind_valid"),
         CheckConstraint(
             "length(env_name) > 0 AND env_name = trim(env_name) AND env_name NOT LIKE '%=%'",

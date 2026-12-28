@@ -16,6 +16,7 @@ class Provider(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     __tablename__ = "model_providers"
 
     __table_args__ = (
+        RevisionMixin.revision_constraint(),
         UniqueConstraint("credential_id"),
         CheckConstraint("length(trim(name)) > 0", name="name_not_blank"),
         CheckConstraint("length(trim(protocol)) > 0", name="protocol_not_blank"),
@@ -62,6 +63,7 @@ class Model(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     __tablename__ = "models"
 
     __table_args__ = (
+        RevisionMixin.revision_constraint(),
         UniqueConstraint("provider_id", "remote_model_id"),
         CheckConstraint("length(trim(display_name)) > 0", name="display_name_not_blank"),
         CheckConstraint(

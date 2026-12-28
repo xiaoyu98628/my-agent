@@ -1,8 +1,8 @@
 """create models
 
-Revision ID: a46b523de3a1
-Revises: 8f1bcab8365e
-Create Date: 2026-12-24 15:54:31.312991
+Revision ID: 6825cae9f3bd
+Revises: f5020fbd4a1d
+Create Date: 2026-12-28 13:33:15.950240
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "a46b523de3a1"
-down_revision: str | Sequence[str] | None = "8f1bcab8365e"
+revision: str = "6825cae9f3bd"
+down_revision: str | Sequence[str] | None = "f5020fbd4a1d"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -54,17 +54,7 @@ def upgrade() -> None:
         ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, comment="更新时间"),
-        sa.Column(
-            "revision",
-            sa.BigInteger(),
-            server_default=sa.text("1"),
-            nullable=False,
-            comment="乐观锁版本号",
-        ),
-        sa.CheckConstraint(
-            "revision >= 1 AND revision = CAST(revision AS BIGINT)",
-            name=op.f("ck_models_revision_valid"),
-        ),
+        sa.Column("revision", sa.BigInteger(), server_default=sa.text("1"), nullable=False, comment="乐观锁版本号"),
         sa.CheckConstraint(
             "context_window > 0 AND context_window = CAST(context_window AS INTEGER)",
             name=op.f("ck_models_context_window_valid"),
@@ -77,6 +67,9 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "max_output_tokens > 0 AND max_output_tokens = CAST(max_output_tokens AS INTEGER)",
             name=op.f("ck_models_max_output_tokens_valid"),
+        ),
+        sa.CheckConstraint(
+            "revision >= 1 AND revision = CAST(revision AS BIGINT)", name=op.f("ck_models_revision_valid")
         ),
         sa.ForeignKeyConstraint(
             ["provider_id"],

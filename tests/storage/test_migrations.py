@@ -22,8 +22,7 @@ from app.runtime import paths
 from app.storage import migrations
 from app.storage.engine import create_database_engine
 from app.storage.migrations.revisions import split_by_table
-
-_TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "models")
+from tests.storage.schema_checks import ORM_TABLES
 
 _REVISION = """
 from alembic import op
@@ -80,14 +79,18 @@ def _autogenerate(migration_scripts: Path, *options: str) -> list[Script]:
 
 def _assert_initial_chain(config: Config, scripts: list[Script]) -> None:
     parent = None
-    for table, script in zip(_TABLES, scripts, strict=True):
+    metadata = model_registry.load_model_metadata()
+    time_columns = {"workspaces": 5, "conversations": 6}
+    for table, script in zip(ORM_TABLES, scripts, strict=True):
         assert script.down_revision == parent
         assert script.doc == f"create {table}"
         source = Path(script.path).read_text(encoding="utf-8")
         assert source.count("op.create_table(") == source.count("op.drop_table(") == 1
         assert "UTCDateTime" not in source
         assert "app.storage" not in source
-        assert source.count("sa.DateTime(timezone=True)") == (5 if table == "workspaces" else 2)
+        assert source.count("sa.DateTime(timezone=True)") == time_columns.get(table, 2)
+        if "revision" in metadata.tables[table].c:
+            assert source.count(f"ck_{table}_revision_valid") == 1
         parent = script.revision
     assert ScriptDirectory.from_config(config).get_heads() == [parent]
 
@@ -109,7 +112,7 @@ def test_programmatic_revision_without_hook_uses_default_generation(migration_sc
     assert "UTCDateTime" not in source
     assert "app.storage" not in source
     assert "sa.DateTime(timezone=True)" in source
-    assert source.count("op.create_table(") == len(_TABLES)
+    assert source.count("op.create_table(") == len(ORM_TABLES)
 
 
 def test_programmatic_split_on_empty_connection_skips_local_config(migration_scripts: Path) -> None:
@@ -390,7 +393,11 @@ def test_split_revisions_render_sql_for_both_backends(initial_config: Config) ->
         )
         assert "uq_models_provider_id_remote_model_id" in sql
         assert "ck_credentials_source_fields" in sql
-        assert sql.count("ON DELETE RESTRICT") == 2
+        assert sql.index("CREATE TABLE workspaces") < sql.index("CREATE TABLE conversations")
+        assert sql.index("CREATE TABLE conversations") < sql.index("CREATE TABLE conversation_entries")
+        assert "ck_conversations_revision_valid" in sql
+        assert "uq_conversation_entries_conversation_id_sequence" in sql
+        assert sql.count("ON DELETE RESTRICT") == 4
         assert sql.count("ON DELETE SET NULL") == 1
         if dialect == "postgresql":
             assert "id UUID" in sql
@@ -428,7 +435,7 @@ def _round_trip(connection: Connection, config: Config) -> None:
     for count, script in enumerate(scripts, start=1):
         command.upgrade(config, "+1")
         assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == script.revision
-        assert [name for name in _TABLES if inspect(connection).has_table(name)] == list(_TABLES[:count])
+        assert [name for name in ORM_TABLES if inspect(connection).has_table(name)] == list(ORM_TABLES[:count])
     schema = inspect(connection)
     if connection.dialect.name == "postgresql":
         assert set(schema.get_temp_table_names()) == {*metadata.tables, "alembic_version", "migration_guard"}
@@ -446,7 +453,7 @@ def _round_trip(connection: Connection, config: Config) -> None:
     command.current(config, check_heads=True)
     for count in reversed(range(len(scripts))):
         command.downgrade(config, "-1")
-        assert [name for name in _TABLES if inspect(connection).has_table(name)] == list(_TABLES[:count])
+        assert [name for name in ORM_TABLES if inspect(connection).has_table(name)] == list(ORM_TABLES[:count])
         remaining = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one_or_none()
         assert remaining == (scripts[count - 1].revision if count else None)
     command.upgrade(config, "head")

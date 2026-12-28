@@ -1,14 +1,19 @@
 """定义工作区分组和工作区的数据库映射。"""
 
-from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import JSON, CheckConstraint, ForeignKey, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.storage.orm.base import Base
-from app.storage.orm.mixins import DeletedAtMixin, RevisionMixin, TimestampMixin, UUIDPrimaryKeyMixin
-from app.storage.orm.types import UTCDateTime
+from app.storage.orm.mixins import (
+    ArchivedAtMixin,
+    DeletedAtMixin,
+    PinnedAtMixin,
+    RevisionMixin,
+    TimestampMixin,
+    UUIDPrimaryKeyMixin,
+)
 
 
 class WorkspaceGroup(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
@@ -17,6 +22,7 @@ class WorkspaceGroup(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     __tablename__ = "workspace_groups"
 
     __table_args__ = (
+        RevisionMixin.revision_constraint(),
         CheckConstraint("length(trim(name)) > 0", name="name_not_blank"),
         {"comment": "工作区分组"},
     )
@@ -27,12 +33,21 @@ class WorkspaceGroup(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     )
 
 
-class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, DeletedAtMixin, RevisionMixin, Base):
+class Workspace(
+    UUIDPrimaryKeyMixin,
+    PinnedAtMixin,
+    ArchivedAtMixin,
+    TimestampMixin,
+    DeletedAtMixin,
+    RevisionMixin,
+    Base,
+):
     """工作区的目录配置和生命周期状态。"""
 
     __tablename__ = "workspaces"
 
     __table_args__ = (
+        RevisionMixin.revision_constraint(),
         UniqueConstraint("root_path"),
         CheckConstraint("length(trim(name)) > 0", name="name_not_blank"),
         CheckConstraint(
@@ -62,14 +77,4 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, DeletedAtMixin, RevisionMix
         JSON(none_as_null=True),
         default=list,
         comment="附加目录的绝对路径列表",
-    )
-
-    pinned_at: Mapped[datetime | None] = mapped_column(
-        UTCDateTime(),
-        comment="置顶时间",
-    )
-
-    archived_at: Mapped[datetime | None] = mapped_column(
-        UTCDateTime(),
-        comment="归档时间",
     )

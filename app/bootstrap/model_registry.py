@@ -2,6 +2,7 @@
 
 from sqlalchemy import MetaData
 
+from app.conversation.persistence.models import Conversation, ConversationEntry
 from app.credentials.persistence.models import Credential
 from app.model_provider.persistence.models import Model, Provider
 from app.storage.metadata import validate_model_metadata
@@ -14,6 +15,8 @@ _ORM_MODELS: tuple[type[Base], ...] = (
     Model,
     WorkspaceGroup,
     Workspace,
+    Conversation,
+    ConversationEntry,
 )
 
 

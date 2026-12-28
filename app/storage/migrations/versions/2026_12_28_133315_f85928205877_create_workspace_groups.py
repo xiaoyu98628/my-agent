@@ -1,8 +1,8 @@
 """create workspace_groups
 
-Revision ID: 35be1317f3f4
-Revises: 57442e8b5497
-Create Date: 2026-12-24 15:54:31.302670
+Revision ID: f85928205877
+Revises: 9c938e03823e
+Create Date: 2026-12-28 13:33:15.939193
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "35be1317f3f4"
-down_revision: str | Sequence[str] | None = "57442e8b5497"
+revision: str = "f85928205877"
+down_revision: str | Sequence[str] | None = "9c938e03823e"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -26,18 +26,11 @@ def upgrade() -> None:
         sa.Column("name", sa.Text(), nullable=False, comment="分组名称"),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, comment="更新时间"),
-        sa.Column(
-            "revision",
-            sa.BigInteger(),
-            server_default=sa.text("1"),
-            nullable=False,
-            comment="乐观锁版本号",
-        ),
-        sa.CheckConstraint(
-            "revision >= 1 AND revision = CAST(revision AS BIGINT)",
-            name=op.f("ck_workspace_groups_revision_valid"),
-        ),
+        sa.Column("revision", sa.BigInteger(), server_default=sa.text("1"), nullable=False, comment="乐观锁版本号"),
         sa.CheckConstraint("length(trim(name)) > 0", name=op.f("ck_workspace_groups_name_not_blank")),
+        sa.CheckConstraint(
+            "revision >= 1 AND revision = CAST(revision AS BIGINT)", name=op.f("ck_workspace_groups_revision_valid")
+        ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_workspace_groups")),
         comment="工作区分组",
     )

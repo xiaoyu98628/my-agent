@@ -13,7 +13,15 @@ from sqlalchemy.orm import DeclarativeBase, Mapped
 from app.config.database import DatabaseSettings
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseConstraintError
-from app.storage.orm.mixins import CreatedAtMixin, DeletedAtMixin, RevisionMixin, TimestampMixin, UUIDPrimaryKeyMixin
+from app.storage.orm.mixins import (
+    ArchivedAtMixin,
+    CreatedAtMixin,
+    DeletedAtMixin,
+    PinnedAtMixin,
+    RevisionMixin,
+    TimestampMixin,
+    UUIDPrimaryKeyMixin,
+)
 
 
 class _Base(DeclarativeBase):
@@ -40,6 +48,17 @@ class _Link(UUIDPrimaryKeyMixin, DeletedAtMixin, _Base):
 
 class _Versioned(UUIDPrimaryKeyMixin, RevisionMixin, _Base):
     __tablename__ = "test_versioned"
+    __table_args__ = (RevisionMixin.revision_constraint(),)
+
+
+class _Listed(
+    RevisionMixin, DeletedAtMixin, TimestampMixin, ArchivedAtMixin, PinnedAtMixin, UUIDPrimaryKeyMixin, _Base
+):
+    # 故意反转继承顺序，只有显式 sort_order 才能维持约定的字段顺序。
+    __tablename__ = "test_listed"
+    __table_args__ = (RevisionMixin.revision_constraint(),)
+
+    title: Mapped[str]
 
 
 @pytest_asyncio.fixture
@@ -67,6 +86,21 @@ def test_deleted_at_does_not_require_timestamps() -> None:
     links = _Base.metadata.tables["test_links"]
     assert set(links.columns.keys()) == {"id", "deleted_at"}
     assert links.c.deleted_at.nullable
+
+
+def test_common_fields_follow_declared_order_even_when_mixins_are_reversed() -> None:
+    listed = _Base.metadata.tables["test_listed"]
+    assert list(listed.c.keys()) == [
+        "id",
+        "title",
+        "pinned_at",
+        "archived_at",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+        "revision",
+    ]
+    assert listed.c.pinned_at.nullable and listed.c.archived_at.nullable
 
 
 @pytest.mark.asyncio

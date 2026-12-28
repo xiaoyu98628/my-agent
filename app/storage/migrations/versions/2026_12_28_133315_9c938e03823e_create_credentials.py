@@ -1,8 +1,8 @@
 """create credentials
 
-Revision ID: 57442e8b5497
+Revision ID: 9c938e03823e
 Revises:
-Create Date: 2026-12-24 15:54:31.298873
+Create Date: 2026-12-28 13:33:15.934853
 """
 
 from collections.abc import Sequence
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "57442e8b5497"
+revision: str = "9c938e03823e"
 down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -33,17 +33,7 @@ def upgrade() -> None:
         sa.Column("sealed_secret", sa.LargeBinary(), nullable=True, comment="凭据密文（仅 encrypted）"),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, comment="更新时间"),
-        sa.Column(
-            "revision",
-            sa.BigInteger(),
-            server_default=sa.text("1"),
-            nullable=False,
-            comment="乐观锁版本号",
-        ),
-        sa.CheckConstraint(
-            "revision >= 1 AND revision = CAST(revision AS BIGINT)",
-            name=op.f("ck_credentials_revision_valid"),
-        ),
+        sa.Column("revision", sa.BigInteger(), server_default=sa.text("1"), nullable=False, comment="乐观锁版本号"),
         sa.CheckConstraint(
             "(source = 'env' AND env_name IS NOT NULL "
             "AND key_id IS NULL AND format_version IS NULL AND sealed_secret IS NULL) "
@@ -62,6 +52,9 @@ def upgrade() -> None:
         sa.CheckConstraint("length(key_id) > 0 AND key_id = trim(key_id)", name=op.f("ck_credentials_key_id_valid")),
         sa.CheckConstraint("length(kind) > 0 AND kind = trim(kind)", name=op.f("ck_credentials_kind_valid")),
         sa.CheckConstraint("length(sealed_secret) > 0", name=op.f("ck_credentials_sealed_secret_not_empty")),
+        sa.CheckConstraint(
+            "revision >= 1 AND revision = CAST(revision AS BIGINT)", name=op.f("ck_credentials_revision_valid")
+        ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_credentials")),
         comment="系统凭据的来源与存储信息",
     )
