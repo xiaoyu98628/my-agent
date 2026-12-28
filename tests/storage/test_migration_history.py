@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.bootstrap.model_registry import load_model_metadata
 from app.runtime import paths
+from tests.storage.schema_checks import check_foreign_keys
 
 # 固定初始迁移的顺序。将来 ORM 新增表时，这段历史仍应能够独立回放。
 _VERSIONED_TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "conversations", "models")
@@ -71,21 +72,7 @@ def _verify_schema(connection: Connection) -> None:
             for column in columns:
                 assert column.get("comment") == table.c[column["name"]].comment
 
-    for child, column, parent, on_delete in (
-        ("model_providers", "credential_id", "credentials", "RESTRICT"),
-        ("models", "provider_id", "model_providers", "RESTRICT"),
-        ("workspaces", "group_id", "workspace_groups", "SET NULL"),
-        ("conversations", "workspace_id", "workspaces", "RESTRICT"),
-        ("conversation_entries", "conversation_id", "conversations", "RESTRICT"),
-    ):
-        (key,) = inspector.get_foreign_keys(child)
-        # 凭据删除依赖驱动报告的约束名称与 ORM 中的声明一致。
-        (declared,) = metadata.tables[child].foreign_key_constraints
-        assert key["name"] == declared.name
-        assert key["constrained_columns"] == [column]
-        assert key["referred_table"] == parent
-        assert key["referred_columns"] == ["id"]
-        assert key.get("options", {}).get("ondelete") == on_delete
+    check_foreign_keys(inspector, metadata)
 
 
 def _assert_step(connection: Connection, count: int, revision: str | None) -> None:
@@ -240,8 +227,35 @@ async def test_initial_revision_is_a_positive_integer(populated_connection: Asyn
         ("UPDATE conversations SET title = '   '", "ck_conversations_title_not_blank"),
         ("UPDATE conversations SET title_source = 'auto'", "ck_conversations_title_source_valid"),
         ("UPDATE conversations SET last_sequence = -1", "ck_conversations_last_sequence_valid"),
+        (
+            "UPDATE conversations SET parent_conversation_id = id, fork_sequence = 1, last_sequence = 1",
+            "ck_conversations_parent_valid",
+        ),
+        ("UPDATE conversations SET fork_sequence = 2, last_sequence = 1", "ck_conversations_fork_sequence_valid"),
+        (
+            "UPDATE conversations SET title_source = 'manual', branch_title_number = 2, "
+            "fork_sequence = 1, last_sequence = 1",
+            "ck_conversations_branch_title_number_valid",
+        ),
+        (
+            "UPDATE conversations SET title_source = 'generated', branch_title_number = 1, "
+            "fork_sequence = 1, last_sequence = 1",
+            "ck_conversations_branch_title_number_valid",
+        ),
         ("UPDATE conversation_entries SET sequence = 0", "ck_conversation_entries_sequence_valid"),
         ("UPDATE conversation_entries SET run_id = NULL", "ck_conversation_entries_kind_run_valid"),
+        (
+            "UPDATE conversation_entries SET source_entry_id = id, source_run_id = run_id, run_id = NULL",
+            "ck_conversation_entries_source_entry_valid",
+        ),
+        (
+            "UPDATE conversation_entries SET source_entry_id = conversation_id, source_run_id = run_id",
+            "ck_conversation_entries_kind_run_valid",
+        ),
+        (
+            "UPDATE conversation_entries SET source_entry_id = conversation_id, run_id = NULL",
+            "ck_conversation_entries_kind_run_valid",
+        ),
         ("UPDATE conversation_entries SET kind = 'model_changed'", "ck_conversation_entries_kind_run_valid"),
         ("UPDATE conversation_entries SET kind = 'unexpected'", "ck_conversation_entries_kind_run_valid"),
     ],
@@ -251,6 +265,49 @@ async def test_initial_check_constraints_reject_invalid_data(
 ) -> None:
     with pytest.raises(IntegrityError, match=constraint):
         await populated_connection.exec_driver_sql(statement)
+
+
+@pytest.mark.asyncio
+async def test_branch_snapshot_survives_parent_deletion(populated_connection: AsyncConnection) -> None:
+    connection = populated_connection
+    await connection.exec_driver_sql("UPDATE conversations SET last_sequence = 1")
+    await connection.exec_driver_sql(
+        """INSERT INTO conversations
+               (id, workspace_id, parent_conversation_id, fork_sequence, last_sequence, title,
+                title_source, branch_title_number, model_snapshot, created_at, updated_at)
+           SELECT '00000000000000000000000000000009', workspace_id, id, 1, 1, title,
+                  'generated', 2, model_snapshot, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+           FROM conversations"""
+    )
+    await connection.exec_driver_sql(
+        """INSERT INTO conversation_entries
+               (id, conversation_id, source_entry_id, source_run_id, sequence, kind, data, created_at, updated_at)
+           SELECT '0000000000000000000000000000000a', '00000000000000000000000000000009',
+                  id, run_id, sequence, kind, data, created_at, updated_at FROM conversation_entries"""
+    )
+    original = await connection.exec_driver_sql("SELECT data FROM conversation_entries WHERE run_id IS NOT NULL")
+    original_data = original.scalar_one()
+
+    # 原消息失效后，分支的有效历史仍然能独立读取。
+    await connection.exec_driver_sql(
+        "UPDATE conversation_entries SET superseded_at = CURRENT_TIMESTAMP WHERE run_id IS NOT NULL"
+    )
+    visible = await connection.exec_driver_sql("SELECT data FROM conversation_entries WHERE superseded_at IS NULL")
+    assert visible.scalar_one() == original_data
+
+    await connection.exec_driver_sql("DELETE FROM conversation_entries WHERE run_id IS NOT NULL")
+    await connection.exec_driver_sql("DELETE FROM conversations WHERE id = '00000000000000000000000000000006'")
+    branch = await connection.exec_driver_sql(
+        "SELECT parent_conversation_id, fork_sequence, branch_title_number, last_sequence FROM conversations"
+    )
+    assert branch.one() == (None, 1, 2, 1)
+    snapshot = await connection.exec_driver_sql(
+        """SELECT run_id, sequence, data, superseded_at FROM conversation_entries
+           WHERE conversation_id = '00000000000000000000000000000009'
+             AND source_entry_id = '00000000000000000000000000000007'
+             AND source_run_id = '00000000000000000000000000000008'"""
+    )
+    assert snapshot.one() == (None, 1, original_data, None)
 
 
 @pytest.mark.asyncio

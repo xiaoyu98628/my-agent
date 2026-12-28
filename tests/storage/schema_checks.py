@@ -1,4 +1,7 @@
-"""为 ORM、迁移和启动测试提供当前表清单和只读的数据库版本检查。"""
+"""为 ORM、迁移和启动测试提供表清单、外键和数据库版本检查。"""
+
+from sqlalchemy import MetaData
+from sqlalchemy.engine import Inspector
 
 from app.storage.database import Database
 from app.storage.schema import load_migration_history, read_schema_version
@@ -13,6 +16,34 @@ ORM_TABLES = (
     "models",
     "conversation_entries",
 )
+
+
+def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
+    """逐列核对 ORM 和迁移建表后的外键，不依赖数据库返回多个约束的顺序。"""
+    expected = {
+        "model_providers": {"credential_id": ("credentials", "RESTRICT")},
+        "models": {"provider_id": ("model_providers", "RESTRICT")},
+        "workspaces": {"group_id": ("workspace_groups", "SET NULL")},
+        "conversations": {
+            "workspace_id": ("workspaces", "RESTRICT"),
+            "parent_conversation_id": ("conversations", "SET NULL"),
+        },
+        "conversation_entries": {"conversation_id": ("conversations", "RESTRICT")},
+    }
+    for table in ORM_TABLES:
+        targets = expected.get(table, {})
+        keys = inspector.get_foreign_keys(table)
+        declared = metadata.tables[table].foreign_key_constraints
+        assert len(keys) == len(declared) == len(targets)
+        assert {key["name"] for key in keys} == {constraint.name for constraint in declared}
+        assert {tuple(key["constrained_columns"]) for key in keys} == {(column,) for column in targets}
+        for key in keys:
+            (column,) = key["constrained_columns"]
+            parent, on_delete = targets[column]
+            assert key["name"] == f"fk_{table}_{column}_{parent}_id"
+            assert key["referred_table"] == parent
+            assert key["referred_columns"] == ["id"]
+            assert key.get("options", {}).get("ondelete") == on_delete
 
 
 async def check_schema_version(database: Database) -> None:

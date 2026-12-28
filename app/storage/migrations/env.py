@@ -11,6 +11,8 @@ from alembic.autogenerate.api import AutogenContext
 from alembic.util import CommandError
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.schema import CheckConstraint, conv
+from sqlalchemy.sql.elements import TextClause
 
 from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings, PostgreSQLSettings
@@ -33,13 +35,54 @@ if config.cmd_opts is not None and config.config_file_name is not None:
 
 target_metadata = load_model_metadata()
 
+# 为缩进、字符串引号和参数分隔符预留空间。
+_SQL_CHUNK_SIZE = 96
 
-def render_item(kind: str, obj: object, _context: AutogenContext) -> str | Literal[False]:
-    """让历史迁移只依赖 UTCDateTime 对应的数据库类型。"""
+
+def _render_sql_literal(sql: str) -> str:
+    """优先在逻辑运算符前分段，保留原文中的空格和转义字符。"""
+    parts: list[str] = []
+
+    while len(sql) > _SQL_CHUNK_SIZE:
+        window = sql[:_SQL_CHUNK_SIZE]
+
+        offset = max(window.rfind(" AND "), window.rfind(" OR "))
+
+        if offset < 0:
+            offset = window.rfind(" ")
+
+        end = offset + 1 if offset >= 0 else _SQL_CHUNK_SIZE
+
+        parts.append(repr(sql[:end]))
+        sql = sql[end:]
+
+    parts.append(repr(sql))
+
+    return "\n".join(parts)
+
+
+def render_item(kind: str, obj: object, autogen_context: AutogenContext) -> str | Literal[False]:
+    """渲染项目时间类型和较长的文本检查约束，其他对象沿用 Alembic 默认行为。"""
     if kind == "type" and isinstance(obj, UTCDateTime):
         return "sa.DateTime(timezone=True)"
 
-    return False
+    if kind != "check" or not isinstance(obj, CheckConstraint):
+        return False
+
+    if not isinstance(obj.sqltext, TextClause) or not isinstance(obj.name, conv):
+        return False
+
+    if obj.dialect_kwargs or obj.deferrable is not None or obj.initially is not None:
+        return False
+
+    sql = autogen_context.migration_context.impl.render_ddl_sql_expr(obj.sqltext)
+
+    if len(sql) <= _SQL_CHUNK_SIZE:
+        return False
+
+    literal = _render_sql_literal(sql)
+
+    return f"sa.CheckConstraint({literal}, name=op.f({obj.name!r}))"
 
 
 def run_migrations_offline() -> None:

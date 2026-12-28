@@ -20,7 +20,7 @@ from app.storage.metadata import validate_model_metadata
 from app.storage.orm.base import Base
 from app.storage.orm.mixins import RevisionMixin
 from app.workspace.persistence.models import Workspace, WorkspaceGroup
-from tests.storage.schema_checks import ORM_TABLES
+from tests.storage.schema_checks import ORM_TABLES, check_foreign_keys
 
 _MODELS = (Credential, WorkspaceGroup, Provider, Workspace, Conversation, Model, ConversationEntry)
 
@@ -175,19 +175,7 @@ def _check_schema(connection: Connection) -> None:
             assert isinstance(columns[name]["type"], Integer)
             assert columns[name]["nullable"]
 
-    assert schema.get_foreign_keys("credentials") == []
-    for name, column, parent in (
-        ("model_providers", "credential_id", "credentials"),
-        ("models", "provider_id", "model_providers"),
-        ("workspaces", "group_id", "workspace_groups"),
-        ("conversations", "workspace_id", "workspaces"),
-        ("conversation_entries", "conversation_id", "conversations"),
-    ):
-        (foreign_key,) = schema.get_foreign_keys(name)
-        assert foreign_key["constrained_columns"] == [column]
-        assert foreign_key["referred_table"] == parent
-        assert foreign_key["referred_columns"] == ["id"]
-        assert foreign_key["name"] == f"fk_{name}_{column}_{parent}_id"
+    check_foreign_keys(schema, metadata)
 
 
 @pytest.mark.asyncio
