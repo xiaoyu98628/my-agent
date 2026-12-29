@@ -9,6 +9,7 @@ type EntryKind = Literal[
     "user_message",
     "assistant_message",
     "model_changed",
+    "context_compacted",
     "thread_message",
     "agent_task",
 ]
@@ -146,6 +147,22 @@ class ModelChangedData(_VersionedData):
         return self
 
 
+class ContextTokenUsage(_Schema):
+    """记录相同统计范围内压缩前后的上下文 Token 数量。"""
+
+    before: int = Field(gt=0)
+    after: int = Field(ge=0)
+    source: Literal["estimated", "measured"]
+
+
+class ContextCompactedData(_VersionedData):
+    """保存会话历史中的上下文压缩提示。"""
+
+    trigger: Literal["manual", "automatic"]
+    through_sequence: int = Field(ge=1)
+    token_usage: ContextTokenUsage | None = None
+
+
 class ThreadMessageData(_VersionedData):
     """保存显式投递到接收线程的内容。"""
 
@@ -169,12 +186,20 @@ class AgentTaskData(_VersionedData):
         return self
 
 
-type EntryData = UserMessageData | AssistantMessageData | ModelChangedData | ThreadMessageData | AgentTaskData
+type EntryData = (
+    UserMessageData
+    | AssistantMessageData
+    | ModelChangedData
+    | ContextCompactedData
+    | ThreadMessageData
+    | AgentTaskData
+)
 
 _SCHEMAS: dict[EntryKind, type[EntryData]] = {
     "user_message": UserMessageData,
     "assistant_message": AssistantMessageData,
     "model_changed": ModelChangedData,
+    "context_compacted": ContextCompactedData,
     "thread_message": ThreadMessageData,
     "agent_task": AgentTaskData,
 }
@@ -195,7 +220,10 @@ def dump_entry_data(kind: EntryKind, data: object) -> dict[str, object]:
 
 def check_quote_source(quote: QuoteBlock, source: EntryData) -> None:
     """仅在新增引用时，核对已获准读取的来源条目。"""
-    if isinstance(source, ModelChangedData) or quote.block_index >= len(source.blocks):
+    if isinstance(source, (ModelChangedData, ContextCompactedData)):
+        raise ValueError("来源条目不支持引用")
+
+    if quote.block_index >= len(source.blocks):
         raise ValueError("引用的内容块不存在")
 
     block = source.blocks[quote.block_index]

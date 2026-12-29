@@ -1,8 +1,8 @@
 """create conversation_threads
 
-Revision ID: 9db19715009d
-Revises: d2668315f18d
-Create Date: 2026-12-29 15:22:13.221079
+Revision ID: 0213980907fc
+Revises: 948c88ba3b89
+Create Date: 2026-12-29 17:33:31.368659
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "9db19715009d"
-down_revision: str | Sequence[str] | None = "d2668315f18d"
+revision: str = "0213980907fc"
+down_revision: str | Sequence[str] | None = "948c88ba3b89"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -16,6 +16,7 @@ ORM_TABLES = (
     "models",
     "conversation_threads",
     "conversation_entries",
+    "conversation_context_compactions",
 )
 
 
@@ -32,6 +33,29 @@ def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
             ("conversation_id", "parent_thread_id"): ("conversation_threads", ("conversation_id", "id"), None),
         },
         "conversation_entries": {("thread_id",): ("conversation_threads", ("id",), "RESTRICT")},
+        "conversation_context_compactions": {
+            ("thread_id",): ("conversation_threads", ("id",), "RESTRICT"),
+            ("thread_id", "entry_sequence"): ("conversation_entries", ("thread_id", "sequence"), "RESTRICT"),
+            ("thread_id", "through_sequence"): ("conversation_entries", ("thread_id", "sequence"), "RESTRICT"),
+            ("thread_id", "scope", "base_compaction_id"): (
+                "conversation_context_compactions",
+                ("thread_id", "scope", "id"),
+                "RESTRICT",
+            ),
+        },
+    }
+    composite_names: dict[tuple[str, tuple[str, ...]], str] = {
+        ("conversation_threads", ("conversation_id", "parent_thread_id")): "fk_conversation_threads_parent",
+        (
+            "conversation_context_compactions",
+            ("thread_id", "entry_sequence"),
+        ): "fk_conversation_context_compactions_entry",
+        ("conversation_context_compactions", ("thread_id", "through_sequence")): (
+            "fk_conversation_context_compactions_boundary"
+        ),
+        ("conversation_context_compactions", ("thread_id", "scope", "base_compaction_id")): (
+            "fk_conversation_context_compactions_base"
+        ),
     }
     # PostgreSQL 方言会截短按命名规则生成的长约束名。
     preparer = inspector.bind.dialect.identifier_preparer
@@ -44,7 +68,7 @@ def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
         for key in keys:
             columns = tuple(key["constrained_columns"])
             parent, referred, on_delete = targets[columns]
-            name = f"fk_{table}_{columns[0]}_{parent}_id" if len(columns) == 1 else "fk_conversation_threads_parent"
+            name = f"fk_{table}_{columns[0]}_{parent}_id" if len(columns) == 1 else composite_names[table, columns]
             assert declared[columns].name == name
             assert key["name"] == preparer.format_constraint(declared[columns])
             assert key["referred_table"] == parent

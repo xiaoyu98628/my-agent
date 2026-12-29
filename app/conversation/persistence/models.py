@@ -21,6 +21,7 @@ from app.conversation.entry_data import EntryKind, ThreadKind
 from app.storage.orm.base import Base
 from app.storage.orm.mixins import (
     ArchivedAtMixin,
+    CreatedAtMixin,
     DeletedAtMixin,
     PinnedAtMixin,
     RevisionMixin,
@@ -225,7 +226,8 @@ class ConversationEntry(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "    (run_id IS NOT NULL AND source_entry_id IS NULL AND source_run_id IS NULL) OR "
             "    (run_id IS NULL AND source_entry_id IS NOT NULL AND source_run_id IS NOT NULL)"
             ")) OR "
-            "(kind IN ('model_changed', 'thread_message') AND run_id IS NULL AND source_run_id IS NULL)",
+            "(kind IN ('model_changed', 'context_compacted', 'thread_message') "
+            "AND run_id IS NULL AND source_run_id IS NULL)",
             name="kind_run_valid",
         ),
         CheckConstraint(
@@ -276,4 +278,106 @@ class ConversationEntry(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     superseded_at: Mapped[datetime | None] = mapped_column(
         UTCDateTime(),
         comment="条目因编辑、重新生成或回退而退出有效历史的时间",
+    )
+
+
+class ConversationContextCompaction(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
+    """保存一次成功压缩产生的完整摘要及其覆盖范围。"""
+
+    __tablename__ = "conversation_context_compactions"
+
+    __table_args__ = (
+        UniqueConstraint("step_id"),
+        UniqueConstraint("thread_id", "entry_sequence"),
+        UniqueConstraint("thread_id", "scope", "id"),
+        ForeignKeyConstraint(
+            ["thread_id", "entry_sequence"],
+            ["conversation_entries.thread_id", "conversation_entries.sequence"],
+            name="fk_conversation_context_compactions_entry",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["thread_id", "through_sequence"],
+            ["conversation_entries.thread_id", "conversation_entries.sequence"],
+            name="fk_conversation_context_compactions_boundary",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["thread_id", "scope", "base_compaction_id"],
+            [
+                "conversation_context_compactions.thread_id",
+                "conversation_context_compactions.scope",
+                "conversation_context_compactions.id",
+            ],
+            name="fk_conversation_context_compactions_base",
+            ondelete="RESTRICT",
+        ),
+        Index(None, "thread_id", "scope", "through_sequence", "created_at"),
+        Index(None, "base_compaction_id"),
+        CheckConstraint(
+            "trigger = 'automatic' OR (trigger = 'manual' AND scope = 'thread' AND entry_sequence IS NOT NULL)",
+            name="trigger_valid",
+        ),
+        CheckConstraint(
+            "(scope = 'thread' AND through_sequence IS NOT NULL AND through_step_id IS NULL) OR "
+            "(scope = 'run' AND through_step_id IS NOT NULL AND through_step_id <> step_id)",
+            name="scope_valid",
+        ),
+        CheckConstraint(
+            "through_sequence IS NULL OR "
+            "(through_sequence >= 1 AND through_sequence = CAST(through_sequence AS BIGINT))",
+            name="through_sequence_valid",
+        ),
+        CheckConstraint(
+            "entry_sequence IS NULL OR (through_sequence IS NOT NULL AND "
+            "entry_sequence > through_sequence AND entry_sequence = CAST(entry_sequence AS BIGINT))",
+            name="entry_sequence_valid",
+        ),
+        CheckConstraint(
+            "base_compaction_id IS NULL OR base_compaction_id <> id",
+            name="base_compaction_valid",
+        ),
+        CheckConstraint(
+            "length(trim(summary)) > 0",
+            name="summary_not_blank",
+        ),
+        {"comment": "会话上下文压缩结果"},
+    )
+
+    thread_id: Mapped[UUID] = mapped_column(
+        ForeignKey("conversation_threads.id", ondelete="RESTRICT"),
+        comment="所属线程 ID",
+    )
+    step_id: Mapped[UUID] = mapped_column(
+        comment="生成本次摘要的压缩步骤 ID",
+    )
+    entry_sequence: Mapped[int | None] = mapped_column(
+        BigInteger(),
+        comment="本线程中压缩提示的条目序号，未生成提示时为空",
+    )
+    trigger: Mapped[Literal["manual", "automatic"]] = mapped_column(
+        Text(),
+        comment="压缩触发方式，手动或自动",
+    )
+    scope: Mapped[Literal["thread", "run"]] = mapped_column(
+        Text(),
+        comment="摘要可用于整个线程或仅限当前执行",
+    )
+    through_sequence: Mapped[int | None] = mapped_column(
+        BigInteger(),
+        comment="摘要覆盖的最后一条历史条目序号，包含该条目",
+    )
+    through_step_id: Mapped[UUID | None] = mapped_column(
+        comment="摘要覆盖的最后一个执行步骤 ID，包含该步骤",
+    )
+    base_compaction_id: Mapped[UUID | None] = mapped_column(
+        comment="生成本次摘要时使用的上一份同范围压缩结果 ID",
+    )
+    summary: Mapped[str] = mapped_column(
+        Text(),
+        comment="可独立加载的完整上下文摘要",
+    )
+    token_usage: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True),
+        comment="压缩前后的上下文 Token 数及统计来源，未统计时为空",
     )

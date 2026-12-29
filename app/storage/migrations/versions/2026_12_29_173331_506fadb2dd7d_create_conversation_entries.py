@@ -1,8 +1,8 @@
 """create conversation_entries
 
-Revision ID: dfcd55f7aeac
-Revises: 9db19715009d
-Create Date: 2026-12-29 15:22:13.223880
+Revision ID: 506fadb2dd7d
+Revises: 0213980907fc
+Create Date: 2026-12-29 17:33:31.372575
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "dfcd55f7aeac"
-down_revision: str | Sequence[str] | None = "9db19715009d"
+revision: str = "506fadb2dd7d"
+down_revision: str | Sequence[str] | None = "0213980907fc"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -55,7 +55,8 @@ def upgrade() -> None:
             "(kind IN ('user_message', 'assistant_message', 'agent_task') AND (    (run_id IS NOT NULL "
             "AND source_entry_id IS NULL AND source_run_id IS NULL) OR     (run_id IS NULL "
             "AND source_entry_id IS NOT NULL AND source_run_id IS NOT NULL))) "
-            "OR (kind IN ('model_changed', 'thread_message') AND run_id IS NULL AND source_run_id IS NULL)",
+            "OR (kind IN ('model_changed', 'context_compacted', 'thread_message') AND run_id IS NULL "
+            "AND source_run_id IS NULL)",
             name=op.f("ck_conversation_entries_kind_run_valid"),
         ),
         sa.CheckConstraint(

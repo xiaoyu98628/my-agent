@@ -185,6 +185,52 @@ async def populated_connection(project_config: Config, migration_connection: Asy
 
 
 @pytest.mark.asyncio
+async def test_head_accepts_compaction_after_existing_message(
+    project_config: Config, populated_connection: AsyncConnection
+) -> None:
+    def replay(connection: Connection) -> None:
+        project_config.attributes["connection"] = connection
+        command.upgrade(project_config, "head")
+        # 约束名不变时，仍需验证迁移后的数据库确实允许新增的条目类型。
+        connection.exec_driver_sql("UPDATE conversation_threads SET last_sequence = 2")
+        connection.exec_driver_sql(
+            """INSERT INTO conversation_entries (id, thread_id, sequence, kind, data, created_at, updated_at)
+               SELECT '0000000000000000000000000000000d', id, 2, 'context_compacted',
+                      '{"version":1,"trigger":"manual","through_sequence":1,"token_usage":null}',
+                      CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM conversation_threads"""
+        )
+        rows = connection.exec_driver_sql("SELECT sequence, kind FROM conversation_entries ORDER BY sequence")
+        assert rows.all() == [(1, "user_message"), (2, "context_compacted")]
+
+    await populated_connection.run_sync(replay)
+
+
+@pytest.mark.asyncio
+async def test_head_stores_automatic_compaction_without_new_history_entry(
+    project_config: Config, populated_connection: AsyncConnection
+) -> None:
+    def replay(connection: Connection) -> None:
+        project_config.attributes["connection"] = connection
+        command.upgrade(project_config, "head")
+        connection.exec_driver_sql(
+            """INSERT INTO conversation_context_compactions
+                   (id, thread_id, step_id, trigger, scope, through_sequence, summary, created_at)
+               SELECT '0000000000000000000000000000000e', thread_id, '0000000000000000000000000000000f',
+                      'automatic', 'thread', sequence, '用户打了招呼。', CURRENT_TIMESTAMP
+               FROM conversation_entries WHERE kind = 'user_message'"""
+        )
+        row = connection.exec_driver_sql(
+            """SELECT c.summary, c.entry_sequence, c.token_usage, e.kind, e.superseded_at
+               FROM conversation_context_compactions c JOIN conversation_entries e
+               ON e.thread_id = c.thread_id AND e.sequence = c.through_sequence"""
+        )
+        assert row.one() == ("用户打了招呼。", None, None, "user_message", None)
+        assert connection.exec_driver_sql("SELECT count(*) FROM conversation_entries").scalar_one() == 1
+
+    await populated_connection.run_sync(replay)
+
+
+@pytest.mark.asyncio
 async def test_model_revision_preserves_existing_workspace(
     project_config: Config, populated_connection: AsyncConnection
 ) -> None:

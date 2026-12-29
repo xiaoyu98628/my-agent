@@ -4,6 +4,7 @@ from sqlalchemy import MetaData
 
 from app.conversation.persistence.models import (
     Conversation,
+    ConversationContextCompaction,
     ConversationEntry,
     ConversationThread,
 )
@@ -22,6 +23,7 @@ _ORM_MODELS: tuple[type[Base], ...] = (
     Conversation,
     ConversationEntry,
     ConversationThread,
+    ConversationContextCompaction,
 )
 
 

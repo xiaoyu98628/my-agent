@@ -1,4 +1,4 @@
-"""在隔离数据库中验证线程归属、历史顺序、执行关联、跨线程投递和事务回滚。"""
+"""在隔离数据库中验证线程归属、历史顺序、执行关联、跨线程投递、上下文压缩和事务回滚。"""
 
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -6,9 +6,10 @@ from typing import Literal
 from uuid import UUID, uuid7
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, insert, select, update
 
 from app.conversation.entry_data import (
+    ContextTokenUsage,
     EntryKind,
     QuoteBlock,
     ThreadKind,
@@ -17,7 +18,12 @@ from app.conversation.entry_data import (
     dump_entry_data,
     validate_entry_data,
 )
-from app.conversation.persistence.models import Conversation, ConversationEntry, ConversationThread
+from app.conversation.persistence.models import (
+    Conversation,
+    ConversationContextCompaction,
+    ConversationEntry,
+    ConversationThread,
+)
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError
 
@@ -147,6 +153,26 @@ async def test_history_keeps_both_model_changes_without_a_following_run(database
             (3, "model_changed", None, forward),
             (4, "model_changed", None, backward),
         ]
+
+
+async def test_compaction_markers_can_repeat_without_occupying_message_run_ids(database: Database) -> None:
+    main = await _create_conversation(database)
+    data = dump_entry_data("context_compacted", {"version": 1, "trigger": "automatic", "through_sequence": 1})
+    question = {"version": 1, "blocks": [{"type": "text", "text": "确认会话标题。"}]}
+    async with database.transaction() as session:
+        session.add(_entry(main.id, 1, "user_message", question, run_id=uuid7()))
+        session.add(_entry(main.id, 2, "context_compacted", data))
+        session.add(_entry(main.id, 3, "context_compacted", {**data, "trigger": "manual"}))
+
+    history = select(ConversationEntry).where(ConversationEntry.kind == "context_compacted")
+    async with database.transaction() as session:
+        rows = (await session.scalars(history.order_by(ConversationEntry.sequence))).all()
+        assert [(row.sequence, row.data["trigger"]) for row in rows] == [(2, "automatic"), (3, "manual")]
+        assert all(row.run_id is None and row.source_run_id is None for row in rows)
+
+    with pytest.raises(DatabaseConstraintError):
+        async with database.transaction() as session:
+            session.add(_entry(main.id, 4, "context_compacted", data, run_id=uuid7()))
 
 
 @pytest.mark.parametrize("kind", ["user_message", "assistant_message"])
@@ -302,3 +328,230 @@ async def test_temporary_thread_delegates_to_subagent_and_delivers_only_once(dat
             ("agent_task", run_id, task),
             ("assistant_message", run_id, answer),
         ]
+
+
+async def _history_for_compaction(database: Database) -> ConversationThread:
+    main = await _create_conversation(database)
+    message = {"version": 1, "blocks": [{"type": "text", "text": "分支保留选中的消息。"}]}
+    async with database.transaction() as session:
+        main.last_sequence = 1
+        session.add(main)
+        session.add(_entry(main.id, 1, "user_message", message, run_id=uuid7()))
+    return main
+
+
+def _compaction(thread_id: UUID) -> ConversationContextCompaction:
+    return ConversationContextCompaction(
+        id=uuid7(),
+        thread_id=thread_id,
+        step_id=uuid7(),
+        trigger="automatic",
+        scope="thread",
+        through_sequence=1,
+        summary="分支继承包含选中消息的历史前缀。",
+        created_at=datetime.now(UTC),
+    )
+
+
+async def test_manual_compaction_preserves_history_and_keeps_summary_out_of_marker(database: Database) -> None:
+    main = await _history_for_compaction(database)
+    usage = ContextTokenUsage(before=12000, after=3000, source="estimated")
+    marker = dump_entry_data(
+        "context_compacted",
+        {"version": 1, "trigger": "manual", "through_sequence": 1, "token_usage": usage},
+    )
+    result = _compaction(main.id)
+    result.trigger = "manual"
+    result.entry_sequence = 2
+    result.token_usage = usage.model_dump(mode="json")
+    async with database.transaction() as session:
+        main.last_sequence = 2
+        session.add(main)
+        session.add(_entry(main.id, 2, "context_compacted", marker))
+        await session.flush()
+        session.add(result)
+
+    async with database.transaction() as session:
+        saved = await session.get(ConversationContextCompaction, result.id)
+        assert saved is not None
+        assert (saved.thread_id, saved.step_id, saved.created_at) == (main.id, result.step_id, result.created_at)
+        assert (saved.trigger, saved.scope, saved.through_sequence, saved.entry_sequence) == ("manual", "thread", 1, 2)
+        assert saved.base_compaction_id is saved.through_step_id is None
+        assert saved.summary == result.summary
+        history = select(ConversationEntry).where(ConversationEntry.thread_id == main.id)
+        original, notice = (await session.scalars(history.order_by(ConversationEntry.sequence))).all()
+        assert original.sequence == saved.through_sequence and original.superseded_at is None
+        assert notice.sequence == saved.entry_sequence and notice.kind == "context_compacted"
+        assert notice.data == marker and "summary" not in notice.data
+        assert saved.token_usage == notice.data["token_usage"] == usage.model_dump(mode="json")
+
+    # 提示和历史边界均受联合外键保护。
+    for entry in (original, notice):
+        with pytest.raises(DatabaseConstraintError):
+            async with database.transaction() as session:
+                await session.execute(delete(ConversationEntry).where(ConversationEntry.id == entry.id))
+
+    duplicate = _compaction(main.id)
+    duplicate.trigger = "manual"
+    duplicate.entry_sequence = 2
+    with pytest.raises(DatabaseConstraintError):
+        async with database.transaction() as session:
+            session.add(duplicate)
+
+
+async def test_manual_compaction_cannot_be_run_scoped_even_with_a_marker(database: Database) -> None:
+    main = await _history_for_compaction(database)
+    marker = dump_entry_data("context_compacted", {"version": 1, "trigger": "manual", "through_sequence": 1})
+    result = _compaction(main.id)
+    result.entry_sequence = 2
+    result.trigger = "manual"
+    result.scope = "run"
+    result.through_step_id = uuid7()
+    with pytest.raises(DatabaseConstraintError) as failure:
+        async with database.transaction() as session:
+            main.last_sequence = 2
+            session.add(main)
+            session.add(_entry(main.id, 2, "context_compacted", marker))
+            await session.flush()
+            session.add(result)
+    assert "ck_conversation_context_compactions_trigger_valid" in str(failure.value.driver_exception)
+
+
+async def test_automatic_compactions_keep_independent_results_without_markers(database: Database) -> None:
+    main = await _history_for_compaction(database)
+    first = _compaction(main.id)
+    second = _compaction(main.id)
+    second.base_compaction_id = first.id
+    second.summary = "再次压缩后的完整摘要。"
+    steps_only = _compaction(main.id)
+    steps_only.scope = "run"
+    steps_only.through_sequence = None
+    steps_only.through_step_id = uuid7()
+    mixed = _compaction(main.id)
+    mixed.scope = "run"
+    mixed.through_step_id = uuid7()
+    mixed.base_compaction_id = steps_only.id
+    async with database.transaction() as session:
+        session.add_all([first, steps_only])
+        await session.flush()
+        session.add_all([second, mixed])
+
+    async with database.transaction() as session:
+        rows = {row.id: row for row in await session.scalars(select(ConversationContextCompaction))}
+        assert set(rows) == {first.id, second.id, steps_only.id, mixed.id}
+        assert all(row.entry_sequence is None and row.token_usage is None for row in rows.values())
+        assert rows[first.id].summary == first.summary
+        assert rows[second.id].base_compaction_id == first.id
+        assert rows[second.id].summary == second.summary
+        assert rows[steps_only.id].through_sequence is None
+        assert rows[steps_only.id].through_step_id == steps_only.through_step_id
+        assert rows[mixed.id].through_sequence == 1 and rows[mixed.id].base_compaction_id == steps_only.id
+        assert (await session.scalars(select(ConversationEntry.kind))).all() == ["user_message"]
+
+    with pytest.raises(DatabaseConstraintError):
+        async with database.transaction() as session:
+            await session.delete(first)
+
+
+@pytest.mark.parametrize(
+    ("changes", "constraint"),
+    [
+        ({"trigger": "unknown"}, "trigger_valid"),
+        ({"trigger": "manual"}, "trigger_valid"),
+        ({"scope": "unknown"}, "scope_valid"),
+        ({"scope": "run"}, "scope_valid"),
+        ({"through_step_id": UUID(int=2)}, "scope_valid"),
+        ({"scope": "run", "through_step_id": UUID(int=1)}, "scope_valid"),
+        ({"through_sequence": None}, "scope_valid"),
+        ({"through_sequence": 0}, "through_sequence_valid"),
+        ({"entry_sequence": 1}, "entry_sequence_valid"),
+        (
+            {"scope": "run", "through_step_id": UUID(int=2), "through_sequence": None, "entry_sequence": 1},
+            "entry_sequence_valid",
+        ),
+        ({"base_compaction_id": UUID(int=3)}, "base_compaction_valid"),
+        ({"summary": "   "}, "summary_not_blank"),
+    ],
+)
+async def test_invalid_compaction_is_rejected_by_its_check(
+    database: Database, changes: dict[str, object], constraint: str
+) -> None:
+    main = await _history_for_compaction(database)
+    values = {
+        "id": UUID(int=3),
+        "thread_id": main.id,
+        "step_id": UUID(int=1),
+        "scope": "thread",
+        "trigger": "automatic",
+        "through_sequence": 1,
+        "summary": "有效摘要",
+        "created_at": datetime.now(UTC),
+        **changes,
+    }
+    with pytest.raises(DatabaseConstraintError) as failure:
+        async with database.transaction() as session:
+            await session.execute(insert(ConversationContextCompaction).values(values))
+    assert f"ck_conversation_context_compactions_{constraint}" in str(failure.value.driver_exception)
+
+
+async def test_compaction_cannot_reuse_another_threads_history_or_another_scopes_summary(database: Database) -> None:
+    first = await _history_for_compaction(database)
+    second = await _create_conversation(database)
+    base = _compaction(first.id)
+    base.entry_sequence = 2
+    marker = dump_entry_data("context_compacted", {"version": 1, "trigger": "automatic", "through_sequence": 1})
+    async with database.transaction() as session:
+        first.last_sequence = 2
+        session.add(first)
+        session.add(_entry(first.id, 2, "context_compacted", marker))
+        await session.flush()
+        session.add(base)
+
+    # 第二个线程还没有历史，只有第一个线程存在序号 1。
+    with pytest.raises(DatabaseConstraintError):
+        async with database.transaction() as session:
+            session.add(_compaction(second.id))
+
+    async with database.transaction() as session:
+        data = {"version": 1, "blocks": [{"type": "text", "text": "另一个线程的内容。"}]}
+        second.last_sequence = 1
+        session.add(second)
+        session.add(_entry(second.id, 1, "user_message", data, run_id=uuid7()))
+
+    foreign_marker = _compaction(second.id)
+    foreign_marker.entry_sequence = 2
+    foreign_base = _compaction(second.id)
+    foreign_base.base_compaction_id = base.id
+    wrong_scope = _compaction(first.id)
+    wrong_scope.scope = "run"
+    wrong_scope.through_step_id = uuid7()
+    wrong_scope.base_compaction_id = base.id
+    for invalid in (foreign_marker, foreign_base, wrong_scope):
+        with pytest.raises(DatabaseConstraintError):
+            async with database.transaction() as session:
+                session.add(invalid)
+
+
+async def test_duplicate_step_rolls_back_new_marker_and_sequence(database: Database) -> None:
+    main = await _history_for_compaction(database)
+    first = _compaction(main.id)
+    async with database.transaction() as session:
+        session.add(first)
+
+    retry = _compaction(main.id)
+    retry.step_id = first.step_id
+    retry.entry_sequence = 2
+    marker = dump_entry_data("context_compacted", {"version": 1, "trigger": "automatic", "through_sequence": 1})
+    with pytest.raises(DatabaseConstraintError):
+        async with database.transaction() as session:
+            await session.execute(
+                update(ConversationThread).where(ConversationThread.id == main.id).values(last_sequence=2)
+            )
+            session.add(_entry(main.id, 2, "context_compacted", marker))
+            await session.flush()
+            session.add(retry)
+
+    async with database.transaction() as session:
+        assert (await session.scalars(select(ConversationContextCompaction.id))).all() == [first.id]
+        assert (await session.scalars(select(ConversationEntry.sequence))).all() == [1]
+        assert (await session.scalars(select(ConversationThread.last_sequence))).all() == [1]

@@ -1,4 +1,4 @@
-"""验证五种历史条目的 JSON 契约、内容块分派、引用定位和持久化边界。"""
+"""验证历史条目的 JSON 契约、内容块分派、引用定位和持久化边界。"""
 
 import json
 from uuid import UUID
@@ -10,6 +10,7 @@ from app.conversation.entry_data import (
     AgentTaskData,
     AssistantMessageData,
     AttachmentBlock,
+    ContextCompactedData,
     EntryData,
     EntryKind,
     ModelChangedData,
@@ -56,6 +57,13 @@ _CHANGE = {
     "previous": _MODEL,
     "current": {**_MODEL, "model_id": str(UUID(int=7)), "remote_model_id": "model-b", "display_name": "模型 B"},
 }
+_USAGE = {"before": 12000, "after": 3200, "source": "estimated"}
+_COMPACTION = {
+    "version": 1,
+    "trigger": "manual",
+    "through_sequence": 8,
+    "token_usage": _USAGE,
+}
 _SENDER = {"sender_kind": "temporary", "sender_title": "序号讨论"}
 
 
@@ -69,6 +77,7 @@ def _message(*blocks: object) -> dict[str, object]:
         ("user_message", _message(_QUOTE, _TEXT, _IMAGE, _FILE), UserMessageData),
         ("assistant_message", _message(_TEXT, _FILE), AssistantMessageData),
         ("model_changed", _CHANGE, ModelChangedData),
+        ("context_compacted", _COMPACTION, ContextCompactedData),
         ("thread_message", {**_SENDER, **_message(_QUOTE)}, ThreadMessageData),
         ("agent_task", {**_SENDER, **_message(_QUOTE, _TEXT)}, AgentTaskData),
     ],
@@ -83,6 +92,18 @@ def test_round_trip_keeps_kind_order_and_snapshots(
     stored = dump_entry_data(kind, entry)
     assert stored == payload
     assert validate_entry_data(kind, json.loads(json.dumps(stored))) == entry
+
+
+def test_automatic_compaction_allows_unknown_or_measured_token_counts() -> None:
+    payload = {**_COMPACTION, "trigger": "automatic"}
+    del payload["token_usage"]
+    entry = validate_entry_data("context_compacted", payload)
+    assert isinstance(entry, ContextCompactedData)
+    assert entry.trigger == "automatic" and entry.token_usage is None
+    assert dump_entry_data("context_compacted", entry) == {**payload, "token_usage": None}
+
+    measured = {**payload, "token_usage": {**_USAGE, "source": "measured"}}
+    assert dump_entry_data("context_compacted", measured) == measured
 
 
 def test_identical_text_uses_the_kind_chosen_by_the_caller() -> None:
@@ -146,6 +167,15 @@ def test_version_must_be_explicit_integer_one(version: dict[str, object]) -> Non
         ("assistant_message", _message(_QUOTE, _TEXT)),
         ("assistant_message", _message({**_TEXT, "run_id": str(UUID(int=8))})),
         ("model_changed", _message(_TEXT)),
+        ("context_compacted", {**_COMPACTION, "trigger": "unknown"}),
+        ("context_compacted", {**_COMPACTION, "through_sequence": 0}),
+        ("context_compacted", {**_COMPACTION, "through_sequence": True}),
+        ("context_compacted", {**_COMPACTION, "summary": "摘要正文只保存在压缩表。"}),
+        ("context_compacted", {**_COMPACTION, "token_usage": {**_USAGE, "before": 0}}),
+        ("context_compacted", {**_COMPACTION, "token_usage": {**_USAGE, "after": -1}}),
+        ("context_compacted", {**_COMPACTION, "token_usage": {**_USAGE, "after": "1200"}}),
+        ("context_compacted", {**_COMPACTION, "token_usage": {**_USAGE, "source": "unknown"}}),
+        ("context_compacted", {**_COMPACTION, "token_usage": {**_USAGE, "total": 12000}}),
         ("thread_message", _message(_TEXT)),
         ("thread_message", {**_SENDER, **_message(_TEXT), "sender_kind": "unknown"}),
         ("thread_message", {**_SENDER, **_message(_TEXT), "sender_title": "  "}),
@@ -263,10 +293,12 @@ def test_quote_matches_unicode_code_points_in_the_selected_block() -> None:
             check_quote_source(QuoteBlock.model_validate({**_QUOTE, **changes}), source)
 
 
-def test_model_change_and_nested_quote_are_not_source_text() -> None:
+def test_history_markers_and_nested_quotes_are_not_source_text() -> None:
     quote = QuoteBlock.model_validate({**_QUOTE, "block_index": 0, "start": 0})
     forwarded = ThreadMessageData.model_validate({**_SENDER, **_message(_QUOTE)})
     with pytest.raises(ValueError, match="引用"):
         check_quote_source(quote, forwarded)
     with pytest.raises(ValueError, match="引用"):
         check_quote_source(quote, ModelChangedData.model_validate(_CHANGE))
+    with pytest.raises(ValueError, match="不支持引用"):
+        check_quote_source(quote, ContextCompactedData.model_validate(_COMPACTION))
