@@ -80,7 +80,7 @@ def _autogenerate(migration_scripts: Path, *options: str) -> list[Script]:
 def _assert_initial_chain(config: Config, scripts: list[Script]) -> None:
     parent = None
     metadata = model_registry.load_model_metadata()
-    time_columns = {"workspaces": 5, "conversations": 6, "conversation_entries": 3}
+    time_columns = {"workspaces": 5, "conversations": 6, "conversation_threads": 3, "conversation_entries": 3}
     for table, script in zip(ORM_TABLES, scripts, strict=True):
         assert script.down_revision == parent
         assert script.doc == f"create {table}"
@@ -394,12 +394,19 @@ def test_split_revisions_render_sql_for_both_backends(initial_config: Config) ->
         assert "uq_models_provider_id_remote_model_id" in sql
         assert "ck_credentials_source_fields" in sql
         assert sql.index("CREATE TABLE workspaces") < sql.index("CREATE TABLE conversations")
-        assert sql.index("CREATE TABLE conversations") < sql.index("CREATE TABLE conversation_entries")
+        assert (
+            sql.index("CREATE TABLE conversations")
+            < sql.index("CREATE TABLE conversation_threads")
+            < sql.index("CREATE TABLE conversation_entries")
+        )
         assert "ck_conversations_revision_valid" in sql
-        assert "fk_conversations_parent_conversation_id_conversations_id" in sql
-        assert "ix_conversations_parent_conversation_id" in sql
-        assert "uq_conversation_entries_conversation_id_sequence" in sql
-        assert sql.count("ON DELETE RESTRICT") == 4
+        assert "fk_conversation_threads_parent" in sql
+        assert "ix_conversation_threads_conversation_id_parent_thread_id" in sql
+        assert "ix_conversation_threads_forked_from_thread_id" in sql
+        assert "CREATE UNIQUE INDEX uq_conversation_threads_main ON conversation_threads (conversation_id)" in sql
+        assert "WHERE kind = 'main'" in sql
+        assert "uq_conversation_entries_thread_id_sequence" in sql
+        assert sql.count("ON DELETE RESTRICT") == 5
         assert sql.count("ON DELETE SET NULL") == 2
         if dialect == "postgresql":
             assert "id UUID" in sql

@@ -12,7 +12,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 import app.bootstrap.model_registry as registry
-from app.conversation.persistence.models import Conversation, ConversationEntry
+from app.conversation.persistence.models import Conversation, ConversationEntry, ConversationThread
 from app.credentials.persistence.models import Credential
 from app.model_provider.persistence.models import Model, Provider
 from app.storage.database import Database
@@ -22,7 +22,7 @@ from app.storage.orm.mixins import RevisionMixin
 from app.workspace.persistence.models import Workspace, WorkspaceGroup
 from tests.storage.schema_checks import ORM_TABLES, check_foreign_keys
 
-_MODELS = (Credential, WorkspaceGroup, Provider, Workspace, Conversation, Model, ConversationEntry)
+_MODELS = (Credential, WorkspaceGroup, Provider, Workspace, Conversation, Model, ConversationThread, ConversationEntry)
 
 
 @pytest.mark.parametrize("first", ["registry", "provider", "credentials", "workspace", "conversation"])
@@ -45,7 +45,7 @@ elif sys.argv[2] == "workspace":
     assert "app.model_provider.persistence.models" not in sys.modules
     assert "app.credentials.persistence.models" not in sys.modules
 elif sys.argv[2] == "conversation":
-    from app.conversation.persistence.models import Conversation, ConversationEntry
+    from app.conversation.persistence.models import Conversation, ConversationEntry, ConversationThread
     assert "app.workspace.persistence.models" not in sys.modules
 from app.bootstrap.model_registry import load_model_metadata
 metadata = load_model_metadata()

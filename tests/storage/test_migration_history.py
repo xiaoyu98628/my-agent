@@ -15,7 +15,15 @@ from app.runtime import paths
 from tests.storage.schema_checks import check_foreign_keys
 
 # 固定初始迁移的顺序。将来 ORM 新增表时，这段历史仍应能够独立回放。
-_VERSIONED_TABLES = ("credentials", "workspace_groups", "model_providers", "workspaces", "conversations", "models")
+_VERSIONED_TABLES = (
+    "credentials",
+    "workspace_groups",
+    "model_providers",
+    "workspaces",
+    "conversations",
+    "models",
+    "conversation_threads",
+)
 _INITIAL_TABLES = (*_VERSIONED_TABLES, "conversation_entries")
 
 
@@ -138,8 +146,8 @@ def _populate_initial_tables(connection: Connection, config: Config) -> None:
     )
     command.upgrade(config, "+1")
     connection.exec_driver_sql(
-        """INSERT INTO conversations (id, workspace_id, title, model_snapshot, created_at, updated_at)
-           SELECT '00000000000000000000000000000006', id, '测试会话', '{"version":1}',
+        """INSERT INTO conversations (id, workspace_id, title, created_at, updated_at)
+           SELECT '00000000000000000000000000000006', id, '测试会话',
                   CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM workspaces"""
     )
     command.upgrade(config, "+1")
@@ -155,10 +163,18 @@ def _populate_initial_tables(connection: Connection, config: Config) -> None:
     ).one() == ("DEMO_TOKEN", "测试连接", "demo-chat")
     command.upgrade(config, "+1")
     connection.exec_driver_sql(
-        """INSERT INTO conversation_entries (id, conversation_id, run_id, sequence, kind, data, created_at, updated_at)
+        """INSERT INTO conversation_threads
+               (id, conversation_id, kind, inheritance_mode, model_snapshot, agent_snapshot,
+                last_sequence, created_at, updated_at)
+           SELECT '0000000000000000000000000000000b', id, 'main', 'none', '{"version":1}', '{"version":1}',
+                  1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM conversations"""
+    )
+    command.upgrade(config, "+1")
+    connection.exec_driver_sql(
+        """INSERT INTO conversation_entries (id, thread_id, run_id, sequence, kind, data, created_at, updated_at)
            SELECT '00000000000000000000000000000007', id, '00000000000000000000000000000008', 1,
                   'user_message', '{"version":1,"blocks":[{"type":"text","text":"你好"}]}',
-                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM conversations"""
+                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM conversation_threads"""
     )
 
 
@@ -174,12 +190,14 @@ async def test_model_revision_preserves_existing_workspace(
 ) -> None:
     def replay(connection: Connection) -> None:
         project_config.attributes["connection"] = connection
-        # 先回退条目和模型，检查较早创建的会话与工作区不受影响。
-        command.downgrade(project_config, "-2")
+        # 先回退条目、线程和模型，检查较早创建的会话与工作区不受影响。
+        command.downgrade(project_config, "-3")
         assert not inspect(connection).has_table("models")
+        assert not inspect(connection).has_table("conversation_threads")
         assert not inspect(connection).has_table("conversation_entries")
-        command.upgrade(project_config, "+2")
+        command.upgrade(project_config, "+3")
         assert inspect(connection).has_table("models")
+        assert inspect(connection).has_table("conversation_threads")
         assert inspect(connection).has_table("conversation_entries")
         assert connection.exec_driver_sql(
             """SELECT w.name, g.name, c.title FROM workspaces w
@@ -226,34 +244,48 @@ async def test_initial_revision_is_a_positive_integer(populated_connection: Asyn
         ("UPDATE models SET max_output_tokens = 0", "ck_models_max_output_tokens_valid"),
         ("UPDATE conversations SET title = '   '", "ck_conversations_title_not_blank"),
         ("UPDATE conversations SET title_source = 'auto'", "ck_conversations_title_source_valid"),
-        ("UPDATE conversations SET last_sequence = -1", "ck_conversations_last_sequence_valid"),
+        ("UPDATE conversation_threads SET last_sequence = -1", "ck_conversation_threads_last_sequence_valid"),
+        ("UPDATE conversation_threads SET parent_thread_id = id", "ck_conversation_threads_parent_valid"),
+        ("UPDATE conversation_threads SET title = '重复标题'", "ck_conversation_threads_title_valid"),
         (
-            "UPDATE conversations SET parent_conversation_id = id, fork_sequence = 1, last_sequence = 1",
-            "ck_conversations_parent_valid",
+            "UPDATE conversation_threads SET forked_from_thread_id = id, "
+            "inheritance_mode = 'prefix', inherited_through_sequence = 1",
+            "ck_conversation_threads_fork_valid",
         ),
-        ("UPDATE conversations SET fork_sequence = 2, last_sequence = 1", "ck_conversations_fork_sequence_valid"),
         (
-            "UPDATE conversations SET title_source = 'manual', branch_title_number = 2, "
-            "fork_sequence = 1, last_sequence = 1",
+            "UPDATE conversation_threads SET inheritance_mode = 'prefix', inherited_through_sequence = 2",
+            "ck_conversation_threads_inheritance_valid",
+        ),
+        (
+            "UPDATE conversations SET title_source = 'manual', branch_title_number = 2",
             "ck_conversations_branch_title_number_valid",
         ),
         (
-            "UPDATE conversations SET title_source = 'generated', branch_title_number = 1, "
-            "fork_sequence = 1, last_sequence = 1",
+            "UPDATE conversations SET title_source = 'generated', branch_title_number = 1",
             "ck_conversations_branch_title_number_valid",
         ),
         ("UPDATE conversation_entries SET sequence = 0", "ck_conversation_entries_sequence_valid"),
         ("UPDATE conversation_entries SET run_id = NULL", "ck_conversation_entries_kind_run_valid"),
+        ("UPDATE conversation_entries SET kind = 'agent_task'", "ck_conversation_entries_sender_valid"),
+        ("UPDATE conversation_entries SET delivery_id = id", "ck_conversation_entries_delivery_valid"),
+        (
+            "UPDATE conversation_entries SET kind = 'thread_message', run_id = NULL, sender_thread_id = id",
+            "ck_conversation_entries_delivery_valid",
+        ),
+        (
+            "UPDATE conversation_entries SET kind = 'agent_task', sender_thread_id = thread_id",
+            "ck_conversation_entries_sender_valid",
+        ),
         (
             "UPDATE conversation_entries SET source_entry_id = id, source_run_id = run_id, run_id = NULL",
             "ck_conversation_entries_source_entry_valid",
         ),
         (
-            "UPDATE conversation_entries SET source_entry_id = conversation_id, source_run_id = run_id",
+            "UPDATE conversation_entries SET source_entry_id = thread_id, source_run_id = run_id",
             "ck_conversation_entries_kind_run_valid",
         ),
         (
-            "UPDATE conversation_entries SET source_entry_id = conversation_id, run_id = NULL",
+            "UPDATE conversation_entries SET source_entry_id = thread_id, run_id = NULL",
             "ck_conversation_entries_kind_run_valid",
         ),
         ("UPDATE conversation_entries SET kind = 'model_changed'", "ck_conversation_entries_kind_run_valid"),
@@ -270,19 +302,25 @@ async def test_initial_check_constraints_reject_invalid_data(
 @pytest.mark.asyncio
 async def test_branch_snapshot_survives_parent_deletion(populated_connection: AsyncConnection) -> None:
     connection = populated_connection
-    await connection.exec_driver_sql("UPDATE conversations SET last_sequence = 1")
     await connection.exec_driver_sql(
         """INSERT INTO conversations
-               (id, workspace_id, parent_conversation_id, fork_sequence, last_sequence, title,
-                title_source, branch_title_number, model_snapshot, created_at, updated_at)
-           SELECT '00000000000000000000000000000009', workspace_id, id, 1, 1, title,
-                  'generated', 2, model_snapshot, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+               (id, workspace_id, title, title_source, branch_title_number, created_at, updated_at)
+           SELECT '00000000000000000000000000000009', workspace_id, title,
+                  'generated', 2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
            FROM conversations"""
     )
     await connection.exec_driver_sql(
+        """INSERT INTO conversation_threads
+               (id, conversation_id, kind, forked_from_thread_id, inheritance_mode, inherited_through_sequence,
+                last_sequence, model_snapshot, agent_snapshot, created_at, updated_at)
+           SELECT '0000000000000000000000000000000c', '00000000000000000000000000000009',
+                  'main', id, 'prefix', 1, 1, model_snapshot, agent_snapshot, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+           FROM conversation_threads"""
+    )
+    await connection.exec_driver_sql(
         """INSERT INTO conversation_entries
-               (id, conversation_id, source_entry_id, source_run_id, sequence, kind, data, created_at, updated_at)
-           SELECT '0000000000000000000000000000000a', '00000000000000000000000000000009',
+               (id, thread_id, source_entry_id, source_run_id, sequence, kind, data, created_at, updated_at)
+           SELECT '0000000000000000000000000000000a', '0000000000000000000000000000000c',
                   id, run_id, sequence, kind, data, created_at, updated_at FROM conversation_entries"""
     )
     original = await connection.exec_driver_sql("SELECT data FROM conversation_entries WHERE run_id IS NOT NULL")
@@ -296,14 +334,17 @@ async def test_branch_snapshot_survives_parent_deletion(populated_connection: As
     assert visible.scalar_one() == original_data
 
     await connection.exec_driver_sql("DELETE FROM conversation_entries WHERE run_id IS NOT NULL")
+    await connection.exec_driver_sql("DELETE FROM conversation_threads WHERE id = '0000000000000000000000000000000b'")
     await connection.exec_driver_sql("DELETE FROM conversations WHERE id = '00000000000000000000000000000006'")
     branch = await connection.exec_driver_sql(
-        "SELECT parent_conversation_id, fork_sequence, branch_title_number, last_sequence FROM conversations"
+        """SELECT t.forked_from_thread_id, t.inheritance_mode, t.inherited_through_sequence,
+                  c.branch_title_number, t.last_sequence
+           FROM conversation_threads t JOIN conversations c ON c.id = t.conversation_id"""
     )
-    assert branch.one() == (None, 1, 2, 1)
+    assert branch.one() == (None, "prefix", 1, 2, 1)
     snapshot = await connection.exec_driver_sql(
         """SELECT run_id, sequence, data, superseded_at FROM conversation_entries
-           WHERE conversation_id = '00000000000000000000000000000009'
+           WHERE thread_id = '0000000000000000000000000000000c'
              AND source_entry_id = '00000000000000000000000000000007'
              AND source_run_id = '00000000000000000000000000000008'"""
     )
@@ -324,11 +365,15 @@ async def test_downgrade_preserves_rows_in_remaining_tables(
         "DELETE FROM model_providers",
         "DELETE FROM workspaces",
         "DELETE FROM conversations",
+        "DELETE FROM conversation_threads",
     ):
         with pytest.raises(IntegrityError):
             async with populated_connection.begin_nested():
                 await populated_connection.exec_driver_sql(statement)
 
+    await populated_connection.run_sync(downgrade)
+    result = await populated_connection.exec_driver_sql("SELECT kind, last_sequence FROM conversation_threads")
+    assert result.one() == ("main", 1)
     await populated_connection.run_sync(downgrade)
     result = await populated_connection.exec_driver_sql("SELECT title FROM conversations")
     assert result.scalar_one() == "测试会话"

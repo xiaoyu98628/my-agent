@@ -9,7 +9,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import MetaData
 from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
-from sqlalchemy.schema import CreateSchema, CreateTable, DropSchema
+from sqlalchemy.schema import CreateIndex, CreateSchema, CreateTable, DropSchema
 
 from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings
@@ -75,6 +75,9 @@ async def _create_temporary_tables(connection: AsyncConnection, metadata: MetaDa
             raise ValueError("仅支持在临时命名空间创建无显式 schema 的表")
         temporary = ddl.replace("CREATE TABLE ", "CREATE TEMPORARY TABLE ", 1)
         await connection.exec_driver_sql(f"{temporary} ON COMMIT DROP")
+        # 主线程唯一性由部分唯一索引保证，单独执行 CreateTable 不会创建索引。
+        for index in table.indexes:
+            await connection.execute(CreateIndex(index))
 
 
 @pytest.fixture(scope="session")

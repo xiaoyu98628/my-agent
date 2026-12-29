@@ -14,35 +14,41 @@ ORM_TABLES = (
     "workspaces",
     "conversations",
     "models",
+    "conversation_threads",
     "conversation_entries",
 )
 
 
 def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
-    """逐列核对 ORM 和迁移建表后的外键，不依赖数据库返回多个约束的顺序。"""
-    expected = {
-        "model_providers": {"credential_id": ("credentials", "RESTRICT")},
-        "models": {"provider_id": ("model_providers", "RESTRICT")},
-        "workspaces": {"group_id": ("workspace_groups", "SET NULL")},
-        "conversations": {
-            "workspace_id": ("workspaces", "RESTRICT"),
-            "parent_conversation_id": ("conversations", "SET NULL"),
+    """核对单列和联合外键的列顺序、目标、约束名称及删除行为。"""
+    expected: dict[str, dict[tuple[str, ...], tuple[str, tuple[str, ...], str | None]]] = {
+        "model_providers": {("credential_id",): ("credentials", ("id",), "RESTRICT")},
+        "models": {("provider_id",): ("model_providers", ("id",), "RESTRICT")},
+        "workspaces": {("group_id",): ("workspace_groups", ("id",), "SET NULL")},
+        "conversations": {("workspace_id",): ("workspaces", ("id",), "RESTRICT")},
+        "conversation_threads": {
+            ("conversation_id",): ("conversations", ("id",), "RESTRICT"),
+            ("forked_from_thread_id",): ("conversation_threads", ("id",), "SET NULL"),
+            ("conversation_id", "parent_thread_id"): ("conversation_threads", ("conversation_id", "id"), None),
         },
-        "conversation_entries": {"conversation_id": ("conversations", "RESTRICT")},
+        "conversation_entries": {("thread_id",): ("conversation_threads", ("id",), "RESTRICT")},
     }
+    # PostgreSQL 方言会截短按命名规则生成的长约束名。
+    preparer = inspector.bind.dialect.identifier_preparer
     for table in ORM_TABLES:
         targets = expected.get(table, {})
         keys = inspector.get_foreign_keys(table)
-        declared = metadata.tables[table].foreign_key_constraints
+        declared = {tuple(fk.column_keys): fk for fk in metadata.tables[table].foreign_key_constraints}
         assert len(keys) == len(declared) == len(targets)
-        assert {key["name"] for key in keys} == {constraint.name for constraint in declared}
-        assert {tuple(key["constrained_columns"]) for key in keys} == {(column,) for column in targets}
+        assert {tuple(key["constrained_columns"]) for key in keys} == set(declared) == set(targets)
         for key in keys:
-            (column,) = key["constrained_columns"]
-            parent, on_delete = targets[column]
-            assert key["name"] == f"fk_{table}_{column}_{parent}_id"
+            columns = tuple(key["constrained_columns"])
+            parent, referred, on_delete = targets[columns]
+            name = f"fk_{table}_{columns[0]}_{parent}_id" if len(columns) == 1 else "fk_conversation_threads_parent"
+            assert declared[columns].name == name
+            assert key["name"] == preparer.format_constraint(declared[columns])
             assert key["referred_table"] == parent
-            assert key["referred_columns"] == ["id"]
+            assert tuple(key["referred_columns"]) == referred
             assert key.get("options", {}).get("ondelete") == on_delete
 
 
