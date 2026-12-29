@@ -29,7 +29,7 @@ dependencies = [
     "cryptography>=51.0.1",
 
     # LangChain 消息、Chat Completions 适配和调用追踪控制
-    "langchain-core>=1.9.6",
+    "langchain-core>=1.9.7",
     "langchain-openai>=1.8.11",
     "langsmith>=0.18.3",
 
