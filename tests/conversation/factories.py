@@ -1,13 +1,20 @@
-"""为会话持久化测试构造线程、执行任务和历史条目。"""
+"""为会话持久化测试构造线程、历史条目、执行任务、尝试和步骤。"""
 
 from collections.abc import Mapping
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid7
 
 from app.conversation.entry_data import EntryKind, ThreadKind
-from app.conversation.persistence.models import Conversation, ConversationEntry, ConversationRun, ConversationThread
-from app.conversation.run_data import RunKind
+from app.conversation.persistence.models import (
+    Conversation,
+    ConversationEntry,
+    ConversationRun,
+    ConversationRunAttempt,
+    ConversationRunStep,
+    ConversationThread,
+)
+from app.conversation.run_data import AttemptStartReason, RunKind, StepKind
 from app.storage.database import Database
 
 
@@ -140,6 +147,61 @@ def make_run(
         agent_snapshot=role,
         created_at=now,
         updated_at=now,
+    )
+
+
+def make_attempt(
+    run_id: UUID,
+    *,
+    number: int = 1,
+    reason: AttemptStartReason = "initial",
+    checkpoint: str | None = None,
+    started_at: datetime | None = None,
+) -> ConversationRunAttempt:
+    """构造持有一分钟执行租约的尝试。"""
+    start = started_at or datetime.now(UTC)
+    return ConversationRunAttempt(
+        id=uuid7(),
+        run_id=run_id,
+        attempt_no=number,
+        start_reason=reason,
+        resume_checkpoint_id=checkpoint,
+        status="running",
+        lease_token=uuid7(),
+        lease_expires_at=start + timedelta(minutes=1),
+        started_at=start,
+        created_at=start,
+        updated_at=start,
+    )
+
+
+def make_step(
+    attempt: ConversationRunAttempt,
+    number: int,
+    *,
+    kind: StepKind = "model_call",
+    name: str = "chat_completion",
+    step_id: UUID | None = None,
+    parent_id: UUID | None = None,
+    retry_of: ConversationRunStep | None = None,
+) -> ConversationRunStep:
+    """构造运行中的步骤，重试沿用同一逻辑操作的标识。"""
+    identifier = step_id or uuid7()
+    return ConversationRunStep(
+        id=identifier,
+        run_id=attempt.run_id,
+        attempt_id=attempt.id,
+        step_no=number,
+        parent_step_id=parent_id,
+        retry_of_step_id=retry_of.id if retry_of else None,
+        operation_id=retry_of.operation_id if retry_of else identifier,
+        kind=kind,
+        name=name,
+        status="running",
+        input_data={"version": 1},
+        created_at=attempt.started_at,
+        started_at=attempt.started_at,
+        updated_at=attempt.started_at,
     )
 
 

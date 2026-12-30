@@ -8,6 +8,7 @@ from app.conversation.persistence.models import (
     ConversationEntry,
     ConversationRun,
     ConversationRunAttempt,
+    ConversationRunStep,
     ConversationThread,
 )
 from app.credentials.persistence.models import Credential
@@ -26,6 +27,7 @@ _ORM_MODELS: tuple[type[Base], ...] = (
     ConversationThread,
     ConversationRun,
     ConversationRunAttempt,
+    ConversationRunStep,
     ConversationEntry,
     ConversationContextCompaction,
 )

@@ -9,7 +9,12 @@ from sqlalchemy import delete, insert, select, update
 
 from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings
-from app.conversation.persistence.models import ConversationEntry, ConversationRun, ConversationThread
+from app.conversation.persistence.models import (
+    ConversationEntry,
+    ConversationRun,
+    ConversationRunStep,
+    ConversationThread,
+)
 from app.conversation.run_data import (
     AgentTaskRunData,
     ChatRunData,
@@ -24,8 +29,10 @@ from app.storage.migration import ensure_database_schema
 from tests.conversation.factories import (
     agent_snapshot,
     create_conversation,
+    make_attempt,
     make_entry,
     make_run,
+    make_step,
     make_thread,
     model_ref,
     run_model_snapshot,
@@ -58,6 +65,7 @@ async def test_queued_run_keeps_snapshots_after_thread_configuration_changes(dat
         saved = await session.get(ConversationRun, run.id)
         assert saved is not None
         assert (saved.kind, saved.status, saved.revision) == ("chat", "queued", 1)
+        assert saved.last_step_no == 0
         assert saved.request_id == run.request_id
         assert saved.parent_run_id is saved.parent_step_id is saved.wait_reason is None
         assert saved.started_at is saved.cancel_requested_at is saved.finished_at is None
@@ -181,6 +189,8 @@ async def test_pending_cancellation_and_preflight_failure_do_not_require_a_start
         ({"model_snapshot": None}, None),
         ({"agent_snapshot": None}, None),
         ({"revision": 0}, "revision_valid"),
+        ({"last_step_no": -1}, "last_step_no_valid"),
+        ({"last_step_no": None}, None),
     ],
 )
 async def test_database_rejects_invalid_run_fields(
@@ -213,19 +223,37 @@ async def test_children_share_a_delegating_step_while_parent_waits(database: Dat
     parent.started_at = datetime.now(UTC)
     parent.status = "waiting"
     parent.wait_reason = "child_runs"
-    step_id = uuid7()
+    parent.last_step_no = 1
+    attempt = make_attempt(parent.id, started_at=parent.started_at)
+    attempt.status = "waiting"
+    attempt.lease_token = attempt.lease_expires_at = None
+    dispatch = make_step(attempt, 1, kind="agent_dispatch", name="delegate_tasks")
+    dispatch.status = "waiting"
     children = [make_thread(main.conversation_id, kind="subagent", parent_id=main.id) for _ in range(2)]
     async with database.transaction() as session:
         session.add_all([parent, *children])
         await session.flush()
+        session.add(attempt)
+        await session.flush()
+        session.add(dispatch)
+        await session.flush()
         for child in children:
-            run = make_run(child, kind="agent_task", parent_run_id=parent.id, parent_step_id=step_id)
+            run = make_run(child, kind="agent_task", parent_run_id=parent.id, parent_step_id=dispatch.id)
             run.status = "running"
             run.started_at = datetime.now(UTC)
             session.add(run)
 
     async with database.transaction() as session:
-        delegated = select(ConversationRun).where(ConversationRun.parent_step_id == step_id)
+        delegated = (
+            select(ConversationRun)
+            .join(ConversationRunStep, ConversationRun.parent_step_id == ConversationRunStep.id)
+            .where(
+                ConversationRunStep.id == dispatch.id,
+                ConversationRunStep.run_id == parent.id,
+                ConversationRunStep.kind == "agent_dispatch",
+                ConversationRunStep.status == "waiting",
+            )
+        )
         rows = (await session.scalars(delegated)).all()
         assert {row.thread_id for row in rows} == {child.id for child in children}
         assert all(row.parent_run_id == parent.id and row.status == "running" for row in rows)
@@ -233,8 +261,13 @@ async def test_children_share_a_delegating_step_while_parent_waits(database: Dat
             data = validate_run_data(run_payload(row))
             assert isinstance(data, AgentTaskRunData) and data.result_data is None
             assert data.agent_snapshot.role_key == "reviewer"
+    # 暂时移除步骤与尝试，单独验证子任务外键仍然阻止删除父任务。失败后事务整体回滚。
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
+            await session.delete(dispatch)
+            await session.flush()
+            await session.delete(attempt)
+            await session.flush()
             await session.delete(parent)
 
 

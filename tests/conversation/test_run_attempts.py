@@ -10,11 +10,11 @@ from sqlalchemy import delete, insert, select, update
 from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings
 from app.conversation.persistence.models import ConversationRun, ConversationRunAttempt
-from app.conversation.run_data import AttemptStartReason, AttemptStatus, RunWaitReason
+from app.conversation.run_data import AttemptStatus, RunWaitReason
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseConstraintError
 from app.storage.migration import ensure_database_schema
-from tests.conversation.factories import create_conversation, make_run
+from tests.conversation.factories import create_conversation, make_attempt, make_run
 
 pytestmark = pytest.mark.asyncio
 
@@ -33,33 +33,10 @@ async def _create_run(database: Database) -> ConversationRun:
     return run
 
 
-def _running_attempt(
-    run_id: UUID,
-    *,
-    number: int = 1,
-    reason: AttemptStartReason = "initial",
-    checkpoint: str | None = None,
-    started_at: datetime = _START,
-) -> ConversationRunAttempt:
-    return ConversationRunAttempt(
-        id=uuid7(),
-        run_id=run_id,
-        attempt_no=number,
-        start_reason=reason,
-        resume_checkpoint_id=checkpoint,
-        status="running",
-        lease_token=uuid7(),
-        lease_expires_at=started_at + _MINUTE,
-        started_at=started_at,
-        created_at=started_at,
-        updated_at=started_at,
-    )
-
-
 @pytest.mark.parametrize("reason", ["approval", "user_input", "child_runs"])
 async def test_wait_releases_lease_and_resume_reuses_the_attempt(database: Database, reason: RunWaitReason) -> None:
     run = await _create_run(database)
-    attempt = _running_attempt(run.id, number=2, reason="recovery", checkpoint="root:before-restart")
+    attempt = make_attempt(run.id, number=2, reason="recovery", checkpoint="root:before-restart", started_at=_START)
     original_token = attempt.lease_token
     async with database.transaction() as session:
         session.add(attempt)
@@ -112,7 +89,7 @@ async def test_wait_releases_lease_and_resume_reuses_the_attempt(database: Datab
 
 async def test_retry_and_recovery_append_new_attempts_and_keep_failure_history(database: Database) -> None:
     run = await _create_run(database)
-    first = _running_attempt(run.id)
+    first = make_attempt(run.id, started_at=_START)
     async with database.transaction() as session:
         session.add(first)
         await session.flush()
@@ -130,7 +107,7 @@ async def test_retry_and_recovery_append_new_attempts_and_keep_failure_history(d
             )
         )
 
-    retry = _running_attempt(run.id, number=2, reason="retry", started_at=_START + 2 * _MINUTE)
+    retry = make_attempt(run.id, number=2, reason="retry", started_at=_START + 2 * _MINUTE)
     async with database.transaction() as session:
         saved = await session.get(ConversationRun, run.id)
         assert saved is not None and (saved.status, saved.wait_reason) == ("waiting", "retry_backoff")
@@ -139,7 +116,7 @@ async def test_retry_and_recovery_append_new_attempts_and_keep_failure_history(d
         session.add(retry)
 
     restart = _START + 4 * _MINUTE
-    recovery = _running_attempt(run.id, number=3, reason="recovery", checkpoint="root:42", started_at=restart)
+    recovery = make_attempt(run.id, number=3, reason="recovery", checkpoint="root:42", started_at=restart)
     async with database.transaction() as session:
         expired = await session.get(ConversationRunAttempt, retry.id)
         assert expired is not None and expired.lease_expires_at is not None and expired.lease_expires_at < restart
@@ -171,7 +148,7 @@ async def test_retry_and_recovery_append_new_attempts_and_keep_failure_history(d
 @pytest.mark.parametrize("status", ["running", "waiting", "cancelling"])
 async def test_only_one_active_attempt_per_run(database: Database, status: AttemptStatus) -> None:
     run = await _create_run(database)
-    existing = _running_attempt(run.id)
+    existing = make_attempt(run.id)
     existing.status = status
     if status == "waiting":
         existing.lease_token = existing.lease_expires_at = None
@@ -180,7 +157,7 @@ async def test_only_one_active_attempt_per_run(database: Database, status: Attem
 
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
-            session.add(_running_attempt(run.id, number=2, reason="retry"))
+            session.add(make_attempt(run.id, number=2, reason="retry"))
 
     async with database.transaction() as session:
         assert (await session.scalars(select(ConversationRunAttempt.id))).all() == [existing.id]
@@ -188,7 +165,7 @@ async def test_only_one_active_attempt_per_run(database: Database, status: Attem
 
 async def test_attempt_numbers_are_scoped_to_run_and_survive_termination(database: Database) -> None:
     first, second = await _create_run(database), await _create_run(database)
-    completed, cancelled = _running_attempt(first.id), _running_attempt(second.id)
+    completed, cancelled = make_attempt(first.id), make_attempt(second.id)
     completed.status, cancelled.status = "completed", "cancelled"
     for attempt in (completed, cancelled):
         attempt.finished_at = attempt.started_at
@@ -198,10 +175,10 @@ async def test_attempt_numbers_are_scoped_to_run_and_survive_termination(databas
 
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
-            session.add(_running_attempt(first.id))
+            session.add(make_attempt(first.id))
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
-            session.add(_running_attempt(uuid7()))
+            session.add(make_attempt(uuid7()))
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
             await session.execute(delete(ConversationRun).where(ConversationRun.id == first.id))
@@ -289,8 +266,8 @@ async def test_concurrent_attempts_on_a_migrated_run_have_one_winner(startup_set
 
         # 刻意使用不同编号，排除 (run_id, attempt_no) 唯一约束造成的假阳性。
         async with asyncio.timeout(10), asyncio.TaskGroup() as group:
-            left = group.create_task(claim(first, _running_attempt(run.id)))
-            right = group.create_task(claim(second, _running_attempt(run.id, number=2, reason="recovery")))
+            left = group.create_task(claim(first, make_attempt(run.id)))
+            right = group.create_task(claim(second, make_attempt(run.id, number=2, reason="recovery")))
 
         async with first.transaction() as session:
             winner = (await session.scalars(select(ConversationRunAttempt))).one()

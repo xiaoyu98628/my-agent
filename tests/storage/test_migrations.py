@@ -87,6 +87,7 @@ def _assert_initial_chain(config: Config, scripts: list[Script]) -> None:
         "conversation_runs": 5,
         "conversation_entries": 3,
         "conversation_run_attempts": 6,
+        "conversation_run_steps": 4,
         "conversation_context_compactions": 1,
     }
     for table, script in zip(ORM_TABLES, scripts, strict=True):
@@ -404,7 +405,9 @@ def test_saved_attempt_revision_renders_one_incremental_upgrade(project_config: 
         _select_postgresql(paths.default_config_file())
     output = StringIO()
     project_config.output_buffer = output
-    command.upgrade(project_config, "332cd633c176:fcc595de10e8", sql=True)
+    # 使用建表迁移自己的前驱，重建初始版本链后仍然只渲染 Attempt 这一步。
+    (attempt,) = [script for script in _history(project_config) if script.doc == "create conversation_run_attempts"]
+    command.upgrade(project_config, f"{attempt.down_revision}:{attempt.revision}", sql=True)
     sql = output.getvalue()
     assert sql.count("CREATE TABLE") == 1
     assert "CREATE TABLE conversation_run_attempts" in sql
@@ -413,13 +416,34 @@ def test_saved_attempt_revision_renders_one_incremental_upgrade(project_config: 
     _assert_attempt_ddl(sql)
 
 
+def test_saved_revisions_render_sql_for_both_backends(project_config: Config) -> None:
+    _check_schema_sql(project_config)
+
+
 def test_split_revisions_render_sql_for_both_backends(initial_config: Config) -> None:
+    _check_schema_sql(initial_config)
+
+
+def _assert_step_ddl(sql: str) -> None:
+    assert "ck_conversation_runs_last_step_no_valid" in sql
+    assert "fk_conversation_run_steps_attempt" in sql
+    assert "fk_conversation_run_steps_parent" in sql
+    assert "fk_conversation_run_steps_retry" in sql
+    assert "uq_conversation_run_steps_run_id_step_no" in sql
+    assert "uq_conversation_run_steps_run_id_operation_id_id" in sql
+    assert "ix_conversation_run_steps_attempt_id_step_no" in sql
+    assert "fk_conversation_context_compactions_step" in sql
+    assert "fk_conversation_context_compactions_through_step" in sql
+    assert "ix_conversation_context_compactions_through_step_id" in sql
+
+
+def _check_schema_sql(config: Config) -> None:
     for dialect in ("sqlite", "postgresql"):
         if dialect == "postgresql":
             _select_postgresql(paths.default_config_file())
         output = StringIO()
-        initial_config.output_buffer = output
-        command.upgrade(initial_config, "head", sql=True)
+        config.output_buffer = output
+        command.upgrade(config, "head", sql=True)
         sql = output.getvalue()
         assert (
             sql.index("CREATE TABLE credentials")
@@ -435,6 +459,7 @@ def test_split_revisions_render_sql_for_both_backends(initial_config: Config) ->
             < sql.index("CREATE TABLE conversation_runs")
             < sql.index("CREATE TABLE conversation_entries")
             < sql.index("CREATE TABLE conversation_run_attempts")
+            < sql.index("CREATE TABLE conversation_run_steps")
             < sql.index("CREATE TABLE conversation_context_compactions")
         )
         assert "ck_conversations_revision_valid" in sql
@@ -451,12 +476,13 @@ def test_split_revisions_render_sql_for_both_backends(initial_config: Config) ->
         assert "fk_conversation_entries_run" in sql
         assert "uq_conversation_entries_thread_id_sequence" in sql
         _assert_attempt_ddl(sql)
+        _assert_step_ddl(sql)
         assert "fk_conversation_context_compactions_entry" in sql
         assert "fk_conversation_context_compactions_boundary" in sql
         assert "fk_conversation_context_compactions_base" in sql
         assert "ck_conversation_context_compactions_scope_valid" in sql
         assert "ck_conversation_context_compactions_trigger_valid" in sql
-        assert sql.count("ON DELETE RESTRICT") == 13
+        assert sql.count("ON DELETE RESTRICT") == 18
         assert sql.count("ON DELETE SET NULL") == 2
         if dialect == "postgresql":
             assert "id UUID" in sql

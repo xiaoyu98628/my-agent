@@ -1,8 +1,8 @@
 """create workspaces
 
-Revision ID: cf007ac4c23f
-Revises: 5aebbefe7e4d
-Create Date: 2026-12-30 09:27:06.600209
+Revision ID: b7a248c31aac
+Revises: 2853f2037e67
+Create Date: 2026-12-30 11:46:31.649417
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "cf007ac4c23f"
-down_revision: str | Sequence[str] | None = "5aebbefe7e4d"
+revision: str = "b7a248c31aac"
+down_revision: str | Sequence[str] | None = "2853f2037e67"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

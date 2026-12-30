@@ -1,4 +1,4 @@
-"""定义会话、对话线程、历史条目、上下文压缩、执行任务和执行尝试的数据库映射。"""
+"""定义会话、对话线程、历史条目、上下文压缩、执行任务、执行尝试和执行步骤的数据库映射。"""
 
 from datetime import datetime
 from typing import Literal
@@ -18,7 +18,15 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.conversation.entry_data import EntryKind, ThreadKind
-from app.conversation.run_data import AttemptStartReason, AttemptStatus, RunKind, RunStatus, RunWaitReason
+from app.conversation.run_data import (
+    AttemptStartReason,
+    AttemptStatus,
+    RunKind,
+    RunStatus,
+    RunWaitReason,
+    StepKind,
+    StepStatus,
+)
 from app.storage.orm.base import Base
 from app.storage.orm.mixins import (
     ArchivedAtMixin,
@@ -356,6 +364,7 @@ class ConversationContextCompaction(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
         comment="所属线程 ID",
     )
     step_id: Mapped[UUID] = mapped_column(
+        ForeignKey("conversation_run_steps.id", name="fk_conversation_context_compactions_step", ondelete="RESTRICT"),
         comment="生成本次摘要的压缩步骤 ID",
     )
     entry_sequence: Mapped[int | None] = mapped_column(
@@ -375,6 +384,12 @@ class ConversationContextCompaction(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
         comment="摘要覆盖的最后一条历史条目序号，包含该条目",
     )
     through_step_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "conversation_run_steps.id",
+            name="fk_conversation_context_compactions_through_step",
+            ondelete="RESTRICT",
+        ),
+        index=True,
         comment="摘要覆盖的最后一个执行步骤 ID，包含该步骤",
     )
     base_compaction_id: Mapped[UUID | None] = mapped_column(
@@ -446,6 +461,10 @@ class ConversationRun(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
             name="wait_reason_valid",
         ),
         CheckConstraint(
+            "last_step_no >= 0 AND last_step_no = CAST(last_step_no AS BIGINT)",
+            name="last_step_no_valid",
+        ),
+        CheckConstraint(
             "(status = 'completed' AND result_data IS NOT NULL) OR (status <> 'completed' AND result_data IS NULL)",
             name="result_valid",
         ),
@@ -514,6 +533,11 @@ class ConversationRun(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     agent_snapshot: Mapped[dict[str, object]] = mapped_column(
         JSON(none_as_null=True),
         comment="任务创建时确定的角色及执行配置快照，不含操作授权",
+    )
+    last_step_no: Mapped[int] = mapped_column(
+        BigInteger(),
+        server_default=text("0"),
+        comment="当前任务最后分配的步骤编号，跨执行尝试递增",
     )
     error_code: Mapped[str | None] = mapped_column(
         Text(),
@@ -646,4 +670,173 @@ class ConversationRunAttempt(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin,
     finished_at: Mapped[datetime | None] = mapped_column(
         UTCDateTime(),
         comment="本次尝试完成、失败、取消或确认中断的时间",
+    )
+
+
+class ConversationRunStep(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
+    """保存一次步骤执行的归属、输入、结果和生命周期，重试时新增记录。"""
+
+    __tablename__ = "conversation_run_steps"
+
+    __table_args__ = (
+        RevisionMixin.revision_constraint(),
+        UniqueConstraint("run_id", "step_no"),
+        UniqueConstraint("run_id", "id"),
+        # 重试必须属于原任务的同一逻辑操作，也可按前两列查询整个操作的执行历史。
+        UniqueConstraint("run_id", "operation_id", "id"),
+        ForeignKeyConstraint(
+            ["run_id", "attempt_id"],
+            ["conversation_run_attempts.run_id", "conversation_run_attempts.id"],
+            name="fk_conversation_run_steps_attempt",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["run_id", "parent_step_id"],
+            ["conversation_run_steps.run_id", "conversation_run_steps.id"],
+            name="fk_conversation_run_steps_parent",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["run_id", "operation_id", "retry_of_step_id"],
+            [
+                "conversation_run_steps.run_id",
+                "conversation_run_steps.operation_id",
+                "conversation_run_steps.id",
+            ],
+            name="fk_conversation_run_steps_retry",
+            ondelete="RESTRICT",
+        ),
+        Index(None, "attempt_id", "step_no"),
+        Index(None, "parent_step_id"),
+        Index(None, "retry_of_step_id"),
+        Index(None, "run_id", "status"),
+        CheckConstraint(
+            "step_no >= 1 AND step_no = CAST(step_no AS BIGINT)",
+            name="step_no_valid",
+        ),
+        CheckConstraint(
+            "parent_step_id IS NULL OR parent_step_id <> id",
+            name="parent_step_valid",
+        ),
+        CheckConstraint(
+            "(retry_of_step_id IS NULL AND operation_id = id) OR "
+            "(retry_of_step_id IS NOT NULL AND retry_of_step_id <> id AND operation_id <> id)",
+            name="operation_valid",
+        ),
+        CheckConstraint(
+            "kind IN ('model_call', 'tool_call', 'approval', 'user_input', 'agent_dispatch', 'context_compaction')",
+            name="kind_valid",
+        ),
+        CheckConstraint(
+            "length(trim(name)) > 0",
+            name="name_not_blank",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'waiting', 'completed', 'failed', 'cancelled', 'skipped', 'interrupted')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "kind <> 'approval' OR parent_step_id IS NOT NULL",
+            name="approval_parent_valid",
+        ),
+        CheckConstraint(
+            "status <> 'waiting' OR kind IN ('approval', 'user_input', 'agent_dispatch')",
+            name="waiting_valid",
+        ),
+        CheckConstraint(
+            "tool_call_id IS NULL OR (kind IN ('tool_call', 'user_input', 'agent_dispatch') "
+            "AND parent_step_id IS NOT NULL AND length(trim(tool_call_id)) > 0)",
+            name="tool_call_valid",
+        ),
+        CheckConstraint(
+            "(status IN ('completed', 'skipped') AND result_data IS NOT NULL) OR "
+            "(status NOT IN ('completed', 'skipped') AND result_data IS NULL)",
+            name="result_valid",
+        ),
+        CheckConstraint(
+            "usage_data IS NULL OR (kind = 'model_call' AND started_at IS NOT NULL)",
+            name="usage_valid",
+        ),
+        CheckConstraint(
+            "(status IN ('failed', 'interrupted') AND error_code IS NOT NULL AND length(trim(error_code)) > 0 "
+            "AND error_message IS NOT NULL AND length(trim(error_message)) > 0) OR "
+            "(status NOT IN ('failed', 'interrupted') AND error_code IS NULL AND error_message IS NULL)",
+            name="error_valid",
+        ),
+        CheckConstraint(
+            "(status = 'pending' AND started_at IS NULL AND finished_at IS NULL) OR "
+            "(status IN ('running', 'waiting') AND started_at IS NOT NULL AND finished_at IS NULL) OR "
+            "(status IN ('completed', 'interrupted') AND started_at IS NOT NULL AND finished_at IS NOT NULL) OR "
+            "(status IN ('failed', 'cancelled', 'skipped') AND finished_at IS NOT NULL)",
+            name="lifecycle_valid",
+        ),
+        CheckConstraint(
+            "started_at IS NULL OR finished_at IS NULL OR finished_at >= started_at",
+            name="time_order_valid",
+        ),
+        {"comment": "会话执行步骤"},
+    )
+
+    run_id: Mapped[UUID] = mapped_column(
+        comment="所属执行任务 ID",
+    )
+    attempt_id: Mapped[UUID] = mapped_column(
+        comment="创建本步骤的执行尝试 ID",
+    )
+    step_no: Mapped[int] = mapped_column(
+        BigInteger(),
+        comment="任务内从 1 开始分配的步骤编号，跨执行尝试递增",
+    )
+    parent_step_id: Mapped[UUID | None] = mapped_column(
+        comment="同一任务中直接产生本步骤的父步骤 ID",
+    )
+    retry_of_step_id: Mapped[UUID | None] = mapped_column(
+        comment="本次重试对应的上一次步骤 ID，首次执行为空",
+    )
+    operation_id: Mapped[UUID] = mapped_column(
+        comment="逻辑操作标识，首次执行取本步骤 ID，重试时沿用原值",
+    )
+    kind: Mapped[StepKind] = mapped_column(
+        Text(),
+        comment="步骤类型",
+    )
+    name: Mapped[str] = mapped_column(
+        Text(),
+        comment="稳定的操作名称，工具调用使用注册的工具名称",
+    )
+    status: Mapped[StepStatus] = mapped_column(
+        Text(),
+        comment="当前步骤的执行状态",
+    )
+    tool_call_id: Mapped[str | None] = mapped_column(
+        Text(),
+        comment="模型提供的工具调用标识，用于配对工具请求和结果",
+    )
+    input_data: Mapped[dict[str, object]] = mapped_column(
+        JSON(none_as_null=True),
+        comment="按步骤类型和版本校验的执行输入",
+    )
+    result_data: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True),
+        comment="步骤完成时的结果或跳过时的原因",
+    )
+    usage_data: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True),
+        comment="模型调用的 Token 用量和统计来源，未知时为空",
+    )
+    error_code: Mapped[str | None] = mapped_column(
+        Text(),
+        comment="步骤失败或中断的业务错误码",
+    )
+    error_message: Mapped[str | None] = mapped_column(
+        Text(),
+        comment="步骤失败或中断时可安全展示的错误摘要",
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        comment="首次开始执行或等待的时间，恢复时保持不变",
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        comment="步骤完成、失败、取消、跳过或确认中断的时间",
     )

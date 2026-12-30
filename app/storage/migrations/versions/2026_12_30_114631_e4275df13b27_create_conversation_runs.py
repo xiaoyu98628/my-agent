@@ -1,8 +1,8 @@
 """create conversation_runs
 
-Revision ID: a122bd6bd35e
-Revises: bde23d11f767
-Create Date: 2026-12-30 09:27:06.615435
+Revision ID: e4275df13b27
+Revises: 4ddb87b27db3
+Create Date: 2026-12-30 11:46:31.662982
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "a122bd6bd35e"
-down_revision: str | Sequence[str] | None = "bde23d11f767"
+revision: str = "e4275df13b27"
+down_revision: str | Sequence[str] | None = "4ddb87b27db3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -49,6 +49,13 @@ def upgrade() -> None:
             sa.JSON(none_as_null=True),
             nullable=False,
             comment="任务创建时确定的角色及执行配置快照，不含操作授权",
+        ),
+        sa.Column(
+            "last_step_no",
+            sa.BigInteger(),
+            server_default=sa.text("0"),
+            nullable=False,
+            comment="当前任务最后分配的步骤编号，跨执行尝试递增",
         ),
         sa.Column("error_code", sa.Text(), nullable=True, comment="任务最终失败的业务错误码"),
         sa.Column("error_message", sa.Text(), nullable=True, comment="任务最终失败时可安全展示的错误摘要"),
@@ -98,6 +105,10 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "status IN ('queued', 'running', 'waiting', 'cancelling', 'completed', 'failed', 'cancelled')",
             name=op.f("ck_conversation_runs_status_valid"),
+        ),
+        sa.CheckConstraint(
+            "last_step_no >= 0 AND last_step_no = CAST(last_step_no AS BIGINT)",
+            name=op.f("ck_conversation_runs_last_step_no_valid"),
         ),
         sa.CheckConstraint(
             "revision >= 1 AND revision = CAST(revision AS BIGINT)", name=op.f("ck_conversation_runs_revision_valid")

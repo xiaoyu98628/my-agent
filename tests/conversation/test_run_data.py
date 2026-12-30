@@ -1,4 +1,4 @@
-"""验证 Run 和 Attempt 的状态边界、执行快照、委派结果契约和 JSON 持久化。"""
+"""验证 Run、Attempt 和 Step 的状态边界、执行快照、委派结果契约和 JSON 持久化。"""
 
 import json
 from dataclasses import replace
@@ -21,6 +21,8 @@ from app.conversation.run_data import (
     RunModelSnapshot,
     RunStatus,
     SkippedResult,
+    StepKind,
+    StepStatus,
     dump_run_data,
     validate_run_data,
 )
@@ -104,6 +106,21 @@ def test_attempt_status_and_start_reason_are_separate_from_run_state() -> None:
             reasons.validate_python(reason)
     with pytest.raises(ValidationError, match="literal_error"):
         validate_run_data({**_run(status="running"), "status": "interrupted"})
+
+
+def test_step_types_keep_operations_separate_from_run_kinds_and_wait_reasons() -> None:
+    kinds = TypeAdapter(StepKind)
+    statuses = TypeAdapter(StepStatus)
+    for kind in ("model_call", "tool_call", "approval", "user_input", "agent_dispatch", "context_compaction"):
+        assert kinds.validate_python(kind) == kind
+    for status in ("pending", "running", "waiting", "completed", "failed", "cancelled", "skipped", "interrupted"):
+        assert statuses.validate_python(status) == status
+    for invalid in ("agent_task", "chat", "child_runs", "retry_backoff"):
+        with pytest.raises(ValidationError, match="literal_error"):
+            kinds.validate_python(invalid)
+    for invalid in ("queued", "cancelling", "retry"):
+        with pytest.raises(ValidationError, match="literal_error"):
+            statuses.validate_python(invalid)
 
 
 @pytest.mark.parametrize("column", ["input_data", "result_data", "model_snapshot", "agent_snapshot"])

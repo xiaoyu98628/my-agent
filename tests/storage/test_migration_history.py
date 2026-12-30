@@ -25,7 +25,13 @@ _VERSIONED_TABLES = (
     "conversation_threads",
     "conversation_runs",
 )
-_INITIAL_TABLES = (*_VERSIONED_TABLES, "conversation_entries", "conversation_context_compactions")
+_INITIAL_TABLES = (
+    *_VERSIONED_TABLES,
+    "conversation_entries",
+    "conversation_run_attempts",
+    "conversation_run_steps",
+    "conversation_context_compactions",
+)
 
 
 def _history(directory: ScriptDirectory) -> list[Script]:
@@ -222,6 +228,7 @@ async def test_head_stores_automatic_compaction_without_new_history_entry(
     def replay(connection: Connection) -> None:
         project_config.attributes["connection"] = connection
         command.upgrade(project_config, "head")
+        _insert_compaction_step(connection)
         connection.exec_driver_sql(
             """INSERT INTO conversation_context_compactions
                    (id, thread_id, step_id, trigger, scope, through_sequence, summary, created_at)
@@ -238,6 +245,64 @@ async def test_head_stores_automatic_compaction_without_new_history_entry(
         assert connection.exec_driver_sql("SELECT count(*) FROM conversation_entries").scalar_one() == 1
 
     await populated_connection.run_sync(replay)
+
+
+def _insert_compaction_step(connection: Connection) -> None:
+    connection.exec_driver_sql(
+        """UPDATE conversation_runs SET last_step_no = 1, status = 'waiting', wait_reason = 'user_input',
+                  started_at = CURRENT_TIMESTAMP"""
+    )
+    connection.exec_driver_sql(
+        """INSERT INTO conversation_run_attempts
+               (id, run_id, attempt_no, start_reason, status, started_at, created_at, updated_at)
+           SELECT '00000000000000000000000000000011', id, 1, 'initial', 'waiting',
+                  started_at, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM conversation_runs"""
+    )
+    connection.exec_driver_sql(
+        """INSERT INTO conversation_run_steps
+               (id, run_id, attempt_id, step_no, operation_id, kind, name, status,
+                input_data, result_data, started_at, finished_at, created_at, updated_at)
+           SELECT '0000000000000000000000000000000f', run_id, id, 1, '0000000000000000000000000000000f',
+                  'context_compaction', 'summarize_context', 'completed',
+                  '{"version":1,"scope":"thread","trigger":"automatic","through_sequence":1}',
+                  '{"version":1,"outcome":"compacted","compaction_id":"00000000-0000-0000-0000-00000000000e"}',
+                  started_at, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+           FROM conversation_run_attempts"""
+    )
+
+
+@pytest.mark.asyncio
+async def test_step_revision_enforces_numbers_and_preserves_attempt_on_downgrade(
+    project_config: Config, populated_connection: AsyncConnection
+) -> None:
+    def upgrade(connection: Connection) -> None:
+        project_config.attributes["connection"] = connection
+        command.upgrade(project_config, "+2")
+        assert not inspect(connection).has_table("conversation_context_compactions")
+        assert connection.exec_driver_sql("SELECT last_step_no FROM conversation_runs").scalar_one() == 0
+        _insert_compaction_step(connection)
+
+    def downgrade(connection: Connection) -> None:
+        project_config.attributes["connection"] = connection
+        command.downgrade(project_config, "-1")
+        assert not inspect(connection).has_table("conversation_run_steps")
+        assert connection.exec_driver_sql("SELECT attempt_no FROM conversation_run_attempts").scalar_one() == 1
+
+    connection = populated_connection
+    await connection.run_sync(upgrade)
+    await _check_revision(connection, "conversation_run_steps")
+    for table, column in (("conversation_runs", "last_step_no"), ("conversation_run_steps", "step_no")):
+        values = ["-1"]
+        if column == "step_no":
+            values.append("0")
+        if connection.dialect.name == "sqlite":
+            values.extend(("1.5", "'invalid'"))
+        for value in values:
+            with pytest.raises(IntegrityError, match=f"ck_{table}_{column}_valid"):
+                async with connection.begin_nested():
+                    await connection.exec_driver_sql(f"UPDATE {table} SET {column} = {value}")
+        assert (await connection.exec_driver_sql(f"SELECT {column} FROM {table}")).scalar_one() == 1
+    await connection.run_sync(downgrade)
 
 
 @pytest.mark.asyncio
@@ -303,21 +368,23 @@ async def test_attempt_revision_preserves_existing_run_and_entry(
         "JOIN conversation_entries e ON e.run_id = r.id"
     )
 
-    def upgrade(sync: Connection, revision: str) -> None:
+    def upgrade(sync: Connection) -> None:
         project_config.attributes["connection"] = sync
-        command.upgrade(project_config, revision)
+        command.upgrade(project_config, "+1")
+        assert not inspect(sync).has_table("conversation_run_steps")
 
     def downgrade(sync: Connection) -> None:
         project_config.attributes["connection"] = sync
         command.downgrade(project_config, "-1")
-        _assert_step(sync, len(_INITIAL_TABLES), "332cd633c176")
+        count = _INITIAL_TABLES.index("conversation_run_attempts")
+        entries = _history(ScriptDirectory.from_config(project_config))[count - 1]
+        _assert_step(sync, count, entries.revision)
 
-    await connection.run_sync(upgrade, "332cd633c176")
     await connection.exec_driver_sql(
         "UPDATE conversation_runs SET status = 'waiting', wait_reason = 'approval', started_at = CURRENT_TIMESTAMP"
     )
     original = (await connection.exec_driver_sql(query)).one()
-    await connection.run_sync(upgrade, "fcc595de10e8")
+    await connection.run_sync(upgrade)
     assert (await connection.exec_driver_sql(query)).one() == original
     assert (await connection.exec_driver_sql("SELECT COUNT(*) FROM conversation_run_attempts")).scalar_one() == 0
 
@@ -342,7 +409,7 @@ async def test_attempt_revision_preserves_existing_run_and_entry(
 
     await connection.run_sync(downgrade)
     assert (await connection.exec_driver_sql(query)).one() == original
-    await connection.run_sync(upgrade, "fcc595de10e8")
+    await connection.run_sync(upgrade)
     assert (await connection.exec_driver_sql("SELECT COUNT(*) FROM conversation_run_attempts")).scalar_one() == 0
 
 

@@ -18,6 +18,7 @@ ORM_TABLES = (
     "conversation_runs",
     "conversation_entries",
     "conversation_run_attempts",
+    "conversation_run_steps",
     "conversation_context_compactions",
 )
 
@@ -43,7 +44,18 @@ def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
             ("thread_id", "run_id"): ("conversation_runs", ("thread_id", "id"), "RESTRICT"),
         },
         "conversation_run_attempts": {("run_id",): ("conversation_runs", ("id",), "RESTRICT")},
+        "conversation_run_steps": {
+            ("run_id", "attempt_id"): ("conversation_run_attempts", ("run_id", "id"), "RESTRICT"),
+            ("run_id", "parent_step_id"): ("conversation_run_steps", ("run_id", "id"), "RESTRICT"),
+            ("run_id", "operation_id", "retry_of_step_id"): (
+                "conversation_run_steps",
+                ("run_id", "operation_id", "id"),
+                "RESTRICT",
+            ),
+        },
         "conversation_context_compactions": {
+            ("step_id",): ("conversation_run_steps", ("id",), "RESTRICT"),
+            ("through_step_id",): ("conversation_run_steps", ("id",), "RESTRICT"),
             ("thread_id",): ("conversation_threads", ("id",), "RESTRICT"),
             ("thread_id", "entry_sequence"): ("conversation_entries", ("thread_id", "sequence"), "RESTRICT"),
             ("thread_id", "through_sequence"): ("conversation_entries", ("thread_id", "sequence"), "RESTRICT"),
@@ -54,11 +66,16 @@ def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
             ),
         },
     }
-    composite_names: dict[tuple[str, tuple[str, ...]], str] = {
+    explicit_names: dict[tuple[str, tuple[str, ...]], str] = {
         ("conversation_threads", ("conversation_id", "parent_thread_id")): "fk_conversation_threads_parent",
         ("conversation_runs", ("conversation_id", "thread_id")): "fk_conversation_runs_thread",
         ("conversation_runs", ("conversation_id", "parent_run_id")): "fk_conversation_runs_parent",
         ("conversation_entries", ("thread_id", "run_id")): "fk_conversation_entries_run",
+        ("conversation_run_steps", ("run_id", "attempt_id")): "fk_conversation_run_steps_attempt",
+        ("conversation_run_steps", ("run_id", "parent_step_id")): "fk_conversation_run_steps_parent",
+        ("conversation_run_steps", ("run_id", "operation_id", "retry_of_step_id")): "fk_conversation_run_steps_retry",
+        ("conversation_context_compactions", ("step_id",)): "fk_conversation_context_compactions_step",
+        ("conversation_context_compactions", ("through_step_id",)): "fk_conversation_context_compactions_through_step",
         (
             "conversation_context_compactions",
             ("thread_id", "entry_sequence"),
@@ -81,7 +98,7 @@ def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
         for key in keys:
             columns = tuple(key["constrained_columns"])
             parent, referred, on_delete = targets[columns]
-            name = f"fk_{table}_{columns[0]}_{parent}_id" if len(columns) == 1 else composite_names[table, columns]
+            name = explicit_names.get((table, columns), f"fk_{table}_{columns[0]}_{parent}_id")
             assert declared[columns].name == name
             assert key["name"] == preparer.format_constraint(declared[columns])
             assert key["referred_table"] == parent

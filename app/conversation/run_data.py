@@ -1,4 +1,4 @@
-"""定义执行任务及执行尝试的类型、状态、输入、最终结果和配置快照。"""
+"""定义执行任务、执行尝试和执行步骤的类型、状态、输入、最终结果和配置快照。"""
 
 from collections.abc import Mapping
 from typing import Annotated, Literal, Self
@@ -31,6 +31,18 @@ type RunWaitReason = Literal["approval", "user_input", "child_runs", "retry_back
 
 type AttemptStartReason = Literal["initial", "retry", "recovery"]
 type AttemptStatus = Literal["running", "waiting", "cancelling", "completed", "failed", "cancelled", "interrupted"]
+
+type StepKind = Literal["model_call", "tool_call", "approval", "user_input", "agent_dispatch", "context_compaction"]
+type StepStatus = Literal[
+    "pending",
+    "running",
+    "waiting",
+    "completed",
+    "failed",
+    "cancelled",
+    "skipped",
+    "interrupted",
+]
 
 type _Version = Annotated[int, Field(ge=1, le=1)]
 type _Sequence = Annotated[int, Field(ge=1, le=2**63 - 1)]
