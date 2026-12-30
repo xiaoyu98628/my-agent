@@ -269,8 +269,11 @@ async def test_model_revision_preserves_existing_workspace(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("table", _VERSIONED_TABLES)
 async def test_initial_revision_is_a_positive_integer(populated_connection: AsyncConnection, table: str) -> None:
+    await _check_revision(populated_connection, table)
+
+
+async def _check_revision(connection: AsyncConnection, table: str) -> None:
     # 使用迁移创建的真实表和原生 SQL，避免 ORM 的校验或默认值掩盖数据库缺陷。
-    connection = populated_connection
     query = f"SELECT revision FROM {table}"
     assert (await connection.exec_driver_sql(query)).scalar_one() == 1
     await connection.exec_driver_sql(f"UPDATE {table} SET revision = revision + 1")
@@ -287,6 +290,60 @@ async def test_initial_revision_is_a_positive_integer(populated_connection: Asyn
             async with connection.begin_nested():
                 await connection.exec_driver_sql(f"UPDATE {table} SET revision = {value}")
     assert (await connection.exec_driver_sql(query)).scalar_one() == 2
+
+
+@pytest.mark.asyncio
+async def test_attempt_revision_preserves_existing_run_and_entry(
+    project_config: Config, populated_connection: AsyncConnection
+) -> None:
+    connection = populated_connection
+    table = "conversation_run_attempts"
+    query = (
+        "SELECT r.id, r.status, r.revision, e.id FROM conversation_runs r "
+        "JOIN conversation_entries e ON e.run_id = r.id"
+    )
+
+    def upgrade(sync: Connection, revision: str) -> None:
+        project_config.attributes["connection"] = sync
+        command.upgrade(project_config, revision)
+
+    def downgrade(sync: Connection) -> None:
+        project_config.attributes["connection"] = sync
+        command.downgrade(project_config, "-1")
+        _assert_step(sync, len(_INITIAL_TABLES), "332cd633c176")
+
+    await connection.run_sync(upgrade, "332cd633c176")
+    await connection.exec_driver_sql(
+        "UPDATE conversation_runs SET status = 'waiting', wait_reason = 'approval', started_at = CURRENT_TIMESTAMP"
+    )
+    original = (await connection.exec_driver_sql(query)).one()
+    await connection.run_sync(upgrade, "fcc595de10e8")
+    assert (await connection.exec_driver_sql(query)).one() == original
+    assert (await connection.exec_driver_sql("SELECT COUNT(*) FROM conversation_run_attempts")).scalar_one() == 0
+
+    await connection.exec_driver_sql(
+        """INSERT INTO conversation_run_attempts
+               (id, run_id, attempt_no, start_reason, status, started_at, created_at, updated_at)
+           SELECT '00000000000000000000000000000011', id, 1, 'initial', 'waiting', started_at,
+                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM conversation_runs"""
+    )
+    await _check_revision(connection, table)
+    # 保持启动原因与编号范围相符，单独验证 SQLite 不接受非整数编号。
+    if connection.dialect.name == "sqlite":
+        for value in ("1.5", "'invalid'"):
+            with pytest.raises(IntegrityError, match="ck_conversation_run_attempts_attempt_no_valid"):
+                async with connection.begin_nested():
+                    await connection.exec_driver_sql(
+                        f"UPDATE conversation_run_attempts SET attempt_no = {value}, start_reason = 'retry'"
+                    )
+    with pytest.raises(IntegrityError, match="ck_conversation_run_attempts_lease_valid"):
+        async with connection.begin_nested():
+            await connection.exec_driver_sql("UPDATE conversation_run_attempts SET status = 'running'")
+
+    await connection.run_sync(downgrade)
+    assert (await connection.exec_driver_sql(query)).one() == original
+    await connection.run_sync(upgrade, "fcc595de10e8")
+    assert (await connection.exec_driver_sql("SELECT COUNT(*) FROM conversation_run_attempts")).scalar_one() == 0
 
 
 @pytest.mark.asyncio

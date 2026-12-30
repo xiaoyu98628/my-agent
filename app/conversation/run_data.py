@@ -1,4 +1,4 @@
-"""定义执行任务的输入、最终结果和创建时的配置快照。"""
+"""定义执行任务及执行尝试的类型、状态、输入、最终结果和配置快照。"""
 
 from collections.abc import Mapping
 from typing import Annotated, Literal, Self
@@ -28,6 +28,9 @@ from app.versioning import MAX_REVISION
 type RunKind = Literal["chat", "agent_task", "context_compaction"]
 type RunStatus = Literal["queued", "running", "waiting", "cancelling", "completed", "failed", "cancelled"]
 type RunWaitReason = Literal["approval", "user_input", "child_runs", "retry_backoff"]
+
+type AttemptStartReason = Literal["initial", "retry", "recovery"]
+type AttemptStatus = Literal["running", "waiting", "cancelling", "completed", "failed", "cancelled", "interrupted"]
 
 type _Version = Annotated[int, Field(ge=1, le=1)]
 type _Sequence = Annotated[int, Field(ge=1, le=2**63 - 1)]

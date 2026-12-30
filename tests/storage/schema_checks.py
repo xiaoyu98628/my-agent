@@ -17,6 +17,7 @@ ORM_TABLES = (
     "conversation_threads",
     "conversation_runs",
     "conversation_entries",
+    "conversation_run_attempts",
     "conversation_context_compactions",
 )
 
@@ -41,6 +42,7 @@ def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
             ("thread_id",): ("conversation_threads", ("id",), "RESTRICT"),
             ("thread_id", "run_id"): ("conversation_runs", ("thread_id", "id"), "RESTRICT"),
         },
+        "conversation_run_attempts": {("run_id",): ("conversation_runs", ("id",), "RESTRICT")},
         "conversation_context_compactions": {
             ("thread_id",): ("conversation_threads", ("id",), "RESTRICT"),
             ("thread_id", "entry_sequence"): ("conversation_entries", ("thread_id", "sequence"), "RESTRICT"),

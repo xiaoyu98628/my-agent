@@ -1,4 +1,4 @@
-"""验证 Run 的联合校验、执行快照、委派结果契约和 JSON 持久化边界。"""
+"""验证 Run 和 Attempt 的状态边界、执行快照、委派结果契约和 JSON 持久化。"""
 
 import json
 from dataclasses import replace
@@ -6,10 +6,12 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid7
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from app.conversation.run_data import (
     AgentTaskRunData,
+    AttemptStartReason,
+    AttemptStatus,
     ChatRunData,
     CompactedResult,
     CompactionRunData,
@@ -85,6 +87,23 @@ def test_only_completed_runs_have_results(status: RunStatus) -> None:
     assert dump_run_data(payload)["result_data"] is None
     with pytest.raises(ValidationError, match="执行状态与最终结果不一致"):
         validate_run_data({**payload, "result_data": _REPLY})
+
+
+def test_attempt_status_and_start_reason_are_separate_from_run_state() -> None:
+    statuses = TypeAdapter(AttemptStatus)
+    reasons = TypeAdapter(AttemptStartReason)
+    for status in ("running", "waiting", "cancelling", "completed", "failed", "cancelled", "interrupted"):
+        assert statuses.validate_python(status) == status
+    for reason in ("initial", "retry", "recovery"):
+        assert reasons.validate_python(reason) == reason
+
+    with pytest.raises(ValidationError, match="literal_error"):
+        statuses.validate_python("queued")
+    for reason in ("approval", "user_input", "child_runs", "retry_backoff", "resume"):
+        with pytest.raises(ValidationError, match="literal_error"):
+            reasons.validate_python(reason)
+    with pytest.raises(ValidationError, match="literal_error"):
+        validate_run_data({**_run(status="running"), "status": "interrupted"})
 
 
 @pytest.mark.parametrize("column", ["input_data", "result_data", "model_snapshot", "agent_snapshot"])

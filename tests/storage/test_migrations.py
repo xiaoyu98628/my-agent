@@ -86,6 +86,7 @@ def _assert_initial_chain(config: Config, scripts: list[Script]) -> None:
         "conversation_threads": 3,
         "conversation_runs": 5,
         "conversation_entries": 3,
+        "conversation_run_attempts": 6,
         "conversation_context_compactions": 1,
     }
     for table, script in zip(ORM_TABLES, scripts, strict=True):
@@ -385,6 +386,33 @@ def test_failed_upgrade_rolls_back_and_disposes_engine(
         assert connection.execute("SELECT name FROM sqlite_master WHERE name='config_probe'").fetchone() is None
 
 
+def _assert_attempt_ddl(sql: str) -> None:
+    assert "fk_conversation_run_attempts_run_id_conversation_runs_id" in sql
+    assert "uq_conversation_run_attempts_run_id_attempt_no" in sql
+    assert "uq_conversation_run_attempts_run_id_id" in sql
+    assert "ix_conversation_run_attempts_status_lease_expires_at" in sql
+    assert "ix_conversation_run_attempts_retry_at" in sql
+    assert (
+        "CREATE UNIQUE INDEX uq_conversation_run_attempts_active_run ON conversation_run_attempts (run_id) "
+        "WHERE status IN ('running', 'waiting', 'cancelling')" in sql
+    )
+
+
+@pytest.mark.parametrize("driver", ["sqlite", "postgresql"])
+def test_saved_attempt_revision_renders_one_incremental_upgrade(project_config: Config, driver: str) -> None:
+    if driver == "postgresql":
+        _select_postgresql(paths.default_config_file())
+    output = StringIO()
+    project_config.output_buffer = output
+    command.upgrade(project_config, "332cd633c176:fcc595de10e8", sql=True)
+    sql = output.getvalue()
+    assert sql.count("CREATE TABLE") == 1
+    assert "CREATE TABLE conversation_run_attempts" in sql
+    assert sql.count("ON DELETE RESTRICT") == 1
+    assert sql.count("TIMESTAMP WITH TIME ZONE" if driver == "postgresql" else "DATETIME") == 6
+    _assert_attempt_ddl(sql)
+
+
 def test_split_revisions_render_sql_for_both_backends(initial_config: Config) -> None:
     for dialect in ("sqlite", "postgresql"):
         if dialect == "postgresql":
@@ -406,6 +434,7 @@ def test_split_revisions_render_sql_for_both_backends(initial_config: Config) ->
             < sql.index("CREATE TABLE conversation_threads")
             < sql.index("CREATE TABLE conversation_runs")
             < sql.index("CREATE TABLE conversation_entries")
+            < sql.index("CREATE TABLE conversation_run_attempts")
             < sql.index("CREATE TABLE conversation_context_compactions")
         )
         assert "ck_conversations_revision_valid" in sql
@@ -421,12 +450,13 @@ def test_split_revisions_render_sql_for_both_backends(initial_config: Config) ->
         assert "fk_conversation_runs_parent" in sql
         assert "fk_conversation_entries_run" in sql
         assert "uq_conversation_entries_thread_id_sequence" in sql
+        _assert_attempt_ddl(sql)
         assert "fk_conversation_context_compactions_entry" in sql
         assert "fk_conversation_context_compactions_boundary" in sql
         assert "fk_conversation_context_compactions_base" in sql
         assert "ck_conversation_context_compactions_scope_valid" in sql
         assert "ck_conversation_context_compactions_trigger_valid" in sql
-        assert sql.count("ON DELETE RESTRICT") == 12
+        assert sql.count("ON DELETE RESTRICT") == 13
         assert sql.count("ON DELETE SET NULL") == 2
         if dialect == "postgresql":
             assert "id UUID" in sql

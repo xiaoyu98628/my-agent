@@ -1,4 +1,4 @@
-"""定义会话、对话线程、执行任务、历史条目和上下文压缩的数据库映射。"""
+"""定义会话、对话线程、历史条目、上下文压缩、执行任务和执行尝试的数据库映射。"""
 
 from datetime import datetime
 from typing import Literal
@@ -18,7 +18,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.conversation.entry_data import EntryKind, ThreadKind
-from app.conversation.run_data import RunKind, RunStatus, RunWaitReason
+from app.conversation.run_data import AttemptStartReason, AttemptStatus, RunKind, RunStatus, RunWaitReason
 from app.storage.orm.base import Base
 from app.storage.orm.mixins import (
     ArchivedAtMixin,
@@ -534,4 +534,116 @@ class ConversationRun(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     finished_at: Mapped[datetime | None] = mapped_column(
         UTCDateTime(),
         comment="任务完成、失败或取消的时间",
+    )
+
+
+class ConversationRunAttempt(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
+    """保存单次执行尝试的生命周期、执行租约、恢复来源和结束原因。"""
+
+    __tablename__ = "conversation_run_attempts"
+
+    __table_args__ = (
+        RevisionMixin.revision_constraint(),
+        UniqueConstraint("run_id", "attempt_no"),
+        # 供后续 Step 使用 (run_id, attempt_id) 联合外键校验归属。
+        UniqueConstraint("run_id", "id"),
+        # 等待审批、输入或子任务时仍占用尝试名额，但不持有执行租约。
+        Index(
+            "uq_conversation_run_attempts_active_run",
+            "run_id",
+            unique=True,
+            sqlite_where=text("status IN ('running', 'waiting', 'cancelling')"),
+            postgresql_where=text("status IN ('running', 'waiting', 'cancelling')"),
+        ),
+        Index(None, "status", "lease_expires_at"),
+        Index(None, "retry_at"),
+        CheckConstraint(
+            "attempt_no >= 1 AND attempt_no = CAST(attempt_no AS BIGINT)",
+            name="attempt_no_valid",
+        ),
+        CheckConstraint(
+            "(attempt_no = 1 AND start_reason = 'initial' AND resume_checkpoint_id IS NULL) OR "
+            "(attempt_no > 1 AND start_reason IN ('retry', 'recovery'))",
+            name="start_reason_valid",
+        ),
+        CheckConstraint(
+            "resume_checkpoint_id IS NULL OR length(trim(resume_checkpoint_id)) > 0",
+            name="checkpoint_valid",
+        ),
+        CheckConstraint(
+            "status IN ('running', 'waiting', 'cancelling', 'completed', 'failed', 'cancelled', 'interrupted')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "(status IN ('running', 'cancelling') AND lease_token IS NOT NULL "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at > started_at) OR "
+            "(status NOT IN ('running', 'cancelling') AND lease_token IS NULL AND lease_expires_at IS NULL)",
+            name="lease_valid",
+        ),
+        CheckConstraint(
+            "(status IN ('failed', 'interrupted') AND error_code IS NOT NULL AND length(trim(error_code)) > 0 "
+            "AND error_message IS NOT NULL AND length(trim(error_message)) > 0) OR "
+            "(status NOT IN ('failed', 'interrupted') AND error_code IS NULL AND error_message IS NULL)",
+            name="error_valid",
+        ),
+        CheckConstraint(
+            "retry_at IS NULL OR (status IN ('failed', 'interrupted') "
+            "AND finished_at IS NOT NULL AND retry_at >= finished_at)",
+            name="retry_valid",
+        ),
+        CheckConstraint(
+            "(status IN ('running', 'waiting', 'cancelling') AND finished_at IS NULL) OR "
+            "(status IN ('completed', 'failed', 'cancelled', 'interrupted') "
+            "AND finished_at IS NOT NULL AND finished_at >= started_at)",
+            name="lifecycle_valid",
+        ),
+        {"comment": "会话执行尝试"},
+    )
+
+    run_id: Mapped[UUID] = mapped_column(
+        ForeignKey("conversation_runs.id", ondelete="RESTRICT"),
+        comment="所属执行任务 ID",
+    )
+    attempt_no: Mapped[int] = mapped_column(
+        BigInteger(),
+        comment="所属任务内从 1 开始的执行尝试编号",
+    )
+    start_reason: Mapped[AttemptStartReason] = mapped_column(
+        Text(),
+        comment="本次尝试的启动原因，首次执行、失败重试或中断恢复",
+    )
+    status: Mapped[AttemptStatus] = mapped_column(
+        Text(),
+        comment="本次执行尝试的当前状态",
+    )
+    resume_checkpoint_id: Mapped[str | None] = mapped_column(
+        Text(),
+        comment="本次尝试启动时确认的根图恢复来源检查点标识，等待恢复时保持不变",
+    )
+    lease_token: Mapped[UUID | None] = mapped_column(
+        comment="当前执行租约标识，每次重新获取执行权时生成新值",
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        comment="当前执行租约失效时间",
+    )
+    retry_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        comment="本次尝试结束后计划启动下一次尝试的最早时间",
+    )
+    error_code: Mapped[str | None] = mapped_column(
+        Text(),
+        comment="本次尝试失败或中断的业务错误码",
+    )
+    error_message: Mapped[str | None] = mapped_column(
+        Text(),
+        comment="本次尝试失败或中断时可安全展示的错误摘要",
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        comment="本次尝试首次开始时间，等待恢复时保持不变",
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        comment="本次尝试完成、失败、取消或确认中断的时间",
     )
