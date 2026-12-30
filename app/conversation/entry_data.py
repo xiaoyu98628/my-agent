@@ -187,12 +187,7 @@ class AgentTaskData(_VersionedData):
 
 
 type EntryData = (
-    UserMessageData
-    | AssistantMessageData
-    | ModelChangedData
-    | ContextCompactedData
-    | ThreadMessageData
-    | AgentTaskData
+    UserMessageData | AssistantMessageData | ModelChangedData | ContextCompactedData | ThreadMessageData | AgentTaskData
 )
 
 _SCHEMAS: dict[EntryKind, type[EntryData]] = {
