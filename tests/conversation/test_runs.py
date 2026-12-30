@@ -10,11 +10,27 @@ from sqlalchemy import delete, insert, select, update
 from app.bootstrap.model_registry import load_model_metadata
 from app.config.database import DatabaseSettings
 from app.conversation.persistence.models import ConversationEntry, ConversationRun, ConversationThread
-from app.conversation.run_data import RunWaitReason
+from app.conversation.run_data import (
+    AgentTaskRunData,
+    ChatRunData,
+    CompactionRunData,
+    RunWaitReason,
+    dump_run_data,
+    validate_run_data,
+)
 from app.storage.database import Database, open_database
 from app.storage.errors import DatabaseConstraintError
 from app.storage.migration import ensure_database_schema
-from tests.conversation.factories import create_conversation, make_entry, make_run, make_thread, model_ref
+from tests.conversation.factories import (
+    agent_snapshot,
+    create_conversation,
+    make_entry,
+    make_run,
+    make_thread,
+    model_ref,
+    run_model_snapshot,
+    run_payload,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -26,8 +42,8 @@ _MESSAGE = {"version": 1, "blocks": [{"type": "text", "text": "检查数据库�
 async def test_queued_run_keeps_snapshots_after_thread_configuration_changes(database: Database) -> None:
     main = await create_conversation(database)
     run = make_run(main)
-    run.model_snapshot["parameters"] = {"version": 1, "temperature": 0.2}
-    run.agent_snapshot["role_key"] = "reviewer"
+    run.model_snapshot["parameters"] = {"version": 1, "temperature": 0.2, "top_p": None}
+    run.agent_snapshot = agent_snapshot("reviewer")
     async with database.transaction() as session:
         session.add(run)
         await session.flush()
@@ -35,9 +51,7 @@ async def test_queued_run_keeps_snapshots_after_thread_configuration_changes(dat
         await session.execute(
             update(ConversationThread)
             .where(ConversationThread.id == main.id)
-            .values(
-                last_sequence=1, model_snapshot=model_ref("模型 B"), agent_snapshot={"version": 1, "role_key": "other"}
-            )
+            .values(last_sequence=1, model_snapshot=model_ref("模型 B"), agent_snapshot=agent_snapshot("other"))
         )
 
     async with database.transaction() as session:
@@ -50,6 +64,13 @@ async def test_queued_run_keeps_snapshots_after_thread_configuration_changes(dat
         assert saved.error_code is saved.error_message is saved.result_data is None
         assert saved.model_snapshot == run.model_snapshot
         assert saved.agent_snapshot == run.agent_snapshot
+        data = validate_run_data(run_payload(saved))
+        assert isinstance(data, ChatRunData)
+        assert data.model_snapshot.display_name == "模型 A"
+        assert data.agent_snapshot.role_key == "reviewer"
+        assert data.model_snapshot.parameters is not None
+        assert data.model_snapshot.parameters.model_fields_set == {"version", "temperature", "top_p"}
+        assert dump_run_data(data)["model_snapshot"] == run.model_snapshot
         entry = (await session.scalars(select(ConversationEntry))).one()
         assert (entry.thread_id, entry.run_id) == (saved.thread_id, saved.id)
         assert saved.input_data == {"version": 1, "entry_sequence": entry.sequence}
@@ -106,6 +127,9 @@ async def test_wait_and_resume_keep_the_same_run_and_start_time(database: Databa
         ).one()
         assert reply.run_id == saved.id
         assert saved.result_data == {"version": 1, "entry_sequence": reply.sequence}
+        data = validate_run_data(run_payload(saved))
+        assert isinstance(data, ChatRunData) and data.result_data is not None
+        assert (data.input_data.entry_sequence, data.result_data.entry_sequence) == (1, reply.sequence)
 
 
 async def test_pending_cancellation_and_preflight_failure_do_not_require_a_start_time(database: Database) -> None:
@@ -170,7 +194,7 @@ async def test_database_rejects_invalid_run_fields(
         "kind": "chat",
         "request_id": uuid7(),
         "input_data": {"version": 1, "entry_sequence": 1},
-        "model_snapshot": main.model_snapshot,
+        "model_snapshot": run_model_snapshot(main.model_snapshot),
         "agent_snapshot": main.agent_snapshot,
         "created_at": _TIME,
         "updated_at": _TIME,
@@ -205,6 +229,10 @@ async def test_children_share_a_delegating_step_while_parent_waits(database: Dat
         rows = (await session.scalars(delegated)).all()
         assert {row.thread_id for row in rows} == {child.id for child in children}
         assert all(row.parent_run_id == parent.id and row.status == "running" for row in rows)
+        for row in rows:
+            data = validate_run_data(run_payload(row))
+            assert isinstance(data, AgentTaskRunData) and data.result_data is None
+            assert data.agent_snapshot.role_key == "reviewer"
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
             await session.delete(parent)
@@ -275,6 +303,9 @@ async def test_active_run_blocks_queued_compaction_until_cancellation_finishes(d
         saved = await session.get(ConversationRun, queued.id)
         assert saved is not None and saved.status == "running"
         assert saved.input_data == {"version": 1, "history_through_sequence": 1}
+        data = validate_run_data(run_payload(saved))
+        assert isinstance(data, CompactionRunData) and data.result_data is None
+        assert data.agent_snapshot.role_key == "context_compactor"
 
 
 async def test_concurrent_claims_start_only_one_run_on_a_migrated_thread(startup_settings: DatabaseSettings) -> None:
@@ -314,3 +345,5 @@ async def test_concurrent_claims_start_only_one_run_on_a_migrated_thread(startup
             assert {left.result(), right.result()} == {winner.id, None}
             assert winner.revision == 2 and winner.started_at is not None
             assert pending.revision == 1 and pending.started_at is None
+            for row in rows:
+                assert validate_run_data(run_payload(row)).status == row.status

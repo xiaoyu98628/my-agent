@@ -5,6 +5,7 @@ from typing import Literal
 from uuid import UUID, uuid7
 
 import pytest
+from pydantic import BaseModel
 from sqlalchemy import delete, insert, select, update
 
 from app.conversation.entry_data import (
@@ -22,9 +23,17 @@ from app.conversation.persistence.models import (
     ConversationRun,
     ConversationThread,
 )
+from app.conversation.run_data import (
+    AgentTaskRunData,
+    CompactedResult,
+    CompactionRunData,
+    SkippedResult,
+    dump_run_data,
+    validate_run_data,
+)
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError
-from tests.conversation.factories import create_conversation, make_entry, make_run, make_thread, model_ref
+from tests.conversation.factories import create_conversation, make_entry, make_run, make_thread, model_ref, run_payload
 
 pytestmark = pytest.mark.asyncio
 
@@ -236,6 +245,10 @@ async def test_inherited_snapshot_and_new_quote_have_separate_provenance(databas
         assert validate_entry_data(local.kind, local.data) == question
 
 
+class _SequenceReview(BaseModel):
+    can_reuse: bool
+
+
 async def test_temporary_thread_delegates_to_subagent_and_delivers_only_once(database: Database) -> None:
     main = await create_conversation(database)
     temporary = make_thread(main.conversation_id, kind="temporary", parent_id=main.id)
@@ -243,6 +256,16 @@ async def test_temporary_thread_delegates_to_subagent_and_delivers_only_once(dat
     delivery_id = uuid7()
     parent = make_run(temporary)
     delegated = make_run(child, kind="agent_task", parent_run_id=parent.id, parent_step_id=uuid7())
+    schemas = {"sequence_review.v1": _SequenceReview}
+    delegated.input_data["result_schema"] = "sequence_review.v1"
+    delegated.status = "completed"
+    delegated.started_at = delegated.finished_at = datetime.now(UTC)
+    delegated.result_data = {
+        "version": 1,
+        "entry_sequence": 2,
+        "structured_output": {"schema_key": "sequence_review.v1", "data": {"can_reuse": False}},
+    }
+    columns = dump_run_data(run_payload(delegated), schemas=schemas)
     sender = {"version": 1, "sender_kind": "temporary", "sender_title": temporary.title}
     task = {**sender, "blocks": [{"type": "text", "text": "核对回退后的序号。"}]}
     answer = {"version": 1, "blocks": [{"type": "text", "text": "序号不会复用。"}]}
@@ -276,11 +299,21 @@ async def test_temporary_thread_delegates_to_subagent_and_delivers_only_once(dat
         assert message.sender_thread_id == temporary.id and message.delivery_id == delivery_id
         assert message.run_id is message.source_entry_id is None
         history = select(ConversationEntry).where(ConversationEntry.thread_id == child.id)
-        entries = await session.scalars(history.order_by(ConversationEntry.sequence))
+        entries = (await session.scalars(history.order_by(ConversationEntry.sequence))).all()
         assert [(row.kind, row.run_id, row.data) for row in entries] == [
             ("agent_task", delegated.id, task),
             ("assistant_message", delegated.id, answer),
         ]
+        saved = await session.get(ConversationRun, delegated.id)
+        assert saved is not None and saved.parent_run_id == parent.id
+        data = validate_run_data(run_payload(saved), schemas=schemas)
+        assert isinstance(data, AgentTaskRunData) and data.result_data is not None
+        assert (data.input_data.entry_sequence, data.result_data.entry_sequence) == tuple(
+            row.sequence for row in entries
+        )
+        assert data.result_data.structured_output is not None
+        assert data.result_data.structured_output.data == {"can_reuse": False}
+        assert dump_run_data(data, schemas=schemas) == columns
 
 
 async def _history_for_compaction(database: Database) -> ConversationThread:
@@ -306,6 +339,24 @@ def _compaction(thread_id: UUID) -> ConversationContextCompaction:
         summary="分支继承包含选中消息的历史前缀。",
         created_at=datetime.now(UTC),
     )
+
+
+async def test_manual_compaction_can_finish_without_summary_or_marker(database: Database) -> None:
+    main = await _history_for_compaction(database)
+    run = make_run(main, kind="context_compaction")
+    run.status = "completed"
+    run.started_at = run.finished_at = datetime.now(UTC)
+    run.result_data = {"version": 1, "outcome": "skipped", "reason": "insufficient_history"}
+    async with database.transaction() as session:
+        session.add(run)
+
+    async with database.transaction() as session:
+        saved = await session.get(ConversationRun, run.id)
+        assert saved is not None and saved.status == "completed"
+        result = validate_run_data(run_payload(saved)).result_data
+        assert isinstance(result, SkippedResult) and result.reason == "insufficient_history"
+        assert (await session.scalars(select(ConversationContextCompaction.id))).all() == []
+        assert (await session.scalars(select(ConversationEntry.kind))).all() == ["user_message"]
 
 
 async def test_manual_compaction_preserves_history_and_keeps_summary_out_of_marker(database: Database) -> None:
@@ -346,6 +397,10 @@ async def test_manual_compaction_preserves_history_and_keeps_summary_out_of_mark
         completed = await session.get(ConversationRun, run.id)
         assert completed is not None and completed.status == "completed"
         assert completed.result_data == {"version": 1, "outcome": "compacted", "compaction_id": str(saved.id)}
+        data = validate_run_data(run_payload(completed))
+        assert isinstance(data, CompactionRunData) and isinstance(data.result_data, CompactedResult)
+        assert data.result_data.compaction_id == saved.id
+        assert data.input_data.history_through_sequence == saved.through_sequence
         assert notice.data == marker and "summary" not in notice.data
         assert saved.token_usage == notice.data["token_usage"] == usage.model_dump(mode="json")
 
