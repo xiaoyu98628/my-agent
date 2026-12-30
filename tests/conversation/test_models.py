@@ -1,6 +1,5 @@
 """在隔离数据库中验证线程归属、历史顺序、执行关联、跨线程投递、上下文压缩和事务回滚。"""
 
-from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid7
@@ -10,9 +9,7 @@ from sqlalchemy import delete, insert, select, update
 
 from app.conversation.entry_data import (
     ContextTokenUsage,
-    EntryKind,
     QuoteBlock,
-    ThreadKind,
     UserMessageData,
     check_quote_source,
     dump_entry_data,
@@ -22,83 +19,18 @@ from app.conversation.persistence.models import (
     Conversation,
     ConversationContextCompaction,
     ConversationEntry,
+    ConversationRun,
     ConversationThread,
 )
 from app.storage.database import Database
 from app.storage.errors import DatabaseConstraintError
+from tests.conversation.factories import create_conversation, make_entry, make_run, make_thread, model_ref
 
 pytestmark = pytest.mark.asyncio
 
 
-def _snapshot(name: str) -> dict[str, object]:
-    return {
-        "model_id": str(uuid7()),
-        "provider_id": str(uuid7()),
-        "remote_model_id": name,
-        "display_name": name,
-    }
-
-
-def _thread(conversation_id: UUID, *, kind: ThreadKind = "main", parent_id: UUID | None = None) -> ConversationThread:
-    now = datetime.now(UTC)
-    return ConversationThread(
-        id=uuid7(),
-        conversation_id=conversation_id,
-        kind=kind,
-        parent_thread_id=parent_id,
-        title=None if kind == "main" else "测试子线程",
-        title_source=None if kind == "main" else "generated",
-        inheritance_mode="none",
-        agent_snapshot={"version": 1},
-        model_snapshot=_snapshot("模型 A"),
-        created_at=now,
-        updated_at=now,
-    )
-
-
-async def _create_conversation(database: Database) -> ConversationThread:
-    now = datetime.now(UTC)
-    conversation = Conversation(
-        id=uuid7(),
-        title="测试会话",
-        created_at=now,
-        updated_at=now,
-    )
-    main = _thread(conversation.id)
-    async with database.transaction() as session:
-        session.add(conversation)
-        await session.flush()
-        session.add(main)
-    return main
-
-
-def _entry(
-    thread_id: UUID,
-    sequence: int,
-    kind: EntryKind,
-    data: Mapping[str, object],
-    *,
-    run_id: UUID | None = None,
-    sender_thread_id: UUID | None = None,
-    delivery_id: UUID | None = None,
-) -> ConversationEntry:
-    now = datetime.now(UTC)
-    return ConversationEntry(
-        id=uuid7(),
-        thread_id=thread_id,
-        run_id=run_id,
-        sender_thread_id=sender_thread_id,
-        delivery_id=delivery_id,
-        sequence=sequence,
-        kind=kind,
-        data=dict(data),
-        created_at=now,
-        updated_at=now,
-    )
-
-
 async def test_new_conversation_defaults_and_independent_message_time(database: Database) -> None:
-    main = await _create_conversation(database)
+    main = await create_conversation(database)
 
     async with database.transaction() as session:
         saved = await session.get(Conversation, main.conversation_id)
@@ -127,20 +59,22 @@ async def test_new_conversation_defaults_and_independent_message_time(database: 
 
 
 async def test_history_keeps_both_model_changes_without_a_following_run(database: Database) -> None:
-    main = await _create_conversation(database)
-    run_id = uuid7()
-    first, second = main.model_snapshot, _snapshot("模型 B")
+    main = await create_conversation(database)
+    run = make_run(main)
+    first, second = main.model_snapshot, model_ref("模型 B")
     question = {"version": 1, "blocks": [{"type": "text", "text": "你好"}]}
     answer = {"version": 1, "blocks": [{"type": "text", "text": "你好，有什么可以帮忙的？"}]}
     forward = {"version": 1, "previous": first, "current": second}
     backward = {"version": 1, "previous": second, "current": first}
     async with database.transaction() as session:
+        session.add(run)
+        await session.flush()
         session.add_all(
             [
-                _entry(main.id, 1, "user_message", question, run_id=run_id),
-                _entry(main.id, 2, "assistant_message", answer, run_id=run_id),
-                _entry(main.id, 3, "model_changed", forward),
-                _entry(main.id, 4, "model_changed", backward),
+                make_entry(main.id, 1, "user_message", question, run_id=run.id),
+                make_entry(main.id, 2, "assistant_message", answer, run_id=run.id),
+                make_entry(main.id, 3, "model_changed", forward),
+                make_entry(main.id, 4, "model_changed", backward),
             ]
         )
 
@@ -148,21 +82,24 @@ async def test_history_keeps_both_model_changes_without_a_following_run(database
     async with database.transaction() as session:
         rows = (await session.scalars(history.order_by(ConversationEntry.sequence))).all()
         assert [(row.sequence, row.kind, row.run_id, row.data) for row in rows] == [
-            (1, "user_message", run_id, question),
-            (2, "assistant_message", run_id, answer),
+            (1, "user_message", run.id, question),
+            (2, "assistant_message", run.id, answer),
             (3, "model_changed", None, forward),
             (4, "model_changed", None, backward),
         ]
 
 
 async def test_compaction_markers_can_repeat_without_occupying_message_run_ids(database: Database) -> None:
-    main = await _create_conversation(database)
+    main = await create_conversation(database)
+    run = make_run(main)
     data = dump_entry_data("context_compacted", {"version": 1, "trigger": "automatic", "through_sequence": 1})
     question = {"version": 1, "blocks": [{"type": "text", "text": "确认会话标题。"}]}
     async with database.transaction() as session:
-        session.add(_entry(main.id, 1, "user_message", question, run_id=uuid7()))
-        session.add(_entry(main.id, 2, "context_compacted", data))
-        session.add(_entry(main.id, 3, "context_compacted", {**data, "trigger": "manual"}))
+        session.add(run)
+        await session.flush()
+        session.add(make_entry(main.id, 1, "user_message", question, run_id=run.id))
+        session.add(make_entry(main.id, 2, "context_compacted", data))
+        session.add(make_entry(main.id, 3, "context_compacted", {**data, "trigger": "manual"}))
 
     history = select(ConversationEntry).where(ConversationEntry.kind == "context_compacted")
     async with database.transaction() as session:
@@ -170,39 +107,45 @@ async def test_compaction_markers_can_repeat_without_occupying_message_run_ids(d
         assert [(row.sequence, row.data["trigger"]) for row in rows] == [(2, "automatic"), (3, "manual")]
         assert all(row.run_id is None and row.source_run_id is None for row in rows)
 
-    with pytest.raises(DatabaseConstraintError):
+    with pytest.raises(DatabaseConstraintError) as failure:
         async with database.transaction() as session:
-            session.add(_entry(main.id, 4, "context_compacted", data, run_id=uuid7()))
+            session.add(make_entry(main.id, 4, "context_compacted", data, run_id=run.id))
+    assert "ck_conversation_entries_kind_run_valid" in str(failure.value.driver_exception)
 
 
 @pytest.mark.parametrize("kind", ["user_message", "assistant_message"])
 async def test_each_run_allows_only_one_message_of_each_kind(
     database: Database, kind: Literal["user_message", "assistant_message"]
 ) -> None:
-    main = await _create_conversation(database)
-    run_id = uuid7()
+    main = await create_conversation(database)
+    run = make_run(main)
     data = {"version": 1, "blocks": [{"type": "text", "text": "消息"}]}
     async with database.transaction() as session:
-        session.add(_entry(main.id, 1, kind, data, run_id=run_id))
+        session.add(run)
+        await session.flush()
+        session.add(make_entry(main.id, 1, kind, data, run_id=run.id))
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
-            session.add(_entry(main.id, 2, kind, data, run_id=run_id))
+            session.add(make_entry(main.id, 2, kind, data, run_id=run.id))
 
 
 async def test_sequence_is_local_to_thread_and_duplicate_rolls_back_update(database: Database) -> None:
-    first = await _create_conversation(database)
-    second = _thread(first.conversation_id, kind="temporary", parent_id=first.id)
-    other = await _create_conversation(database)
+    first = await create_conversation(database)
+    second = make_thread(first.conversation_id, kind="temporary", parent_id=first.id)
+    other = await create_conversation(database)
     async with database.transaction() as session:
         session.add(second)
 
     message = {"version": 1, "blocks": [{"type": "text", "text": "第一条"}]}
     async with database.transaction() as session:
-        for row in (first, second, other):
-            session.add(_entry(row.id, 1, "user_message", message, run_id=uuid7()))
+        runs = [make_run(row) for row in (first, second, other)]
+        session.add_all(runs)
+        await session.flush()
+        for run in runs:
+            session.add(make_entry(run.thread_id, 1, "user_message", message, run_id=run.id))
         await session.execute(update(ConversationThread).values(last_sequence=1))
 
-    target = _snapshot("模型 B")
+    target = model_ref("模型 B")
     change = {"version": 1, "previous": first.model_snapshot, "current": target}
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
@@ -211,7 +154,7 @@ async def test_sequence_is_local_to_thread_and_duplicate_rolls_back_update(datab
                 .where(ConversationThread.id == first.id)
                 .values(model_snapshot=target, last_sequence=2)
             )
-            session.add(_entry(first.id, 1, "model_changed", change))
+            session.add(make_entry(first.id, 1, "model_changed", change))
 
     async with database.transaction() as session:
         saved = await session.get(ConversationThread, first.id)
@@ -221,30 +164,31 @@ async def test_sequence_is_local_to_thread_and_duplicate_rolls_back_update(datab
 
 
 async def test_main_thread_is_unique_and_parent_must_belong_to_same_conversation(database: Database) -> None:
-    main = await _create_conversation(database)
-    other = await _create_conversation(database)
+    main = await create_conversation(database)
+    other = await create_conversation(database)
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
-            session.add(_thread(main.conversation_id))
+            session.add(make_thread(main.conversation_id))
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
-            session.add(_thread(main.conversation_id, kind="temporary", parent_id=other.id))
+            session.add(make_thread(main.conversation_id, kind="temporary", parent_id=other.id))
 
 
 async def test_inherited_snapshot_and_new_quote_have_separate_provenance(database: Database) -> None:
-    main = await _create_conversation(database)
-    source = _entry(
+    main = await create_conversation(database)
+    original_run = make_run(main)
+    source = make_entry(
         main.id,
         1,
         "assistant_message",
         {"version": 1, "blocks": [{"type": "text", "text": "回退后不复用序号。"}]},
-        run_id=uuid7(),
+        run_id=original_run.id,
     )
-    temporary = _thread(main.conversation_id, kind="temporary", parent_id=main.id)
+    temporary = make_thread(main.conversation_id, kind="temporary", parent_id=main.id)
     temporary.inheritance_mode = "prefix"
     temporary.inherited_through_sequence = 1
     temporary.last_sequence = 2
-    inherited = _entry(temporary.id, 1, source.kind, source.data)
+    inherited = make_entry(temporary.id, 1, source.kind, source.data)
     inherited.source_entry_id = source.id
     inherited.source_run_id = source.run_id
 
@@ -267,12 +211,17 @@ async def test_inherited_snapshot_and_new_quote_have_separate_provenance(databas
     quote = question.blocks[0]
     assert isinstance(quote, QuoteBlock)
     check_quote_source(quote, validate_entry_data(source.kind, source.data))
-    message = _entry(temporary.id, 2, "user_message", dump_entry_data("user_message", question), run_id=uuid7())
+    local_run = make_run(temporary, sequence=2)
+    message = make_entry(
+        temporary.id, 2, "user_message", dump_entry_data("user_message", question), run_id=local_run.id
+    )
     async with database.transaction() as session:
         await session.execute(
             update(ConversationThread).where(ConversationThread.id == main.id).values(last_sequence=1)
         )
         session.add(temporary)
+        await session.flush()
+        session.add_all([original_run, local_run])
         await session.flush()
         session.add_all([source, inherited, message])
 
@@ -288,10 +237,12 @@ async def test_inherited_snapshot_and_new_quote_have_separate_provenance(databas
 
 
 async def test_temporary_thread_delegates_to_subagent_and_delivers_only_once(database: Database) -> None:
-    main = await _create_conversation(database)
-    temporary = _thread(main.conversation_id, kind="temporary", parent_id=main.id)
-    child = _thread(main.conversation_id, kind="subagent", parent_id=temporary.id)
-    delivery_id, run_id = uuid7(), uuid7()
+    main = await create_conversation(database)
+    temporary = make_thread(main.conversation_id, kind="temporary", parent_id=main.id)
+    child = make_thread(main.conversation_id, kind="subagent", parent_id=temporary.id)
+    delivery_id = uuid7()
+    parent = make_run(temporary)
+    delegated = make_run(child, kind="agent_task", parent_run_id=parent.id, parent_step_id=uuid7())
     sender = {"version": 1, "sender_kind": "temporary", "sender_title": temporary.title}
     task = {**sender, "blocks": [{"type": "text", "text": "核对回退后的序号。"}]}
     answer = {"version": 1, "blocks": [{"type": "text", "text": "序号不会复用。"}]}
@@ -300,18 +251,20 @@ async def test_temporary_thread_delegates_to_subagent_and_delivers_only_once(dat
     async with database.transaction() as session:
         session.add(temporary)
         await session.flush()
-        session.add(child)
+        session.add_all([child, parent])
         await session.flush()
-        session.add(_entry(child.id, 1, "agent_task", task, run_id=run_id, sender_thread_id=temporary.id))
-        session.add(_entry(child.id, 2, "assistant_message", answer, run_id=run_id))
+        session.add(delegated)
+        await session.flush()
+        session.add(make_entry(child.id, 1, "agent_task", task, run_id=delegated.id, sender_thread_id=temporary.id))
+        session.add(make_entry(child.id, 2, "assistant_message", answer, run_id=delegated.id))
         session.add(
-            _entry(main.id, 1, "thread_message", summary, sender_thread_id=temporary.id, delivery_id=delivery_id)
+            make_entry(main.id, 1, "thread_message", summary, sender_thread_id=temporary.id, delivery_id=delivery_id)
         )
 
     # 使用不同序号，确保拒绝重试的是投递唯一约束。
     with pytest.raises(DatabaseConstraintError):
         async with database.transaction() as session:
-            retry = _entry(
+            retry = make_entry(
                 main.id, 2, "thread_message", summary, sender_thread_id=temporary.id, delivery_id=delivery_id
             )
             session.add(retry)
@@ -325,18 +278,20 @@ async def test_temporary_thread_delegates_to_subagent_and_delivers_only_once(dat
         history = select(ConversationEntry).where(ConversationEntry.thread_id == child.id)
         entries = await session.scalars(history.order_by(ConversationEntry.sequence))
         assert [(row.kind, row.run_id, row.data) for row in entries] == [
-            ("agent_task", run_id, task),
-            ("assistant_message", run_id, answer),
+            ("agent_task", delegated.id, task),
+            ("assistant_message", delegated.id, answer),
         ]
 
 
 async def _history_for_compaction(database: Database) -> ConversationThread:
-    main = await _create_conversation(database)
+    main = await create_conversation(database)
+    run = make_run(main)
     message = {"version": 1, "blocks": [{"type": "text", "text": "分支保留选中的消息。"}]}
     async with database.transaction() as session:
         main.last_sequence = 1
-        session.add(main)
-        session.add(_entry(main.id, 1, "user_message", message, run_id=uuid7()))
+        session.add_all([main, run])
+        await session.flush()
+        session.add(make_entry(main.id, 1, "user_message", message, run_id=run.id))
     return main
 
 
@@ -355,6 +310,8 @@ def _compaction(thread_id: UUID) -> ConversationContextCompaction:
 
 async def test_manual_compaction_preserves_history_and_keeps_summary_out_of_marker(database: Database) -> None:
     main = await _history_for_compaction(database)
+    run = make_run(main, kind="context_compaction")
+    run.started_at = datetime.now(UTC)
     usage = ContextTokenUsage(before=12000, after=3000, source="estimated")
     marker = dump_entry_data(
         "context_compacted",
@@ -364,12 +321,15 @@ async def test_manual_compaction_preserves_history_and_keeps_summary_out_of_mark
     result.trigger = "manual"
     result.entry_sequence = 2
     result.token_usage = usage.model_dump(mode="json")
+    run.status = "completed"
+    run.finished_at = datetime.now(UTC)
+    run.result_data = {"version": 1, "outcome": "compacted", "compaction_id": str(result.id)}
     async with database.transaction() as session:
         main.last_sequence = 2
         session.add(main)
-        session.add(_entry(main.id, 2, "context_compacted", marker))
+        session.add(make_entry(main.id, 2, "context_compacted", marker))
         await session.flush()
-        session.add(result)
+        session.add_all([run, result])
 
     async with database.transaction() as session:
         saved = await session.get(ConversationContextCompaction, result.id)
@@ -382,6 +342,10 @@ async def test_manual_compaction_preserves_history_and_keeps_summary_out_of_mark
         original, notice = (await session.scalars(history.order_by(ConversationEntry.sequence))).all()
         assert original.sequence == saved.through_sequence and original.superseded_at is None
         assert notice.sequence == saved.entry_sequence and notice.kind == "context_compacted"
+        assert notice.run_id is None
+        completed = await session.get(ConversationRun, run.id)
+        assert completed is not None and completed.status == "completed"
+        assert completed.result_data == {"version": 1, "outcome": "compacted", "compaction_id": str(saved.id)}
         assert notice.data == marker and "summary" not in notice.data
         assert saved.token_usage == notice.data["token_usage"] == usage.model_dump(mode="json")
 
@@ -411,7 +375,7 @@ async def test_manual_compaction_cannot_be_run_scoped_even_with_a_marker(databas
         async with database.transaction() as session:
             main.last_sequence = 2
             session.add(main)
-            session.add(_entry(main.id, 2, "context_compacted", marker))
+            session.add(make_entry(main.id, 2, "context_compacted", marker))
             await session.flush()
             session.add(result)
     assert "ck_conversation_context_compactions_trigger_valid" in str(failure.value.driver_exception)
@@ -496,14 +460,14 @@ async def test_invalid_compaction_is_rejected_by_its_check(
 
 async def test_compaction_cannot_reuse_another_threads_history_or_another_scopes_summary(database: Database) -> None:
     first = await _history_for_compaction(database)
-    second = await _create_conversation(database)
+    second = await create_conversation(database)
     base = _compaction(first.id)
     base.entry_sequence = 2
     marker = dump_entry_data("context_compacted", {"version": 1, "trigger": "automatic", "through_sequence": 1})
     async with database.transaction() as session:
         first.last_sequence = 2
         session.add(first)
-        session.add(_entry(first.id, 2, "context_compacted", marker))
+        session.add(make_entry(first.id, 2, "context_compacted", marker))
         await session.flush()
         session.add(base)
 
@@ -515,8 +479,10 @@ async def test_compaction_cannot_reuse_another_threads_history_or_another_scopes
     async with database.transaction() as session:
         data = {"version": 1, "blocks": [{"type": "text", "text": "另一个线程的内容。"}]}
         second.last_sequence = 1
-        session.add(second)
-        session.add(_entry(second.id, 1, "user_message", data, run_id=uuid7()))
+        run = make_run(second)
+        session.add_all([second, run])
+        await session.flush()
+        session.add(make_entry(second.id, 1, "user_message", data, run_id=run.id))
 
     foreign_marker = _compaction(second.id)
     foreign_marker.entry_sequence = 2
@@ -547,7 +513,7 @@ async def test_duplicate_step_rolls_back_new_marker_and_sequence(database: Datab
             await session.execute(
                 update(ConversationThread).where(ConversationThread.id == main.id).values(last_sequence=2)
             )
-            session.add(_entry(main.id, 2, "context_compacted", marker))
+            session.add(make_entry(main.id, 2, "context_compacted", marker))
             await session.flush()
             session.add(retry)
 

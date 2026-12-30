@@ -1,8 +1,8 @@
 """create credentials
 
-Revision ID: b537b9dc161f
+Revision ID: 2077636c5207
 Revises:
-Create Date: 2026-12-29 17:33:31.342573
+Create Date: 2026-12-30 09:27:06.589479
 """
 
 from collections.abc import Sequence
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "b537b9dc161f"
+revision: str = "2077636c5207"
 down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

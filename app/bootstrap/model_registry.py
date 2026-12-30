@@ -6,6 +6,7 @@ from app.conversation.persistence.models import (
     Conversation,
     ConversationContextCompaction,
     ConversationEntry,
+    ConversationRun,
     ConversationThread,
 )
 from app.credentials.persistence.models import Credential
@@ -21,8 +22,9 @@ _ORM_MODELS: tuple[type[Base], ...] = (
     WorkspaceGroup,
     Workspace,
     Conversation,
-    ConversationEntry,
     ConversationThread,
+    ConversationRun,
+    ConversationEntry,
     ConversationContextCompaction,
 )
 

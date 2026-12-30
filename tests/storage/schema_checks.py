@@ -15,6 +15,7 @@ ORM_TABLES = (
     "conversations",
     "models",
     "conversation_threads",
+    "conversation_runs",
     "conversation_entries",
     "conversation_context_compactions",
 )
@@ -32,7 +33,14 @@ def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
             ("forked_from_thread_id",): ("conversation_threads", ("id",), "SET NULL"),
             ("conversation_id", "parent_thread_id"): ("conversation_threads", ("conversation_id", "id"), None),
         },
-        "conversation_entries": {("thread_id",): ("conversation_threads", ("id",), "RESTRICT")},
+        "conversation_runs": {
+            ("conversation_id", "thread_id"): ("conversation_threads", ("conversation_id", "id"), "RESTRICT"),
+            ("conversation_id", "parent_run_id"): ("conversation_runs", ("conversation_id", "id"), "RESTRICT"),
+        },
+        "conversation_entries": {
+            ("thread_id",): ("conversation_threads", ("id",), "RESTRICT"),
+            ("thread_id", "run_id"): ("conversation_runs", ("thread_id", "id"), "RESTRICT"),
+        },
         "conversation_context_compactions": {
             ("thread_id",): ("conversation_threads", ("id",), "RESTRICT"),
             ("thread_id", "entry_sequence"): ("conversation_entries", ("thread_id", "sequence"), "RESTRICT"),
@@ -46,6 +54,9 @@ def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
     }
     composite_names: dict[tuple[str, tuple[str, ...]], str] = {
         ("conversation_threads", ("conversation_id", "parent_thread_id")): "fk_conversation_threads_parent",
+        ("conversation_runs", ("conversation_id", "thread_id")): "fk_conversation_runs_thread",
+        ("conversation_runs", ("conversation_id", "parent_run_id")): "fk_conversation_runs_parent",
+        ("conversation_entries", ("thread_id", "run_id")): "fk_conversation_entries_run",
         (
             "conversation_context_compactions",
             ("thread_id", "entry_sequence"),

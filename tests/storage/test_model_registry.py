@@ -16,6 +16,7 @@ from app.conversation.persistence.models import (
     Conversation,
     ConversationContextCompaction,
     ConversationEntry,
+    ConversationRun,
     ConversationThread,
 )
 from app.credentials.persistence.models import Credential
@@ -35,6 +36,7 @@ _MODELS = (
     Conversation,
     Model,
     ConversationThread,
+    ConversationRun,
     ConversationEntry,
     ConversationContextCompaction,
 )

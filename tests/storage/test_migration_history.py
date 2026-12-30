@@ -23,8 +23,9 @@ _VERSIONED_TABLES = (
     "conversations",
     "models",
     "conversation_threads",
+    "conversation_runs",
 )
-_INITIAL_TABLES = (*_VERSIONED_TABLES, "conversation_entries")
+_INITIAL_TABLES = (*_VERSIONED_TABLES, "conversation_entries", "conversation_context_compactions")
 
 
 def _history(directory: ScriptDirectory) -> list[Script]:
@@ -171,10 +172,19 @@ def _populate_initial_tables(connection: Connection, config: Config) -> None:
     )
     command.upgrade(config, "+1")
     connection.exec_driver_sql(
+        """INSERT INTO conversation_runs
+               (id, conversation_id, thread_id, kind, request_id, input_data, model_snapshot, agent_snapshot,
+                created_at, updated_at)
+           SELECT '00000000000000000000000000000008', conversation_id, id, 'chat',
+                  '00000000000000000000000000000010', '{"version":1,"entry_sequence":1}',
+                  model_snapshot, agent_snapshot, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM conversation_threads"""
+    )
+    command.upgrade(config, "+1")
+    connection.exec_driver_sql(
         """INSERT INTO conversation_entries (id, thread_id, run_id, sequence, kind, data, created_at, updated_at)
-           SELECT '00000000000000000000000000000007', id, '00000000000000000000000000000008', 1,
+           SELECT '00000000000000000000000000000007', thread_id, id, 1,
                   'user_message', '{"version":1,"blocks":[{"type":"text","text":"你好"}]}',
-                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM conversation_threads"""
+                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM conversation_runs"""
     )
 
 
@@ -236,14 +246,16 @@ async def test_model_revision_preserves_existing_workspace(
 ) -> None:
     def replay(connection: Connection) -> None:
         project_config.attributes["connection"] = connection
-        # 先回退条目、线程和模型，检查较早创建的会话与工作区不受影响。
-        command.downgrade(project_config, "-3")
+        # 回退条目、执行、线程和模型，检查较早创建的会话与工作区不受影响。
+        command.downgrade(project_config, "-4")
         assert not inspect(connection).has_table("models")
         assert not inspect(connection).has_table("conversation_threads")
+        assert not inspect(connection).has_table("conversation_runs")
         assert not inspect(connection).has_table("conversation_entries")
-        command.upgrade(project_config, "+3")
+        command.upgrade(project_config, "+4")
         assert inspect(connection).has_table("models")
         assert inspect(connection).has_table("conversation_threads")
+        assert inspect(connection).has_table("conversation_runs")
         assert inspect(connection).has_table("conversation_entries")
         assert connection.exec_driver_sql(
             """SELECT w.name, g.name, c.title FROM workspaces w
@@ -293,6 +305,12 @@ async def test_initial_revision_is_a_positive_integer(populated_connection: Asyn
         ("UPDATE conversation_threads SET last_sequence = -1", "ck_conversation_threads_last_sequence_valid"),
         ("UPDATE conversation_threads SET parent_thread_id = id", "ck_conversation_threads_parent_valid"),
         ("UPDATE conversation_threads SET title = '重复标题'", "ck_conversation_threads_title_valid"),
+        ("UPDATE conversation_runs SET kind = 'other'", "ck_conversation_runs_kind_valid"),
+        ("UPDATE conversation_runs SET kind = 'agent_task'", "ck_conversation_runs_parent_valid"),
+        ("UPDATE conversation_runs SET wait_reason = 'approval'", "ck_conversation_runs_wait_reason_valid"),
+        ("UPDATE conversation_runs SET status = 'running'", "ck_conversation_runs_lifecycle_valid"),
+        ("UPDATE conversation_runs SET result_data = '{}'", "ck_conversation_runs_result_valid"),
+        ("UPDATE conversation_runs SET error_code = 'error'", "ck_conversation_runs_error_valid"),
         (
             "UPDATE conversation_threads SET forked_from_thread_id = id, "
             "inheritance_mode = 'prefix', inherited_through_sequence = 1",
@@ -380,6 +398,7 @@ async def test_branch_snapshot_survives_parent_deletion(populated_connection: As
     assert visible.scalar_one() == original_data
 
     await connection.exec_driver_sql("DELETE FROM conversation_entries WHERE run_id IS NOT NULL")
+    await connection.exec_driver_sql("DELETE FROM conversation_runs")
     await connection.exec_driver_sql("DELETE FROM conversation_threads WHERE id = '0000000000000000000000000000000b'")
     await connection.exec_driver_sql("DELETE FROM conversations WHERE id = '00000000000000000000000000000006'")
     branch = await connection.exec_driver_sql(
@@ -412,11 +431,15 @@ async def test_downgrade_preserves_rows_in_remaining_tables(
         "DELETE FROM workspaces",
         "DELETE FROM conversations",
         "DELETE FROM conversation_threads",
+        "DELETE FROM conversation_runs",
     ):
         with pytest.raises(IntegrityError):
             async with populated_connection.begin_nested():
                 await populated_connection.exec_driver_sql(statement)
 
+    await populated_connection.run_sync(downgrade)
+    result = await populated_connection.exec_driver_sql("SELECT kind, status, revision FROM conversation_runs")
+    assert result.one() == ("chat", "queued", 1)
     await populated_connection.run_sync(downgrade)
     result = await populated_connection.exec_driver_sql("SELECT kind, last_sequence FROM conversation_threads")
     assert result.one() == ("main", 1)

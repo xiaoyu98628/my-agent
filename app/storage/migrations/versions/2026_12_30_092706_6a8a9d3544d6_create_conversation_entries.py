@@ -1,8 +1,8 @@
 """create conversation_entries
 
-Revision ID: 506fadb2dd7d
-Revises: 0213980907fc
-Create Date: 2026-12-29 17:33:31.372575
+Revision ID: 6a8a9d3544d6
+Revises: a122bd6bd35e
+Create Date: 2026-12-30 09:27:06.618251
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "506fadb2dd7d"
-down_revision: str | Sequence[str] | None = "0213980907fc"
+revision: str = "6a8a9d3544d6"
+down_revision: str | Sequence[str] | None = "a122bd6bd35e"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -64,6 +64,12 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "source_entry_id IS NULL OR source_entry_id <> id", name=op.f("ck_conversation_entries_source_entry_valid")
+        ),
+        sa.ForeignKeyConstraint(
+            ["thread_id", "run_id"],
+            ["conversation_runs.thread_id", "conversation_runs.id"],
+            name="fk_conversation_entries_run",
+            ondelete="RESTRICT",
         ),
         sa.ForeignKeyConstraint(
             ["thread_id"],

@@ -84,6 +84,7 @@ def _assert_initial_chain(config: Config, scripts: list[Script]) -> None:
         "workspaces": 5,
         "conversations": 6,
         "conversation_threads": 3,
+        "conversation_runs": 5,
         "conversation_entries": 3,
         "conversation_context_compactions": 1,
     }
@@ -403,6 +404,7 @@ def test_split_revisions_render_sql_for_both_backends(initial_config: Config) ->
         assert (
             sql.index("CREATE TABLE conversations")
             < sql.index("CREATE TABLE conversation_threads")
+            < sql.index("CREATE TABLE conversation_runs")
             < sql.index("CREATE TABLE conversation_entries")
             < sql.index("CREATE TABLE conversation_context_compactions")
         )
@@ -412,13 +414,19 @@ def test_split_revisions_render_sql_for_both_backends(initial_config: Config) ->
         assert "ix_conversation_threads_forked_from_thread_id" in sql
         assert "CREATE UNIQUE INDEX uq_conversation_threads_main ON conversation_threads (conversation_id)" in sql
         assert "WHERE kind = 'main'" in sql
+        assert "CREATE UNIQUE INDEX uq_conversation_runs_active_thread ON conversation_runs (thread_id)" in sql
+        assert "WHERE status IN ('running', 'waiting', 'cancelling')" in sql
+        assert "uq_conversation_runs_request_id" in sql
+        assert "fk_conversation_runs_thread" in sql
+        assert "fk_conversation_runs_parent" in sql
+        assert "fk_conversation_entries_run" in sql
         assert "uq_conversation_entries_thread_id_sequence" in sql
         assert "fk_conversation_context_compactions_entry" in sql
         assert "fk_conversation_context_compactions_boundary" in sql
         assert "fk_conversation_context_compactions_base" in sql
         assert "ck_conversation_context_compactions_scope_valid" in sql
         assert "ck_conversation_context_compactions_trigger_valid" in sql
-        assert sql.count("ON DELETE RESTRICT") == 9
+        assert sql.count("ON DELETE RESTRICT") == 12
         assert sql.count("ON DELETE SET NULL") == 2
         if dialect == "postgresql":
             assert "id UUID" in sql

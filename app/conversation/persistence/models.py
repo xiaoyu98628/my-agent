@@ -1,4 +1,4 @@
-"""定义会话、历史条目和独立分支快照的数据库映射。"""
+"""定义会话、对话线程、执行任务、历史条目和上下文压缩的数据库映射。"""
 
 from datetime import datetime
 from typing import Literal
@@ -18,6 +18,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.conversation.entry_data import EntryKind, ThreadKind
+from app.conversation.run_data import RunKind, RunStatus, RunWaitReason
 from app.storage.orm.base import Base
 from app.storage.orm.mixins import (
     ArchivedAtMixin,
@@ -213,6 +214,12 @@ class ConversationEntry(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         UniqueConstraint("thread_id", "source_entry_id"),
         UniqueConstraint("thread_id", "source_run_id", "kind"),
         UniqueConstraint("thread_id", "delivery_id"),
+        ForeignKeyConstraint(
+            ["thread_id", "run_id"],
+            ["conversation_runs.thread_id", "conversation_runs.id"],
+            name="fk_conversation_entries_run",
+            ondelete="RESTRICT",
+        ),
         CheckConstraint(
             "sequence >= 1 AND sequence = CAST(sequence AS BIGINT)",
             name="sequence_valid",
@@ -380,4 +387,151 @@ class ConversationContextCompaction(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     token_usage: Mapped[dict[str, object] | None] = mapped_column(
         JSON(none_as_null=True),
         comment="压缩前后的上下文 Token 数及统计来源，未统计时为空",
+    )
+
+
+class ConversationRun(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
+    """保存一次执行任务的归属、配置快照、生命周期和最终结果。"""
+
+    __tablename__ = "conversation_runs"
+
+    __table_args__ = (
+        RevisionMixin.revision_constraint(),
+        UniqueConstraint("request_id"),
+        UniqueConstraint("conversation_id", "id"),
+        UniqueConstraint("thread_id", "id"),
+        ForeignKeyConstraint(
+            ["conversation_id", "thread_id"],
+            ["conversation_threads.conversation_id", "conversation_threads.id"],
+            name="fk_conversation_runs_thread",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["conversation_id", "parent_run_id"],
+            ["conversation_runs.conversation_id", "conversation_runs.id"],
+            name="fk_conversation_runs_parent",
+            ondelete="RESTRICT",
+        ),
+        # 等待和取消清理期间仍占用线程，排队任务可并存。
+        Index(
+            "uq_conversation_runs_active_thread",
+            "thread_id",
+            unique=True,
+            sqlite_where=text("status IN ('running', 'waiting', 'cancelling')"),
+            postgresql_where=text("status IN ('running', 'waiting', 'cancelling')"),
+        ),
+        Index(None, "conversation_id", "created_at"),
+        Index(None, "thread_id", "created_at"),
+        Index(None, "parent_run_id"),
+        Index(None, "parent_step_id"),
+        Index(None, "status", "created_at"),
+        CheckConstraint(
+            "kind IN ('chat', 'agent_task', 'context_compaction')",
+            name="kind_valid",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'waiting', 'cancelling', 'completed', 'failed', 'cancelled')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "(kind = 'agent_task' AND parent_run_id IS NOT NULL AND parent_step_id IS NOT NULL "
+            "AND parent_run_id <> id) OR "
+            "(kind <> 'agent_task' AND parent_run_id IS NULL AND parent_step_id IS NULL)",
+            name="parent_valid",
+        ),
+        CheckConstraint(
+            "(status = 'waiting' AND wait_reason IS NOT NULL AND "
+            "wait_reason IN ('approval', 'user_input', 'child_runs', 'retry_backoff')) OR "
+            "(status <> 'waiting' AND wait_reason IS NULL)",
+            name="wait_reason_valid",
+        ),
+        CheckConstraint(
+            "(status = 'completed' AND result_data IS NOT NULL) OR (status <> 'completed' AND result_data IS NULL)",
+            name="result_valid",
+        ),
+        CheckConstraint(
+            "(status = 'failed' AND error_code IS NOT NULL AND length(trim(error_code)) > 0 "
+            "AND error_message IS NOT NULL AND length(trim(error_message)) > 0) OR "
+            "(status <> 'failed' AND error_code IS NULL AND error_message IS NULL)",
+            name="error_valid",
+        ),
+        # 排队阶段可直接失败或取消，此时没有首次执行时间。
+        CheckConstraint(
+            "(status = 'queued' AND started_at IS NULL AND cancel_requested_at IS NULL AND finished_at IS NULL) OR "
+            "(status IN ('running', 'waiting') AND started_at IS NOT NULL "
+            "AND cancel_requested_at IS NULL AND finished_at IS NULL) OR "
+            "(status = 'cancelling' AND started_at IS NOT NULL "
+            "AND cancel_requested_at IS NOT NULL AND finished_at IS NULL) OR "
+            "(status = 'completed' AND started_at IS NOT NULL "
+            "AND cancel_requested_at IS NULL AND finished_at IS NOT NULL) OR "
+            "(status = 'failed' AND finished_at IS NOT NULL) OR "
+            "(status = 'cancelled' AND cancel_requested_at IS NOT NULL AND finished_at IS NOT NULL)",
+            name="lifecycle_valid",
+        ),
+        {"comment": "会话执行任务"},
+    )
+
+    conversation_id: Mapped[UUID] = mapped_column(
+        comment="所属会话 ID",
+    )
+    thread_id: Mapped[UUID] = mapped_column(
+        comment="执行任务的线程 ID",
+    )
+    kind: Mapped[RunKind] = mapped_column(
+        Text(),
+        comment="任务类型，普通对话、子 Agent 委派或手动上下文压缩",
+    )
+    parent_run_id: Mapped[UUID | None] = mapped_column(
+        comment="发起委派的父执行 ID，独立任务为空",
+    )
+    parent_step_id: Mapped[UUID | None] = mapped_column(
+        comment="父执行中发起委派的步骤 ID，独立任务为空",
+    )
+    request_id: Mapped[UUID] = mapped_column(
+        comment="创建任务的幂等标识，同一请求重试时复用",
+    )
+    status: Mapped[RunStatus] = mapped_column(
+        Text(),
+        server_default="queued",
+        comment="任务当前执行状态",
+    )
+    wait_reason: Mapped[RunWaitReason | None] = mapped_column(
+        Text(),
+        comment="任务当前的主要等待原因，仅等待期间有值",
+    )
+    input_data: Mapped[dict[str, object]] = mapped_column(
+        JSON(none_as_null=True),
+        comment="按任务类型和版本校验的执行输入",
+    )
+    result_data: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True),
+        comment="按任务类型和版本校验的最终结果，仅成功完成时有值",
+    )
+    model_snapshot: Mapped[dict[str, object]] = mapped_column(
+        JSON(none_as_null=True),
+        comment="任务创建时确定的模型配置及生效参数快照，不含凭据",
+    )
+    agent_snapshot: Mapped[dict[str, object]] = mapped_column(
+        JSON(none_as_null=True),
+        comment="任务创建时确定的角色及执行配置快照，不含操作授权",
+    )
+    error_code: Mapped[str | None] = mapped_column(
+        Text(),
+        comment="任务最终失败的业务错误码",
+    )
+    error_message: Mapped[str | None] = mapped_column(
+        Text(),
+        comment="任务最终失败时可安全展示的错误摘要",
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        comment="首次开始执行的时间，重试时保持不变",
+    )
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        comment="首次收到取消请求的时间",
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        comment="任务完成、失败或取消的时间",
     )
