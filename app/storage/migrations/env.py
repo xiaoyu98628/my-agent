@@ -24,6 +24,7 @@ from app.runtime.resources import (
 from app.storage.engine import create_database_engine
 from app.storage.migration import acquire_migration_connection
 from app.storage.migrations.revisions import split_by_table
+from app.storage.orm.checks import DDL_DIALECT_KEY
 from app.storage.orm.types import UTCDateTime
 from app.storage.session import create_session_factory
 
@@ -62,27 +63,40 @@ def _render_sql_literal(sql: str) -> str:
 
 
 def render_item(kind: str, obj: object, autogen_context: AutogenContext) -> str | Literal[False]:
-    """渲染项目时间类型和较长的文本检查约束，其他对象沿用 Alembic 默认行为。"""
+    """渲染 UTC 时间、方言限定的表级检查约束和较长的检查表达式。"""
     if kind == "type" and isinstance(obj, UTCDateTime):
         return "sa.DateTime(timezone=True)"
 
     if kind != "check" or not isinstance(obj, CheckConstraint):
         return False
 
-    if not isinstance(obj.sqltext, TextClause) or not isinstance(obj.name, conv):
-        return False
+    dialect = obj.info.get(DDL_DIALECT_KEY)
+    if DDL_DIALECT_KEY in obj.info and dialect not in ("sqlite", "postgresql"):
+        raise CommandError(f"检查约束 {obj.name} 的 DDL 方言无效")
 
-    if obj.dialect_kwargs or obj.deferrable is not None or obj.initially is not None:
+    if (
+        not isinstance(obj.sqltext, TextClause)
+        or not isinstance(obj.name, conv)
+        or obj.dialect_kwargs
+        or obj.deferrable is not None
+        or obj.initially is not None
+        or obj.comment is not None
+    ):
+        if dialect is not None:
+            raise CommandError(f"无法安全渲染带方言条件的检查约束 {obj.name}")
         return False
 
     sql = autogen_context.migration_context.impl.render_ddl_sql_expr(obj.sqltext)
-
-    if len(sql) <= _SQL_CHUNK_SIZE:
+    if dialect is None and len(sql) <= _SQL_CHUNK_SIZE:
         return False
 
     literal = _render_sql_literal(sql)
+    rendered = f"sa.CheckConstraint({literal}, name=op.f({obj.name!r}))"
 
-    return f"sa.CheckConstraint({literal}, name=op.f({obj.name!r}))"
+    if dialect is not None:
+        rendered += f".ddl_if(dialect={dialect!r})"
+
+    return rendered
 
 
 def run_migrations_offline() -> None:

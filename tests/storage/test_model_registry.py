@@ -22,7 +22,7 @@ from app.conversation.persistence.models import (
     ConversationThread,
 )
 from app.credentials.persistence.models import Credential
-from app.files.persistence.models import FileStoreMetadata
+from app.files.persistence.models import FileObject, FileStoreMetadata
 from app.model_provider.persistence.models import Model, Provider
 from app.storage.database import Database
 from app.storage.metadata import validate_model_metadata
@@ -33,6 +33,7 @@ from tests.storage.schema_checks import ORM_TABLES, check_foreign_keys
 
 _MODELS = (
     Credential,
+    FileObject,
     FileStoreMetadata,
     WorkspaceGroup,
     Provider,
@@ -71,7 +72,8 @@ elif sys.argv[2] == "conversation":
     from app.conversation.persistence.models import ConversationContextCompaction
     assert "app.workspace.persistence.models" not in sys.modules
 elif sys.argv[2] == "files":
-    from app.files.persistence.models import FileStoreMetadata
+    from app.files.persistence.models import FileObject, FileStoreMetadata
+    assert set(Base.metadata.tables) == {"file_objects", "file_store_metadata"}
     assert "app.conversation.persistence.models" not in sys.modules
 from app.bootstrap.model_registry import load_model_metadata
 metadata = load_model_metadata()

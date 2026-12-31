@@ -22,6 +22,8 @@ from app.runtime import paths
 from app.storage import migrations
 from app.storage.engine import create_database_engine
 from app.storage.migrations.revisions import split_by_table
+from app.storage.orm.base import Base
+from app.storage.orm.checks import DDL_DIALECT_KEY, dialect_check
 from tests.storage.schema_checks import ORM_TABLES
 
 _REVISION = """
@@ -81,6 +83,7 @@ def _assert_initial_chain(config: Config, scripts: list[Script]) -> None:
     parent = None
     metadata = model_registry.load_model_metadata()
     time_columns = {
+        "file_objects": 4,
         "workspaces": 5,
         "conversations": 6,
         "conversation_threads": 3,
@@ -215,6 +218,57 @@ async def test_generated_comments_round_trip_on_supported_databases(
         assert not inspect(connection).has_table("beta")
 
     await migration_connection.run_sync(verify)
+
+
+def test_sqlite_autogeneration_preserves_long_postgresql_only_check(
+    migration_scripts: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 生成脚本时使用 SQLite，执行脚本时再根据目标方言决定是否创建约束。
+    sql = (
+        "note IS NULL OR (octet_length(note) <= 200 AND note = trim(note) "
+        "AND note <> 'reserved' AND note <> 'can''t use')"
+    )
+    metadata = MetaData(naming_convention=Base.metadata.naming_convention)
+    Table(
+        "probe",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("note", Text),
+        dialect_check(sql, name="note_valid", dialect="postgresql"),
+    )
+    monkeypatch.setattr(model_registry, "load_model_metadata", lambda: metadata)
+    (script,) = _autogenerate(migration_scripts)
+    assert "app.storage" not in Path(script.path).read_text(encoding="utf-8")
+    for dialect in ("sqlite", "postgresql"):
+        if dialect == "postgresql":
+            _select_postgresql(paths.default_config_file())
+        config = _config(migration_scripts)
+        config.output_buffer = output = StringIO()
+        command.upgrade(config, "head", sql=True)
+        ddl = output.getvalue()
+        assert "CREATE TABLE probe" in ddl
+        assert ("ck_probe_note_valid" in ddl) == (dialect == "postgresql")
+        assert (sql in ddl) == (dialect == "postgresql")
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [("invalid-dialect", "DDL 方言无效"), ("comment", "无法安全渲染带方言条件")],
+)
+def test_conditional_check_cannot_silently_lose_its_dialect(
+    migration_scripts: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str
+) -> None:
+    metadata = MetaData(naming_convention=Base.metadata.naming_convention)
+    check = dialect_check("id > 0", name="id_valid", dialect="sqlite")
+    if case == "invalid-dialect":
+        check.info[DDL_DIALECT_KEY] = "unsupported"
+    else:
+        check.comment = "必须保留的备注"
+    Table("probe", metadata, Column("id", Integer, primary_key=True), check)
+    monkeypatch.setattr(model_registry, "load_model_metadata", lambda: metadata)
+    with pytest.raises(CommandError, match=message):
+        _autogenerate(migration_scripts)
+    assert _history(_config(migration_scripts)) == []
 
 
 def test_autogenerate_skips_empty_changes_but_manual_revision_still_works(
@@ -453,6 +507,17 @@ def _assert_file_store_ddl(sql: str, *, expect_seed: bool) -> None:
         assert insert not in sql
 
 
+def _assert_file_object_ddl(sql: str, dialect: str) -> None:
+    assert "INSERT INTO file_objects" not in sql
+    assert "ck_file_objects_sha256_length_valid" in sql
+    assert ("ck_file_objects_sha256_blob_valid" in sql) == (dialect == "sqlite")
+    assert ("typeof(sha256)" in sql) == (dialect == "sqlite")
+    assert ("sha256 BLOB" if dialect == "sqlite" else "sha256 BYTEA") in sql
+    assert "CREATE UNIQUE INDEX uq_file_objects_ready_sha256 ON file_objects (sha256) WHERE status = 'ready'" in sql
+    assert "CREATE INDEX ix_file_objects_status_gc_after ON file_objects (status, gc_after)" in sql
+    assert "CREATE INDEX ix_file_objects_status_lease_expires_at ON file_objects (status, lease_expires_at)" in sql
+
+
 def _check_schema_sql(config: Config, *, expect_seed: bool) -> None:
     for dialect in ("sqlite", "postgresql"):
         if dialect == "postgresql":
@@ -462,6 +527,7 @@ def _check_schema_sql(config: Config, *, expect_seed: bool) -> None:
         command.upgrade(config, "head", sql=True)
         sql = output.getvalue()
         _assert_file_store_ddl(sql, expect_seed=expect_seed)
+        _assert_file_object_ddl(sql, dialect)
         assert (
             sql.index("CREATE TABLE credentials")
             < sql.index("CREATE TABLE model_providers")

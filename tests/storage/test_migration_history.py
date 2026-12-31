@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.bootstrap.model_registry import load_model_metadata
 from app.runtime import paths
+from app.storage.orm.checks import DDL_DIALECT_KEY
 from tests.storage.schema_checks import check_foreign_keys
 
 # 固定初始迁移的顺序。将来 ORM 新增表时，这段历史仍应能够独立回放。
@@ -32,6 +33,7 @@ _INITIAL_TABLES = (
     "conversation_run_steps",
     "conversation_context_compactions",
     "file_store_metadata",
+    "file_objects",
 )
 
 
@@ -73,7 +75,12 @@ def _verify_schema(connection: Connection) -> None:
         assert inspector.get_pk_constraint(table.name)["constrained_columns"] == [expected_key]
         expected_unique = {tuple(c.columns.keys()) for c in table.constraints if isinstance(c, UniqueConstraint)}
         assert {tuple(c["column_names"]) for c in inspector.get_unique_constraints(table.name)} == expected_unique
-        expected_checks = {c.name for c in table.constraints if isinstance(c, CheckConstraint)}
+        dialect = connection.dialect.name
+        expected_checks = {
+            c.name
+            for c in table.constraints
+            if isinstance(c, CheckConstraint) and c.info.get(DDL_DIALECT_KEY, dialect) == dialect
+        }
         # 即使以后出现列级约束，也要独立核对，不能只依赖 Alembic 的差异检查。
         expected_checks.update(
             constraint.name
@@ -235,6 +242,59 @@ async def test_file_store_revision_seeds_one_row_and_preserves_existing_messages
     await _check_revision(connection, "file_store_metadata")
     await connection.run_sync(downgrade)
     await connection.run_sync(upgrade)
+
+
+@pytest.mark.asyncio
+async def test_file_objects_digest_and_ready_uniqueness(
+    project_config: Config, migration_connection: AsyncConnection
+) -> None:
+    def upgrade(sync: Connection) -> None:
+        project_config.attributes["connection"] = sync
+        command.upgrade(project_config, "head")
+
+    connection = migration_connection
+    await connection.run_sync(upgrade)
+    # 绕过 ORM 的参数转换，直接验证迁移创建的数据库约束。
+    digest = "00" * 32
+    binary = f"X'{digest}'" if connection.dialect.name == "sqlite" else f"decode('{digest}', 'hex')"
+    await connection.exec_driver_sql(
+        f"""INSERT INTO file_objects (id, storage_key, status, sha256, size_bytes, created_at, updated_at)
+            VALUES ('00000000000000000000000000000001', 'one', 'ready', {binary}, 0,
+                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""
+    )
+    await _check_revision(connection, "file_objects")
+    if connection.dialect.name == "sqlite":
+        with pytest.raises(IntegrityError, match="ck_file_objects_sha256_blob_valid"):
+            async with connection.begin_nested():
+                await connection.exec_driver_sql("UPDATE file_objects SET sha256 = '12345678901234567890123456789012'")
+        # 用合法的待删除状态单独检查计数，避免被非删除状态必须为零的约束提前拦截。
+        for column in ("size_bytes", "delete_attempts"):
+            for invalid_number in ("1.5", "'invalid'"):
+                with pytest.raises(IntegrityError, match=f"ck_file_objects_{column}_valid"):
+                    async with connection.begin_nested():
+                        await connection.exec_driver_sql(
+                            "UPDATE file_objects SET status = 'deleting', gc_after = CURRENT_TIMESTAMP, "
+                            f"{column} = {invalid_number}"
+                        )
+
+    for size in (31, 33):
+        value = "00" * size
+        invalid = f"X'{value}'" if connection.dialect.name == "sqlite" else f"decode('{value}', 'hex')"
+        with pytest.raises(IntegrityError, match="ck_file_objects_sha256_length_valid"):
+            async with connection.begin_nested():
+                await connection.exec_driver_sql(f"UPDATE file_objects SET sha256 = {invalid}")
+
+    await connection.exec_driver_sql(
+        """INSERT INTO file_objects
+               (id, storage_key, status, sha256, size_bytes, last_error_code, created_at, updated_at)
+           SELECT '00000000000000000000000000000002', 'two', 'unavailable', sha256, size_bytes,
+                  'object_missing', created_at, updated_at FROM file_objects WHERE storage_key = 'one'"""
+    )
+    with pytest.raises(IntegrityError, match=r"uq_file_objects_ready_sha256|file_objects\.sha256"):
+        async with connection.begin_nested():
+            await connection.exec_driver_sql(
+                "UPDATE file_objects SET status = 'ready', last_error_code = NULL WHERE storage_key = 'two'"
+            )
 
 
 @pytest.mark.asyncio
