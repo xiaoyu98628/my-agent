@@ -84,6 +84,7 @@ def _assert_initial_chain(config: Config, scripts: list[Script]) -> None:
     metadata = model_registry.load_model_metadata()
     time_columns = {
         "file_objects": 4,
+        "files": 1,
         "workspaces": 5,
         "conversations": 6,
         "conversation_threads": 3,
@@ -518,6 +519,18 @@ def _assert_file_object_ddl(sql: str, dialect: str) -> None:
     assert "CREATE INDEX ix_file_objects_status_lease_expires_at ON file_objects (status, lease_expires_at)" in sql
 
 
+def _assert_files_ddl(sql: str) -> None:
+    assert sql.index("CREATE TABLE file_objects") < sql.index("CREATE TABLE files")
+    assert "ck_files_name_valid" in sql
+    assert "ck_files_media_type_valid" in sql
+    assert (
+        "fk_files_object_id_file_objects_id FOREIGN KEY(object_id) REFERENCES file_objects (id) ON DELETE RESTRICT"
+        in sql
+    )
+    assert "CREATE INDEX ix_files_object_id ON files (object_id)" in sql
+    assert "INSERT INTO files" not in sql
+
+
 def _check_schema_sql(config: Config, *, expect_seed: bool) -> None:
     for dialect in ("sqlite", "postgresql"):
         if dialect == "postgresql":
@@ -528,6 +541,7 @@ def _check_schema_sql(config: Config, *, expect_seed: bool) -> None:
         sql = output.getvalue()
         _assert_file_store_ddl(sql, expect_seed=expect_seed)
         _assert_file_object_ddl(sql, dialect)
+        _assert_files_ddl(sql)
         assert (
             sql.index("CREATE TABLE credentials")
             < sql.index("CREATE TABLE model_providers")
@@ -565,7 +579,7 @@ def _check_schema_sql(config: Config, *, expect_seed: bool) -> None:
         assert "fk_conversation_context_compactions_base" in sql
         assert "ck_conversation_context_compactions_scope_valid" in sql
         assert "ck_conversation_context_compactions_trigger_valid" in sql
-        assert sql.count("ON DELETE RESTRICT") == 18
+        assert sql.count("ON DELETE RESTRICT") == 19
         assert sql.count("ON DELETE SET NULL") == 2
         if dialect == "postgresql":
             assert "id UUID" in sql

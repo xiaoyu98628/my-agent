@@ -22,7 +22,7 @@ from app.conversation.persistence.models import (
     ConversationThread,
 )
 from app.credentials.persistence.models import Credential
-from app.files.persistence.models import FileObject, FileStoreMetadata
+from app.files.persistence.models import File, FileObject, FileStoreMetadata
 from app.model_provider.persistence.models import Model, Provider
 from app.storage.database import Database
 from app.storage.metadata import validate_model_metadata
@@ -36,6 +36,7 @@ _MODELS = (
     FileObject,
     FileStoreMetadata,
     WorkspaceGroup,
+    File,
     Provider,
     Workspace,
     Conversation,
@@ -72,14 +73,17 @@ elif sys.argv[2] == "conversation":
     from app.conversation.persistence.models import ConversationContextCompaction
     assert "app.workspace.persistence.models" not in sys.modules
 elif sys.argv[2] == "files":
-    from app.files.persistence.models import FileObject, FileStoreMetadata
-    assert set(Base.metadata.tables) == {"file_objects", "file_store_metadata"}
+    from app.files.persistence.models import File, FileObject, FileStoreMetadata
+    assert set(Base.metadata.tables) == {"file_objects", "file_store_metadata", "files"}
     assert "app.conversation.persistence.models" not in sys.modules
 from app.bootstrap.model_registry import load_model_metadata
 metadata = load_model_metadata()
 assert metadata is Base.metadata
 assert load_model_metadata() is metadata
 assert [table.key for table in metadata.sorted_tables] == sys.argv[3:]
+(fk,) = metadata.tables["files"].c.object_id.foreign_keys
+assert fk.column is metadata.tables["file_objects"].c.id
+assert fk.ondelete == "RESTRICT"
 (fk,) = metadata.tables["model_providers"].c.credential_id.foreign_keys
 assert fk.column is metadata.tables["credentials"].c.id
 assert fk.ondelete == "RESTRICT"

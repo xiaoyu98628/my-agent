@@ -167,8 +167,9 @@ async def test_cancelling_startup_releases_database(startup_settings: DatabaseSe
         "ALTER TABLE workspaces RENAME COLUMN name TO old_name",
         "DROP TABLE file_store_metadata",
         "ALTER TABLE file_objects RENAME COLUMN sha256 TO old_sha256",
+        "ALTER TABLE files RENAME COLUMN object_id TO old_object_id",
     ],
-    ids=["table", "column", "file-store", "file-object-digest"],
+    ids=["table", "column", "file-store", "file-object-digest", "file-object-reference"],
 )
 async def test_current_revision_requires_application_columns(startup_settings: DatabaseSettings, ddl: str) -> None:
     # 只在独立的临时库或随机 schema 中模拟版本号没变、表结构已损坏的情况。

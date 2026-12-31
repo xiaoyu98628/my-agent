@@ -12,6 +12,7 @@ ORM_TABLES = (
     "file_objects",
     "file_store_metadata",
     "workspace_groups",
+    "files",
     "model_providers",
     "workspaces",
     "conversations",
@@ -28,6 +29,7 @@ ORM_TABLES = (
 def check_foreign_keys(inspector: Inspector, metadata: MetaData) -> None:
     """核对单列和联合外键的列顺序、目标、约束名称及删除行为。"""
     expected: dict[str, dict[tuple[str, ...], tuple[str, tuple[str, ...], str | None]]] = {
+        "files": {("object_id",): ("file_objects", ("id",), "RESTRICT")},
         "model_providers": {("credential_id",): ("credentials", ("id",), "RESTRICT")},
         "models": {("provider_id",): ("model_providers", ("id",), "RESTRICT")},
         "workspaces": {("group_id",): ("workspace_groups", ("id",), "SET NULL")},

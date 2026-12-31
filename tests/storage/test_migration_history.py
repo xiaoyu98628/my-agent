@@ -34,6 +34,7 @@ _INITIAL_TABLES = (
     "conversation_context_compactions",
     "file_store_metadata",
     "file_objects",
+    "files",
 )
 
 
@@ -244,6 +245,17 @@ async def test_file_store_revision_seeds_one_row_and_preserves_existing_messages
     await connection.run_sync(upgrade)
 
 
+async def _insert_ready_object(connection: AsyncConnection) -> None:
+    # 绕过 ORM 的参数转换，直接验证迁移创建的数据库约束。
+    digest = "00" * 32
+    binary = f"X'{digest}'" if connection.dialect.name == "sqlite" else f"decode('{digest}', 'hex')"
+    await connection.exec_driver_sql(
+        f"""INSERT INTO file_objects (id, storage_key, status, sha256, size_bytes, created_at, updated_at)
+            VALUES ('00000000000000000000000000000001', 'one', 'ready', {binary}, 0,
+                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""
+    )
+
+
 @pytest.mark.asyncio
 async def test_file_objects_digest_and_ready_uniqueness(
     project_config: Config, migration_connection: AsyncConnection
@@ -254,14 +266,7 @@ async def test_file_objects_digest_and_ready_uniqueness(
 
     connection = migration_connection
     await connection.run_sync(upgrade)
-    # 绕过 ORM 的参数转换，直接验证迁移创建的数据库约束。
-    digest = "00" * 32
-    binary = f"X'{digest}'" if connection.dialect.name == "sqlite" else f"decode('{digest}', 'hex')"
-    await connection.exec_driver_sql(
-        f"""INSERT INTO file_objects (id, storage_key, status, sha256, size_bytes, created_at, updated_at)
-            VALUES ('00000000000000000000000000000001', 'one', 'ready', {binary}, 0,
-                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""
-    )
+    await _insert_ready_object(connection)
     await _check_revision(connection, "file_objects")
     if connection.dialect.name == "sqlite":
         with pytest.raises(IntegrityError, match="ck_file_objects_sha256_blob_valid"):
@@ -295,6 +300,54 @@ async def test_file_objects_digest_and_ready_uniqueness(
             await connection.exec_driver_sql(
                 "UPDATE file_objects SET status = 'ready', last_error_code = NULL WHERE storage_key = 'two'"
             )
+
+
+@pytest.mark.asyncio
+async def test_files_revision_preserves_shared_object_on_downgrade(
+    project_config: Config, migration_connection: AsyncConnection
+) -> None:
+    connection = migration_connection
+    scripts = _history(ScriptDirectory.from_config(project_config))
+    (script,) = [step for step in scripts if step.doc == "create files"]
+    previous = script.down_revision
+    assert isinstance(previous, str)
+
+    def upgrade(sync: Connection, revision: str) -> None:
+        project_config.attributes["connection"] = sync
+        command.upgrade(project_config, revision)
+
+    def downgrade(sync: Connection) -> None:
+        project_config.attributes["connection"] = sync
+        command.downgrade(project_config, previous)
+        assert not inspect(sync).has_table("files")
+
+    await connection.run_sync(upgrade, previous)
+    await _insert_ready_object(connection)
+    query = "SELECT * FROM file_objects"
+    original = (await connection.exec_driver_sql(query)).one()
+    await connection.run_sync(upgrade, script.revision)
+    assert (await connection.exec_driver_sql("SELECT COUNT(*) FROM files")).scalar_one() == 0
+    for key, name in ((2, "logo.png"), (3, "brand.png")):
+        await connection.exec_driver_sql(
+            f"""INSERT INTO files (id, object_id, name, media_type, created_at)
+                SELECT '{key:032x}', id, '{name}', 'image/png', CURRENT_TIMESTAMP FROM file_objects"""
+        )
+    rows = await connection.exec_driver_sql("SELECT name, object_id FROM files ORDER BY name")
+    assert rows.all() == [("brand.png", original.id), ("logo.png", original.id)]
+    for statement, constraint in (
+        ("UPDATE files SET name = '..'", "ck_files_name_valid"),
+        ("UPDATE files SET media_type = 'image/png/extra'", "ck_files_media_type_valid"),
+        ("DELETE FROM file_objects", "fk_files_object_id_file_objects_id|FOREIGN KEY constraint failed"),
+    ):
+        with pytest.raises(IntegrityError, match=constraint):
+            async with connection.begin_nested():
+                await connection.exec_driver_sql(statement)
+
+    await connection.run_sync(downgrade)
+    assert (await connection.exec_driver_sql(query)).one() == original
+    await connection.run_sync(upgrade, script.revision)
+    assert (await connection.exec_driver_sql("SELECT COUNT(*) FROM files")).scalar_one() == 0
+    assert (await connection.exec_driver_sql(query)).one() == original
 
 
 @pytest.mark.asyncio

@@ -1,15 +1,31 @@
-"""定义文件对象库和不可变物理文件对象的数据库映射。"""
+"""定义文件对象库、不可变物理文件对象和具名文件的数据库映射。"""
 
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import BigInteger, CheckConstraint, Index, LargeBinary, SmallInteger, Text, UniqueConstraint, Uuid, text
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    LargeBinary,
+    SmallInteger,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.storage.orm.base import Base
 from app.storage.orm.checks import dialect_check
-from app.storage.orm.mixins import RevisionMixin, TimestampMixin, UUIDPrimaryKeyMixin
+from app.storage.orm.mixins import (
+    CreatedAtMixin,
+    RevisionMixin,
+    TimestampMixin,
+    UUIDPrimaryKeyMixin,
+)
 from app.storage.orm.types import UTCDateTime
 
 
@@ -182,4 +198,38 @@ class FileObject(UUIDPrimaryKeyMixin, TimestampMixin, RevisionMixin, Base):
     last_error_code: Mapped[str | None] = mapped_column(
         Text(),
         comment="最近一次对象不可用或删除失败的错误码",
+    )
+
+
+class File(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
+    """保存一份不可变的具名文件，业务归属由引用方维护。"""
+
+    __tablename__ = "files"
+
+    __table_args__ = (
+        Index(None, "object_id"),
+        CheckConstraint(
+            "length(name) > 0 AND name = trim(name) AND name NOT IN ('.', '..')",
+            name="name_valid",
+        ),
+        CheckConstraint(
+            "length(media_type) BETWEEN 3 AND 255 AND media_type = lower(trim(media_type)) "
+            "AND media_type LIKE '_%/_%' AND media_type NOT LIKE '%/%/%' "
+            "AND media_type NOT LIKE '% %' AND media_type NOT LIKE '%;%'",
+            name="media_type_valid",
+        ),
+        {"comment": "不可变的具名文件"},
+    )
+
+    object_id: Mapped[UUID] = mapped_column(
+        ForeignKey("file_objects.id", ondelete="RESTRICT"),
+        comment="文件内容对应的物理对象 ID",
+    )
+    name: Mapped[str] = mapped_column(
+        Text(),
+        comment="文件登记时的名称，不含目录",
+    )
+    media_type: Mapped[str] = mapped_column(
+        Text(),
+        comment="规范化的小写媒体类型，不含参数",
     )
