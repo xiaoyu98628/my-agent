@@ -31,6 +31,7 @@ _INITIAL_TABLES = (
     "conversation_run_attempts",
     "conversation_run_steps",
     "conversation_context_compactions",
+    "file_store_metadata",
 )
 
 
@@ -68,7 +69,8 @@ def _verify_schema(connection: Connection) -> None:
         columns = inspector.get_columns(table.name)
         assert [c["name"] for c in columns] == list(table.columns.keys())
         assert {c["name"] for c in columns if c["nullable"]} == {c.name for c in table.columns if c.nullable}
-        assert inspector.get_pk_constraint(table.name)["constrained_columns"] == ["id"]
+        expected_key = "slot" if table.name == "file_store_metadata" else "id"
+        assert inspector.get_pk_constraint(table.name)["constrained_columns"] == [expected_key]
         expected_unique = {tuple(c.columns.keys()) for c in table.constraints if isinstance(c, UniqueConstraint)}
         assert {tuple(c["column_names"]) for c in inspector.get_unique_constraints(table.name)} == expected_unique
         expected_checks = {c.name for c in table.constraints if isinstance(c, CheckConstraint)}
@@ -198,6 +200,41 @@ def _populate_initial_tables(connection: Connection, config: Config) -> None:
 async def populated_connection(project_config: Config, migration_connection: AsyncConnection) -> AsyncConnection:
     await migration_connection.run_sync(_populate_initial_tables, project_config)
     return migration_connection
+
+
+@pytest.mark.asyncio
+async def test_file_store_revision_seeds_one_row_and_preserves_existing_messages(
+    project_config: Config, populated_connection: AsyncConnection
+) -> None:
+    connection = populated_connection
+    scripts = _history(ScriptDirectory.from_config(project_config))
+    (script,) = [step for step in scripts if step.doc == "create file_store_metadata"]
+    previous = script.down_revision
+    assert isinstance(previous, str)
+    query = "SELECT slot, state, store_id, format_version, revision, created_at, updated_at FROM file_store_metadata"
+    message = "SELECT id, data FROM conversation_entries"
+    original = (await connection.exec_driver_sql(message)).one()
+
+    def upgrade(sync: Connection) -> None:
+        project_config.attributes["connection"] = sync
+        command.upgrade(project_config, previous)
+        assert not inspect(sync).has_table("file_store_metadata")
+        command.upgrade(project_config, script.revision)
+        row = sync.exec_driver_sql(query).one()
+        assert tuple(row[:5]) == (1, "unbound", None, None, 1)
+        assert row.created_at is not None and row.created_at == row.updated_at
+        assert sync.exec_driver_sql(message).one() == original
+
+    def downgrade(sync: Connection) -> None:
+        project_config.attributes["connection"] = sync
+        command.downgrade(project_config, previous)
+        assert not inspect(sync).has_table("file_store_metadata")
+        assert sync.exec_driver_sql(message).one() == original
+
+    await connection.run_sync(upgrade)
+    await _check_revision(connection, "file_store_metadata")
+    await connection.run_sync(downgrade)
+    await connection.run_sync(upgrade)
 
 
 @pytest.mark.asyncio

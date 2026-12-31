@@ -12,6 +12,7 @@ from app.conversation.persistence.models import (
     ConversationThread,
 )
 from app.credentials.persistence.models import Credential
+from app.files.persistence.models import FileStoreMetadata
 from app.model_provider.persistence.models import Model, Provider
 from app.storage.metadata import validate_model_metadata
 from app.storage.orm.base import Base
@@ -19,6 +20,7 @@ from app.workspace.persistence.models import Workspace, WorkspaceGroup
 
 _ORM_MODELS: tuple[type[Base], ...] = (
     Credential,
+    FileStoreMetadata,
     Provider,
     Model,
     WorkspaceGroup,

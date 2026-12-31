@@ -8,7 +8,7 @@ from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
 _APP = _ROOT / "app"
-_BUSINESS = {"conversation", "credentials", "model_provider", "workspace", "inference"}
+_BUSINESS = {"conversation", "credentials", "files", "model_provider", "workspace", "inference"}
 _ENTRY_POINTS = {"main", "app.bootstrap", "app.stdio"}
 
 

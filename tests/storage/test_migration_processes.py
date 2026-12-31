@@ -166,3 +166,5 @@ async def test_migration_across_processes(startup_settings: DatabaseSettings, fi
             connection = await session.connection()
             tables = await connection.run_sync(lambda conn: inspect(conn).get_table_names())
             assert set(tables) == set(load_model_metadata().tables) | {"alembic_version"}
+            rows = await connection.exec_driver_sql("SELECT slot, state, revision FROM file_store_metadata")
+            assert rows.one() == (1, "unbound", 1)

@@ -9,6 +9,7 @@ from app.storage.schema import load_migration_history, read_schema_version
 # 按当前模型依赖排序，与已发布迁移的固定历史顺序分别维护。
 ORM_TABLES = (
     "credentials",
+    "file_store_metadata",
     "workspace_groups",
     "model_providers",
     "workspaces",

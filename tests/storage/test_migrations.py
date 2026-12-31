@@ -417,11 +417,11 @@ def test_saved_attempt_revision_renders_one_incremental_upgrade(project_config: 
 
 
 def test_saved_revisions_render_sql_for_both_backends(project_config: Config) -> None:
-    _check_schema_sql(project_config)
+    _check_schema_sql(project_config, expect_seed=True)
 
 
 def test_split_revisions_render_sql_for_both_backends(initial_config: Config) -> None:
-    _check_schema_sql(initial_config)
+    _check_schema_sql(initial_config, expect_seed=False)
 
 
 def _assert_step_ddl(sql: str) -> None:
@@ -437,7 +437,23 @@ def _assert_step_ddl(sql: str) -> None:
     assert "ix_conversation_context_compactions_through_step_id" in sql
 
 
-def _check_schema_sql(config: Config) -> None:
+def _assert_file_store_ddl(sql: str, *, expect_seed: bool) -> None:
+    assert "slot SMALLINT NOT NULL" in sql
+    assert "ck_file_store_metadata_slot_valid" in sql
+    assert "ck_file_store_metadata_binding_valid" in sql
+    assert "ck_file_store_metadata_format_version_valid" in sql
+    assert "ck_file_store_metadata_state_valid" in sql
+    assert "ck_file_store_metadata_revision_valid" in sql
+    # 项目保存的迁移包含手写初始化，单纯按 ORM 重新生成只能得到表结构。
+    insert = "INSERT INTO file_store_metadata"
+    if expect_seed:
+        assert sql.count(insert) == 1
+        assert sql.index("CREATE TABLE file_store_metadata") < sql.index(insert)
+    else:
+        assert insert not in sql
+
+
+def _check_schema_sql(config: Config, *, expect_seed: bool) -> None:
     for dialect in ("sqlite", "postgresql"):
         if dialect == "postgresql":
             _select_postgresql(paths.default_config_file())
@@ -445,6 +461,7 @@ def _check_schema_sql(config: Config) -> None:
         config.output_buffer = output
         command.upgrade(config, "head", sql=True)
         sql = output.getvalue()
+        _assert_file_store_ddl(sql, expect_seed=expect_seed)
         assert (
             sql.index("CREATE TABLE credentials")
             < sql.index("CREATE TABLE model_providers")

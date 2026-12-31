@@ -22,6 +22,7 @@ from app.conversation.persistence.models import (
     ConversationThread,
 )
 from app.credentials.persistence.models import Credential
+from app.files.persistence.models import FileStoreMetadata
 from app.model_provider.persistence.models import Model, Provider
 from app.storage.database import Database
 from app.storage.metadata import validate_model_metadata
@@ -32,6 +33,7 @@ from tests.storage.schema_checks import ORM_TABLES, check_foreign_keys
 
 _MODELS = (
     Credential,
+    FileStoreMetadata,
     WorkspaceGroup,
     Provider,
     Workspace,
@@ -46,7 +48,7 @@ _MODELS = (
 )
 
 
-@pytest.mark.parametrize("first", ["registry", "provider", "credentials", "workspace", "conversation"])
+@pytest.mark.parametrize("first", ["registry", "provider", "credentials", "workspace", "conversation", "files"])
 def test_registry_loads_all_tables_in_a_fresh_interpreter(tmp_path: Path, first: str) -> None:
     # pytest 收集测试时已经导入业务模型，需要新进程来检验注册入口的独立性。
     script = """
@@ -68,6 +70,9 @@ elif sys.argv[2] == "workspace":
 elif sys.argv[2] == "conversation":
     from app.conversation.persistence.models import ConversationContextCompaction
     assert "app.workspace.persistence.models" not in sys.modules
+elif sys.argv[2] == "files":
+    from app.files.persistence.models import FileStoreMetadata
+    assert "app.conversation.persistence.models" not in sys.modules
 from app.bootstrap.model_registry import load_model_metadata
 metadata = load_model_metadata()
 assert metadata is Base.metadata
@@ -186,7 +191,8 @@ def _check_schema(connection: Connection) -> None:
     for name in ORM_TABLES:
         assert {column["name"] for column in schema.get_columns(name)} == set(metadata.tables[name].columns.keys())
         primary_key = schema.get_pk_constraint(name)
-        assert primary_key["constrained_columns"] == ["id"]
+        expected_key = "slot" if name == "file_store_metadata" else "id"
+        assert primary_key["constrained_columns"] == [expected_key]
         assert primary_key["name"] == f"pk_{name}"
 
     # 这三个字段只在 mapped_column 中声明备注，类型与可空性由 Mapped[int | None] 推导。

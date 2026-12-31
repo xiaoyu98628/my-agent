@@ -1,14 +1,17 @@
 """验证数据库装配的就绪时机、异常边界、任务取消和资源释放。"""
 
 import asyncio
+from datetime import UTC
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid7
 
 import pytest
-from sqlalchemy import MetaData, text
+from sqlalchemy import MetaData, select, text
 
 from app.bootstrap import build, model_registry
 from app.config.database import DatabaseSettings, SQLiteSettings
+from app.files.persistence.models import FileStoreMetadata
 from app.storage.codes import DatabaseCode
 from app.storage.database import Database
 from app.storage.errors import (
@@ -52,6 +55,35 @@ async def test_up_to_date_database_still_requires_registered_models(startup_sett
     with patch.object(model_registry, "_ORM_MODELS", ()), pytest.raises(RuntimeError, match="模型清单不能为空"):
         async with build.open_application_database(startup_settings):
             pytest.fail("模型清单为空时不应交出数据库")
+
+
+async def test_database_reopen_preserves_file_store_initialization(startup_settings: DatabaseSettings) -> None:
+    identity = uuid7()
+    async with build.open_application_database(startup_settings) as database:
+        async with database.transaction() as session:
+            row = (await session.scalars(select(FileStoreMetadata))).one()
+            assert (row.slot, row.state, row.revision) == (1, "unbound", 1)
+            assert row.store_id is row.format_version is None
+            assert row.created_at == row.updated_at and row.created_at.tzinfo is UTC
+            created_at = row.created_at
+            # 模拟已提交身份、物理目录尚未初始化时进程退出。
+            row.store_id = identity
+            row.state = "initializing"
+            row.format_version = 1
+            row.revision = 2
+
+    async with build.open_application_database(startup_settings) as reopened:
+        async with reopened.transaction() as session:
+            saved = (await session.scalars(select(FileStoreMetadata))).one()
+            assert (saved.slot, saved.store_id, saved.format_version) == (1, identity, 1)
+            assert (saved.state, saved.revision, saved.created_at) == ("initializing", 2, created_at)
+            saved.state = "ready"
+            saved.revision = 3
+
+    async with build.open_application_database(startup_settings) as reopened:
+        async with reopened.transaction() as session:
+            ready = (await session.scalars(select(FileStoreMetadata))).one()
+            assert (ready.store_id, ready.state, ready.revision) == (identity, "ready", 3)
 
 
 async def test_open_failure_skips_migration(startup_settings: DatabaseSettings, tmp_path: Path) -> None:
@@ -129,8 +161,13 @@ async def test_cancelling_startup_releases_database(startup_settings: DatabaseSe
 
 @pytest.mark.parametrize(
     "ddl",
-    ["DROP TABLE workspaces", "ALTER TABLE workspaces RENAME COLUMN name TO old_name"],
-    ids=["table", "column"],
+    [
+        # 会话通过外键引用工作区，改名即可模拟表缺失，不需要级联删除依赖。
+        "ALTER TABLE workspaces RENAME TO old_workspaces",
+        "ALTER TABLE workspaces RENAME COLUMN name TO old_name",
+        "DROP TABLE file_store_metadata",
+    ],
+    ids=["table", "column", "file-store"],
 )
 async def test_current_revision_requires_application_columns(startup_settings: DatabaseSettings, ddl: str) -> None:
     # 只在独立的临时库或随机 schema 中模拟版本号没变、表结构已损坏的情况。
